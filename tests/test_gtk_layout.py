@@ -174,6 +174,12 @@ class SettingsLayoutTests(unittest.TestCase):
         win.present()
         self.wait_for_layout()
 
+        self.assertTrue(value.get_selectable())
+        for _ in range(2):
+            value.set_cursor_from_name("text")
+            self.assertEqual(value.get_cursor().get_name(), "default")
+        self.assertEqual(entry.get_first_child().get_cursor().get_name(), "text")
+
         def pixels(widget, start, end):
             widget.select_region(start, end)
             self.wait_for_layout()

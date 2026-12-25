@@ -36,7 +36,7 @@ The installer uses `sudo` to set up the hardware and graphics services. Both sta
 3. Click the profile name at the bottom left and choose [Save current settings as a profile](docs/save-profile.en.png). Create a new profile or replace an existing one. Replacing a profile keeps its name and switching rules.
 4. In [Automatic switching](docs/rules.en.png), choose a profile and add conditions. For games running under Wine or Proton, enter the file name of the game executable. You can also switch by power source, time, temperature or battery level. Turn rules back on after editing them.
 
-Open quick settings from the system tray to switch profiles or adjust the two fans temporarily. There is no time limit by default. Restore the previous settings manually or quit the app to restore them automatically.
+Select a profile in the main window or the system tray to apply it immediately. Expand your gaming profile to keep the screen on while you play. In quick settings, drag either fan slider and release it to apply the change. By default, the fan settings stay in effect until you select `Restore`, a rule switches profiles or you quit CorePilot.
 
 CorePilot manages power while connected to its system service, including while running in the tray. When the last client exits, the system resumes the power services that were running before.
 

@@ -325,6 +325,27 @@ class GameTargetTests(unittest.TestCase):
         app.meter.sample.return_value = {"ac": True}
         return app
 
+    def test_game_exit_restores_graphics_and_processor_without_saved_fallback(self):
+        self.boost = False
+        game = _GAME | {"gpu_dynamic_boost": True}
+        app = self.automatic_service(game, _NORMAL)
+        app.configure(
+            dict(
+                enabled=True,
+                rules=[dict(profile="Game", program="HTGame.exe")],
+                profiles={"Game": game},
+                fallback="",
+                restore_on_exit=True,
+            )
+        )
+        with patch.object(automation, "running", return_value={"HTGame.exe"}):
+            app.tick(100)
+        self.assert_state(game)
+        app.tick(101)
+        self.assert_state(_NORMAL | {"gpu_dynamic_boost": False})
+        self.assertIsNone(app.program)
+        self.assertFalse(app.issue)
+
     def test_boost_released_when_switching_to_existing_profile(self):
         self.boost = False
         app = self.automatic_service(_GAME | {"gpu_dynamic_boost": True}, _NORMAL)

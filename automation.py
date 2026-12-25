@@ -90,7 +90,13 @@ def check_rule(rule):
 
 
 def check_policy(policy, validate):
-    if type(policy) is not dict or set(policy) != set(IDLE) or type(policy["enabled"]) is not bool:
+    if (
+        type(policy) is not dict
+        or policy.keys() - {"restore_on_exit"} != IDLE.keys()
+        or type(policy["enabled"]) is not bool
+        or type(policy.get("restore_on_exit", False)) is not bool
+        or (policy.get("restore_on_exit") and policy["fallback"])
+    ):
         raise ValueError(tr("自动切换配置格式无效", "Invalid switching settings"))
     rules = policy["rules"]
     profiles = policy["profiles"]
@@ -233,14 +239,15 @@ class Engine:
                 self.latched.add(i)
                 if chosen is None:
                     chosen = (i, rule["profile"])
-        # A service restart during a game should not briefly apply the fallback.
-        if (
-            self.resuming
-            and chosen is None
-            and self.active is None
-            and any(self.policy["rules"][i].get("program") for i in self.since)
-        ):
-            return None
+        # Keep a running program's profile until a matching successor finishes its delay.
+        rules = self.policy["rules"]
+        prior = self.active[0] if self.active else -1
+        continuing = self.policy.get("restore_on_exit") and prior >= 0 and rules[prior].get("program")
+        if (self.resuming and self.active is None and chosen is None) or continuing:
+            if chosen is None or not rules[chosen[0]].get("program"):
+                limit = chosen[0] if chosen else len(rules)
+                if any(i < limit and rules[i].get("program") for i in self.since):
+                    return None
         selected = chosen or (-1, self.policy["fallback"])
         if selected == self.active:
             return None
@@ -283,7 +290,7 @@ def compile_policy(config, saved):
                 )
     fallback = config.get("fallback", "") if custom else ""
     names = {r["profile"] for r in rules} | ({fallback} if fallback else set())
-    return dict(
+    policy = dict(
         enabled=bool(names)
         and not config.get("monitor", False)
         and not config.get("auto_paused", False),
@@ -291,3 +298,6 @@ def compile_policy(config, saved):
         rules=rules,
         fallback=fallback,
     )
+    if not fallback and config.get("restore_on_exit") and any(r.get("program") for r in custom):
+        policy["restore_on_exit"] = True
+    return policy

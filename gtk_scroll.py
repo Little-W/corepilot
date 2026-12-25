@@ -38,6 +38,7 @@ def _target(controller):
 
 
 def _scroll_area(widget, horizontal, delta=0):
+    boundary = None
     while widget is not None:
         if isinstance(widget, (Gtk.Range, Gtk.SpinButton)):
             if any(
@@ -52,14 +53,16 @@ def _scroll_area(widget, horizontal, delta=0):
             if (
                 policy != Gtk.PolicyType.NEVER
                 and adj.get_upper() - adj.get_lower() > adj.get_page_size()
-                and (delta >= 0 or adj.get_value() > adj.get_lower())
-                and (delta <= 0 or adj.get_value() < adj.get_upper() - adj.get_page_size())
             ):
-                return widget, adj
+                if (delta >= 0 or adj.get_value() > adj.get_lower()) and (
+                    delta <= 0 or adj.get_value() < adj.get_upper() - adj.get_page_size()
+                ):
+                    return widget, adj
+                boundary = widget, adj
         if isinstance(widget, Gtk.Native):
             break
         widget = widget.get_parent()
-    return None
+    return boundary
 
 
 class WheelScroll:
@@ -125,12 +128,7 @@ class WheelScroll:
         if not (dx or dy):
             return False
         window = controller.get_widget()
-        if (
-            controller.get_unit() != Gdk.ScrollUnit.WHEEL
-            or (dx and dy)
-            or not window.get_settings().props.gtk_enable_animations
-            or controller.get_current_event_state() & Gtk.accelerator_get_default_mod_mask()
-        ):
+        if (dx and dy) or controller.get_current_event_state() & Gtk.accelerator_get_default_mod_mask():
             self.stop(window)
             return False
         horizontal = bool(dx)
@@ -140,6 +138,19 @@ class WheelScroll:
             self.stop(window)
             return False
         area, adj = target
+        # Keep excess input out of GTK's overscroll animation after the last
+        # scrollable parent has reached its edge. A reversal can then move immediately.
+        wheel = controller.get_unit() == Gdk.ScrollUnit.WHEEL
+        edge = adj.get_lower() if delta < 0 else adj.get_upper() - adj.get_page_size()
+        left = edge - adj.get_value()
+        if left == 0 or (not wheel and abs(delta) >= abs(left)):
+            self.stop(window)
+            if left:
+                adj.set_value(edge)
+            return True
+        if not wheel or not window.get_settings().props.gtk_enable_animations:
+            self.stop(window)
+            return False
         return self.move(window, area, adj, delta)
 
     def _integrate(self, dt, rate):

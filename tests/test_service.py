@@ -399,6 +399,148 @@ class ServiceTests(SimulatedDevices):
         self.app.clients.add(client)
         self.assertTrue(self.request(client, op="take_power")["power_owner"]["active"])
 
+    def test_profile_switch_is_verified_and_persists_without_a_trial(self):
+        self.take_power(self.first)
+        reply = self.request(self.first, **dict(self.apply, op="activate_profile"))
+        self.assertEqual(reply["previous"], {"pl1": 45})
+        self.assertTrue(reply["kept"])
+        self.assertNotIn("seconds", reply)
+        self.assertEqual(reply["service"]["active"], "节能")
+        self.assertEqual(reply["settings"]["pl1"], 25)
+        self.assertIsNone(self.app.owner)
+        self.assertIsNone(self.app.session.pending)
+        self.assertIsNone(self.app.session.deadline)
+        self.clock.monotonic.return_value += 60
+        self.watch_once()
+        self.assertEqual(self.cpu["pl1"], 25)
+        self.assertEqual(self.app.revision, 1)
+
+    def test_direct_profile_requires_power_fresh_values_and_no_existing_trial(self):
+        request = dict(self.apply, op="activate_profile")
+        with self.assertRaises(PermissionError):
+            self.request(self.first, **request)
+        self.take_power(self.first)
+        for changes in (dict(name=" "), dict(expected={"pl1": 32}), dict(confirmed=True)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.request(self.first, **(request | changes))
+        self.cpu_write.assert_not_called()
+        self.request(self.first, **self.apply)
+        with self.assertRaises(RuntimeError):
+            self.request(self.first, **request)
+        self.assertIs(self.app.owner, self.first)
+        self.request(self.first, op="revert")
+        self.assertEqual(self.cpu["pl1"], 45)
+
+    def test_direct_profile_readback_failure_restores_previous_settings(self):
+        self.take_power(self.first)
+
+        def select(name, *, auto_switch):
+            self.lact_read.return_value.update(current_profile=name, auto_switch=auto_switch)
+
+        self.lact_write.side_effect = select
+        with (
+            patch.object(helper, "lact_values", return_value={"lact_profile": "default"}),
+            self.assertRaisesRegex(ValueError, "显卡方案"),
+        ):
+            self.request(
+                self.first,
+                op="activate_profile",
+                name="游戏",
+                patch={"pl1": 60, "lact_profile": "name:Game"},
+                expected={"pl1": 45, "lact_profile": "default"},
+            )
+        self.assertEqual(self.cpu["pl1"], 45)
+        self.lact_write.assert_called_with(None, auto_switch=False)
+        self.assertIsNone(self.app.owner)
+        self.assertIsNone(self.app.session.pending)
+        self.assertEqual(self.app.revision, 0)
+
+    def program_rules(self, *others):
+        rules = policy(dict(name="异环", profile="性能", program="HTGame.exe", delay=3), *others)
+        rules["profiles"]["性能"].update({FAN_CPU: 100, FAN_GPU: 100})
+        self.app.configure(rules | {"restore_on_exit": True})
+        self.app.active = "日常均衡"
+        self.running.return_value = {"HTGame.exe"}
+        self.app.tick(100)
+        self.assertEqual(self.app.active, "日常均衡")
+        self.app.tick(103)
+        self.assertEqual(self.app.active, "性能")
+        self.assertTrue(self.app.status()["program_active"])
+
+    def test_last_game_releases_unlimited_fans_and_returns_to_original_profile(self):
+        self.take_power(self.first)
+        self.first.is_closing.return_value = False
+        self.program_rules(dict(name="生化危机", profile="性能", program="re9.exe", delay=3))
+        self.request(self.first, **dict(self.override, expected={FAN_CPU: 100}, seconds=0))
+        self.assertFalse(self.app.status()["held"])
+        self.running.return_value = {"re9.exe"}
+        for now in (104, 105, 107):
+            self.app.tick(now)
+            self.assertEqual((self.cpu["pl1"], self.device[FAN_CPU]), (60, 80))
+        self.running.return_value = set()
+        self.app.tick(108)
+        self.assertIsNone(self.app.owner)
+        self.assertFalse(self.app.status()["program_active"])
+        self.assertEqual(self.app.active, "日常均衡")
+        self.assertEqual((self.cpu["pl1"], self.device[FAN_CPU], self.device[FAN_GPU]), (45, 10, 20))
+        message = json.loads(self.first.write.call_args.args[0])
+        self.assertTrue(message["switching_profile"])
+        self.assertEqual(message["op"], "timeout")
+
+    def test_unlimited_fans_do_not_block_program_entry(self):
+        self.take_power(self.first)
+        self.request(self.first, **dict(self.override, seconds=0))
+        self.program_rules()
+        self.assertEqual(self.device[FAN_CPU], 100)
+        self.running.return_value = set()
+        self.app.tick(104)
+        self.assertEqual(self.device[FAN_CPU], 10)
+
+    def test_exit_restores_unrelated_fields_and_honors_other_rules(self):
+        self.app.meter.sample.return_value = {"ac": True}
+        self.program_rules(dict(name="电池", profile="节能", power="dc"))
+        self.device[FAN_GPU] = 72
+        self.app.meter.sample.return_value = {"ac": False}
+        self.running.return_value = set()
+        self.app.tick(104)
+        self.assertEqual(self.app.active, "节能")
+        self.assertEqual((self.cpu["pl1"], self.device[FAN_CPU], self.device[FAN_GPU]), (25, 10, 72))
+        self.assertIn(FAN_GPU, self.app.issue)
+
+    def test_program_state_survives_service_restart_and_failed_restore(self):
+        self.app.program_path = self.root / "program-1001.json"
+        self.program_rules()
+        resumed = service.Service(1001, self.root, power=self.app.power, runtime=self.root)
+        self.running.return_value = set()
+        with patch.object(controller, "read_settings", side_effect=OSError("busy")):
+            resumed.tick(110)
+        self.assertTrue(resumed.program_path.exists())
+        self.assertIn("busy", resumed.issue)
+        resumed.tick(141)
+        self.assertFalse(resumed.program_path.exists())
+        self.assertEqual((resumed.active, self.cpu["pl1"]), ("日常均衡", 45))
+
+    def test_publishing_game_rule_while_game_runs_waits_without_applying_fallback(self):
+        rules = policy(
+            dict(name="异环", profile="性能", program="HTGame.exe", delay=3), fallback="节能"
+        )
+        self.running.return_value = {"HTGame.exe"}
+        self.app.configure(rules)
+        self.app.tick(100)
+        self.cpu_write.assert_not_called()
+        self.app.tick(103)
+        self.assertEqual(self.app.active, "性能")
+        rules = deepcopy(rules)
+        rules["profiles"]["性能"]["pl1"] = 64
+        self.app.configure(rules)
+        self.app.tick(105)
+        self.assertEqual(self.cpu["pl1"], 60)
+        self.app.tick(108)
+        self.assertEqual(self.cpu["pl1"], 64)
+        self.running.return_value = set()
+        self.app.tick(109)
+        self.assertEqual(self.cpu["pl1"], 25)
+
     def watch_profiles(self, writer):
         self.app.clients.add(writer)
         writer.is_closing.return_value = False

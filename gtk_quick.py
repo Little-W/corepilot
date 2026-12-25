@@ -18,9 +18,13 @@ from gtk_style import menu_item, plan_icon, popover
 
 FANS = {"dell_fan_cpu": "CPU", "dell_fan_gpu": "GPU"}
 THEME = """
-window.power-popup {background: transparent; box-shadow: none;}
+window.power-popup {
+  --accent-bg-color: #3584ff;
+  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
+  background: transparent; box-shadow: none;
+}
 .power-popup .sheet {
-  background: var(--window-bg-color); color: var(--window-fg-color);
+  background: alpha(var(--window-bg-color), .94); color: var(--window-fg-color);
   border: 1px solid var(--border-color); border-radius: 20px;
   box-shadow: 0 3px 10px rgba(0,0,0,.22);
 }
@@ -36,7 +40,7 @@ window.power-popup {background: transparent; box-shadow: none;}
 .power-popup .digit {font-feature-settings: "tnum";}
 .power-popup button.plan, .power-popup .custom > button {
   min-height: 32px; border-radius: 13px; padding: 7px 10px;
-  background: var(--card-bg-color); color: var(--card-fg-color);
+  background: alpha(var(--card-bg-color), .74); color: var(--card-fg-color);
   box-shadow: inset 0 0 0 1px alpha(var(--border-color),.42);
 }
 .power-popup button.plan:hover, .power-popup .custom > button:hover {
@@ -48,8 +52,15 @@ window.power-popup {background: transparent; box-shadow: none;}
 }
 .power-popup button.plan:not(.current) .check {opacity: 0;}
 .power-popup .slider-value {color: var(--accent-color); font-weight: 600;}
-.power-popup .fans {padding: 12px 14px 5px 14px;}
+.power-popup .fans {
+  background: alpha(var(--card-bg-color), .74);
+  border-radius: 13px; padding: 12px 14px 5px 14px;
+}
 .power-popup scale {padding-top: 7px; padding-bottom: 9px;}
+.power-popup scale trough, .power-popup scale highlight {min-height: 4px; border-radius: 2px;}
+.power-popup scale highlight {background: var(--accent-bg-color);}
+.power-popup scale slider {background-color: rgba(250,252,255,.96);}
+.power-popup .duration button:checked {background: alpha(var(--card-bg-color), .74);}
 .power-popup .duration button {min-width: 0; min-height: 28px; padding: 2px 7px;}
 .power-popup .countdown {color: var(--accent-color);}
 """
@@ -98,7 +109,7 @@ class QuickPanel(Gtk.Window):
         gtk_anchor.prepare(self)
         self.set_default_size(408, -1)
         self.plan_signature = None
-        self.pending_action = None
+        self.dragging = self.submitted = False
         self.initial = {}
         self.setting_values = False
         self.fan_timer = None
@@ -135,16 +146,11 @@ class QuickPanel(Gtk.Window):
         )
         body.append(head)
 
-        self.stack = Gtk.Stack(
-            transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=130
-        )
-        body.append(self.stack)
         self.home = box(True, 11)
-        self.stack.add_named(self.home, "main")
+        body.append(self.home)
         self._build_plans()
         self._build_fans()
         self._build_actions()
-        self._build_review()
 
     def _build_plans(self):
         row = box()
@@ -207,6 +213,7 @@ class QuickPanel(Gtk.Window):
             scale.update_property(
                 [Gtk.AccessibleProperty.LABEL], [device + tr(" 风扇增量", " fan boost")]
             )
+            scale.connect("state-flags-changed", self._scale_state)
             scale.connect("value-changed", self._change)
             self.scales[key] = scale
             self.fan_card.append(scale)
@@ -237,44 +244,15 @@ class QuickPanel(Gtk.Window):
         self.home.append(self.hint)
         row = box(gap=8, homogeneous=True)
         self.auto = action(tr("双风扇自动", "Auto fan control"), self._automatic)
-        self.apply = action(tr("临时应用", "Try changes"), self._apply_fans, "suggested-action")
-        self.restore = action(tr("恢复原值", "Restore"), lambda: self.client.finish(False))
-        self.keep = action(tr("保留设置", "Keep"), lambda: self.client.finish(True), "suggested-action")
-        for b in (self.auto, self.restore, self.apply, self.keep):
-            row.append(b)
+        self.restore = action(tr("恢复原值", "Restore"), self._restore)
+        row.append(self.auto)
+        row.append(self.restore)
         self.home.append(row)
 
-    def _build_review(self):
-        review = box(True, 14)
-        self.review_title = label(
-            "", "title-4", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=24
-        )
-        review.append(self.review_title)
-        self.changes = label(
-            "",
-            xalign=0,
-            yalign=0,
-            wrap=True,
-            wrap_mode=Pango.WrapMode.WORD_CHAR,
-            max_width_chars=32,
-            margin_start=12,
-            margin_end=12,
-            margin_top=12,
-            margin_bottom=12,
-        )
-        self.change_scroll = Gtk.ScrolledWindow(
-            child=self.changes,
-            vexpand=True,
-            hscrollbar_policy=Gtk.PolicyType.NEVER,
-            css_classes=["card"],
-        )
-        review.append(self.change_scroll)
-        row = box(homogeneous=True)
-        row.append(action(tr("返回", "Back"), self.cancel_review))
-        self.confirm = action(tr("临时应用", "Try changes"), self._confirm, "suggested-action")
-        row.append(self.confirm)
-        review.append(row)
-        self.stack.add_named(review, "review")
+    def _restore(self):
+        c = self.client
+        if self.get_visible() and c.pending and (c.temporary_fans or c.recovery_only):
+            c.finish(False)
 
     def _open(self, page):
         self.set_visible(False)
@@ -283,10 +261,7 @@ class QuickPanel(Gtk.Window):
     def _key(self, _controller, key, *_):
         if key != Gdk.KEY_Escape:
             return False
-        if self.pending_action:
-            self.cancel_review()
-        else:
-            self.set_visible(False)
+        self.set_visible(False)
         return True
 
     def _focus(self, *_):
@@ -296,8 +271,7 @@ class QuickPanel(Gtk.Window):
             self.set_visible(False)
 
     def _hidden(self, *_):
-        self.pending_action = None
-        self.stack.set_visible_child_name("main")
+        self.dragging = self.submitted = False
         self.client.quick_editing = False
         self.initial = {}
         self.fan_timer = None
@@ -333,45 +307,40 @@ class QuickPanel(Gtk.Window):
         c = self.client
         self.custom.popdown()
         if self.get_visible() and name in c.saved and not c.pending and not c.quick_block():
-            c.submit(c.saved[name], name, confirm=self._review)
+            c.profile(name)
 
-    def _review(self, name, text, title, callback):
-        self.review_title.set_label(name)
-        self.changes.set_label(text)
-        self.change_scroll.get_vadjustment().set_value(0)
-        self.confirm.set_label(title)
-        self.pending_action = callback
-        self.client.quick_editing = True
-        self.stack.set_visible_child_name("review")
-
-    def cancel_review(self):
-        self.pending_action = None
-        self.stack.set_visible_child_name("main")
-        self.refresh()
-
-    def _confirm(self):
-        send = self.pending_action
-        if send and self.get_visible() and not self.client.quick_block():
-            self.initial = {}
-            self.cancel_review()
-            send()
+    def _scale_state(self, scale, previous):
+        active = Gtk.StateFlags.ACTIVE
+        if scale.get_state_flags() & active:
+            self.dragging = True
+        elif previous & active and self.dragging:
+            self.dragging = False
+            if scale.is_sensitive():
+                self._change()
+            else:
+                self.initial = {}
+                self.refresh()
 
     def _automatic(self):
+        self.setting_values = True
         for scale in self.scales.values():
             if scale.get_sensitive():
                 scale.set_value(0)
+        self.setting_values = False
+        self._change()
 
     def _change(self, *_):
-        if not self.setting_values:
-            self.refresh()
-
-    def _apply_fans(self):
-        if not self.get_visible() or not self.apply.get_sensitive():
+        if self.setting_values or not self.get_visible():
             return
-        try:
-            self.client.adjust_fans(self._patch(), self.seconds)
-        except (KeyError, ValueError) as exc:
-            self.toast(exc)
+        if not self.dragging and not self.submitted and not self.client.quick_block():
+            patch = self._patch()
+            if patch:
+                self.submitted = True
+                try:
+                    self.client.adjust_fans(patch, self.seconds)
+                except (KeyError, ValueError) as exc:
+                    self.toast(exc)
+        self.refresh()
 
     def _patch(self):
         changes = {
@@ -437,9 +406,7 @@ class QuickPanel(Gtk.Window):
             (self.custom.add_css_class if selected else self.custom.remove_css_class)("current")
         for name, b in self.plan_buttons.items():
             (b.add_css_class if name == active else b.remove_css_class)("current")
-        self.plan_state.set_label(
-            tr("试用中", "Preview") if c.pending and not c.temporary_fans else c.selection_title(active)
-        )
+        self.plan_state.set_label(c.selection_title(active))
 
     def _fan_rows(self, blocked):
         c = self.client
@@ -448,6 +415,10 @@ class QuickPanel(Gtk.Window):
         }
         timer = (c.temporary_fans, c.fan_duration if c.temporary_fans else 0)
         self.setting_values = True
+        if (self.submitted and not c.working) or (self.dragging and blocked):
+            self.dragging = self.submitted = False
+            self.initial = {}
+            self.fan_timer = None
         if self.fan_timer != timer:
             self.fan_timer = timer
             self.duration_buttons[timer[1]].set_active(True)
@@ -493,48 +464,31 @@ class QuickPanel(Gtk.Window):
         self._profiles()
         blocked = c.quick_block()
         self._fan_rows(blocked)
-        patch = self._patch()
-        dirty = bool(patch)
-        c.quick_editing = bool(self.pending_action or dirty)
-        self.confirm.set_sensitive(not blocked)
+        c.quick_editing = self.dragging and bool(self._patch())
         self.plans.set_sensitive(not c.pending and not blocked)
         self.custom.set_sensitive(bool(self.custom_buttons) and not c.pending and not blocked)
         self.duration.set_sensitive(not blocked and bool(self.initial))
-        self.restore.set_visible(c.pending)
+        can_restore = c.pending and (c.temporary_fans or c.recovery_only)
+        self.restore.set_visible(can_restore)
         self.restore.set_sensitive(not c.working)
-        trial = c.pending and not c.temporary_fans
-        self.auto.set_visible(not c.pending)
+        self.auto.set_visible(not c.pending or (c.temporary_fans and not c.recovery_only))
         self.auto.set_sensitive(not blocked and any(s.get_value() for s in self.scales.values()))
-        self.keep.set_visible(trial and not c.recovery_only)
-        self.keep.set_sensitive(not c.working and time.monotonic() < c.deadline)
-        self.apply.set_visible(not trial)
-        self.apply.set_sensitive(not blocked and dirty)
-        title = tr("临时应用", "Try changes")
-        if c.temporary_fans:
-            title = (
-                tr("更新并重新计时", "Update and restart")
-                if self.seconds
-                else tr("更新风扇设置", "Update fans")
-            )
-            if dirty and patch == self.initial:
-                title = tr("更新时长", "Update duration")
-        self.apply.set_label(title)
         self.fan_state.set_label(
             tr("临时调节中", "Temporary") if c.temporary_fans else tr("增量 0–255", "Boost 0–255")
         )
-        (self.hint.add_css_class if c.pending else self.hint.remove_css_class)("countdown")
-        hint = c.status_text() if c.pending else blocked
+        (self.hint.add_css_class if can_restore else self.hint.remove_css_class)("countdown")
+        hint = c.status_text() if can_restore else blocked
         if not hint:
             if not self.initial:
                 hint = tr("设备未提供可调节的风扇。", "No adjustable fans found.")
             elif self.seconds:
                 hint = tr(
-                    "到期后恢复原值，当前性能方案保持不变。",
-                    "Fan settings revert when the timer ends. Your profile stays active.",
+                    "松开滑块后立即生效，到期后恢复原值。",
+                    "Release the slider to adjust the fan. The timer restores the previous settings.",
                 )
             else:
                 hint = tr(
-                    "不限时调节，可手动恢复，退出程序后自动恢复。",
-                    "No time limit. Restore the previous settings manually or quit CorePilot.",
+                    "松开滑块即生效。可手动恢复，自动切换方案或退出时也会恢复。",
+                    "Release to apply. Fans reset when you select Restore, switch profiles or quit.",
                 )
         self.hint.set_label(hint)

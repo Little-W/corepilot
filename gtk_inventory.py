@@ -10,7 +10,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
 import gtk_specs as specs  # noqa: E402
-from gtk_style import PAGE_MARGIN, SECTION_GAP, Fields, choice_factory, clamp, page_body  # noqa: E402
+from gtk_style import PAGE_MARGIN, SECTION_GAP, Fields, choice_factory, clamp, page_body, reading  # noqa: E402
 
 KEYS = ("cpu", "caches", "board", "memory", "graphics", "system", "power")
 TABS = (
@@ -34,13 +34,15 @@ ICONS = (
 
 
 def _label(*classes, x=0, select=False):
-    return Gtk.Label(
-        wrap=True,
-        wrap_mode=Pango.WrapMode.WORD_CHAR,
-        xalign=x,
-        hexpand=True,
-        css_classes=list(classes),
-        selectable=select,
+    return reading(
+        Gtk.Label(
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            xalign=x,
+            hexpand=True,
+            css_classes=list(classes),
+            selectable=select,
+        )
     )
 
 

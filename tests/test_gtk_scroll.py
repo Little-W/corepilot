@@ -524,7 +524,8 @@ class WheelTests(unittest.TestCase):
             self.move(1)
             controller.get_unit.return_value = unit
             controller.get_current_event_state.return_value = state
-            self.assertFalse(self.wheel._scroll(controller, 0, 1))
+            with patch("gtk_scroll._target", return_value=None):
+                self.assertFalse(self.wheel._scroll(controller, 0, 1))
             self.assertFalse(self.wheel.tick)
         self.assertEqual(self.win.remove_tick_callback.call_count, 3)
 
@@ -541,7 +542,8 @@ class WheelTests(unittest.TestCase):
                 self.assertTrue(self.frame(36_000))
                 if takeover == "touchpad":
                     controller = self.scroll_controller(Gdk.ScrollUnit.SURFACE)
-                    self.assertFalse(self.wheel._scroll(controller, 0, 20))
+                    with patch("gtk_scroll._target", return_value=None):
+                        self.assertFalse(self.wheel._scroll(controller, 0, 20))
                     self.win.remove_tick_callback.assert_called_with(11)
                 else:
                     dragged = self.adj.get_value() + 20
@@ -558,7 +560,9 @@ class WheelTests(unittest.TestCase):
         controller = Mock()
         controller.get_widget.return_value = self.win
         controller.get_unit.return_value = Gdk.ScrollUnit.WHEEL
-        self.assertFalse(self.wheel._scroll(controller, 0, 1))
+        controller.get_current_event_state.return_value = 0
+        with patch("gtk_scroll._target", return_value=None):
+            self.assertFalse(self.wheel._scroll(controller, 0, 1))
 
     def test_nested_scroll_area_and_horizontal_axis(self):
         item = Gtk.Label()
@@ -591,7 +595,34 @@ class WheelTests(unittest.TestCase):
                     self.assertEqual(self.adj.get_value(), edge)
                     self.assertAlmostEqual(outer_adj.get_value(), 256 + direction * 64)
                     outer_adj.set_value(edge)
-                    self.assertFalse(self.wheel._scroll(controller, 0, direction))
+                    self.assertTrue(self.wheel._scroll(controller, 0, direction))
+                    self.assertFalse(self.wheel.tick)
+                    self.assertTrue(self.wheel._scroll(controller, 0, -direction))
+                    with patch.object(inner, "get_mapped", return_value=True):
+                        self.settle()
+                    self.assertAlmostEqual(self.adj.get_value(), edge - direction * 64)
+                    self.assertEqual(outer_adj.get_value(), edge)
+
+    def test_excess_edge_input_never_delays_first_reverse_notch(self):
+        item = Gtk.Label()
+        area = Gtk.ScrolledWindow(child=item, vadjustment=self.adj)
+        wheel = self.scroll_controller()
+        surface = self.scroll_controller(Gdk.ScrollUnit.SURFACE)
+        with (
+            patch("gtk_scroll._target", return_value=item),
+            patch.object(area, "get_mapped", return_value=True),
+        ):
+            for sign, edge in ((1, 1488), (-1, 0)):
+                self.adj.set_value(edge - sign * 2)
+                self.assertTrue(self.wheel._scroll(surface, 0, sign * 15))
+                for _ in range(20):
+                    self.assertTrue(self.wheel._scroll(surface, 0, sign * 15))
+                    self.assertTrue(self.wheel._scroll(wheel, 0, sign / 8))
+                self.assertEqual(self.adj.get_value(), edge)
+                self.assertFalse(self.wheel._scroll(surface, 0, -sign * 15))
+                self.assertTrue(self.wheel._scroll(wheel, 0, -sign / 8))
+                self.settle()
+                self.assertAlmostEqual(self.adj.get_value(), edge - sign * 8)
 
     def test_scroll_event_position_is_converted_to_widget_coordinates(self):
         controller = self.scroll_controller()

@@ -62,18 +62,20 @@ Press `Ctrl+8` or choose Device information above a resource chart. Select a tab
 
 ## Profiles
 
-The bottom-left corner shows the matching profile, or `Custom` if none matches. If several match, CorePilot prefers the last one you confirmed.
+The bottom-left corner shows the matching profile, or `Custom` if none matches. If several match, CorePilot prefers the last profile you applied.
 
 1. Open [Profiles](docs/profiles.en.png), click `New profile` and enter a name.
 2. In the [profile editor](docs/editor.en.png), select the groups to save. Leave a group unchecked to keep its current values when you switch. Turn off `Save only existing and edited settings` to include every setting in a selected group.
 3. Choose a graphics profile if needed, then click `Save`. To save pending edits from a tuning page, use `Save edits to a profile` in the bottom bar.
-4. Choose a profile from the sidebar, title bar, Profiles page or tray. Review the changes, try them and click `Keep`.
+4. Choose a profile from the sidebar, title bar, Profiles page or tray. The profile takes effect immediately.
 
-Choose [Save current settings as a profile](docs/save-profile.en.png) to save the active settings you can change. During a temporary fan adjustment, CorePilot saves the previous fan settings. Select `New profile` or choose `Replace existing` and select a profile from the list. Click `Continue`, check the name and click `Replace`. The profile keeps its name and switching rules. If automatic switching uses the profile you changed, review the settings and resume automatic switching.
+Choose [Save current settings as a profile](docs/save-profile.en.png) to save the active settings you can change. During a temporary fan adjustment, CorePilot saves the previous fan settings. Select `New profile` or choose `Replace existing` and select a profile from the list. Click `Continue`, check the name and click `Replace`. The profile keeps its name and switching rules. Editing, renaming or replacing a profile keeps automatic switching on or off as you set it.
 
 Under Manage, choose `Export all profiles and switching rules` to make a backup. Use `Import profiles` to restore it, then check the rules before enabling them.
 
-On supported Dell G15 5511 laptops, set the gaming profile’s `GPU temperature target` to 87 °C. In the default profile for automatic switching, select `BIOS default (85 °C)` to restore the original target when you exit the game. The graphics profile controls the voltage and frequency curve separately.
+In Profiles, expand your gaming profile and turn on `Prevent automatic screen locking and blanking`. You can still lock the screen manually. Your desktop resumes its usual settings when you switch to a profile with this option off or quit CorePilot.
+
+On supported Dell G15 5511 laptops, you can set the gaming profile’s `GPU temperature target` to 87 °C. The graphics profile controls the voltage and frequency curve separately.
 
 ## Automatic switching
 
@@ -84,19 +86,20 @@ When CorePilot switches profiles automatically, a desktop notification shows the
 1. Open [Automatic switching](docs/rules.en.png), click `Add rule` and choose a profile. You can combine a program, power source, time range and sensor reading. All conditions must match.
 2. CorePilot checks only your processes. Linux program names are case-sensitive. For games running under Wine or Proton, enter the game executable, such as HTGame.exe for Neverness to Everness. A time range can cross midnight, for example 22:00 to 07:00.
 3. Set the duration and `Reset gap`. For example, require a temperature of at least 85 °C for 5 seconds. With a gap of 3 °C, the rule clears at 82 °C.
-4. Arrange rules by priority and turn on `Enable rules`. CorePilot checks alerts first, then rules from top to bottom, then the power source. If nothing matches, it uses the default profile or keeps the current settings.
+4. Arrange rules by priority and turn on `Enable rules`. CorePilot checks alerts first, then rules from top to bottom, then the power source.
+5. Under `If no conditions match`, choose `Restore the previous profile`. When the last matching game exits, CorePilot restores the settings you used before starting the game. Any other active rules take priority for the settings they control.
 
-Turn on `Enable rules` again after editing the rules. Switching continues in the tray and pauses when you quit. To keep a manual selection, choose `Pause automatic switching` in the tray.
+Turn on `Enable rules` again after editing the rules. Switching continues in the tray and pauses when you quit. To keep a manual selection, choose `Pause automatic switching` in the tray. If the sidebar shows `Auto switching paused`, open Automatic switching and turn off `Pause automatic switching` to resume.
 
 ## System tray and quick settings
 
 Click the CorePilot tray icon to show or hide the window. Right-click for profiles and recording. In Preferences, use `Tray icon` to display a live reading and `Show power icon` to add a second icon.
 
-Click the power icon, press `Ctrl+Shift+P` or run `corepilot --quick`. Choose a built-in or custom profile, review the changes and click `Try changes`. Click `Keep` within 25 seconds. On KDE Plasma, the pin keeps the panel open.
+Click the power icon, press `Ctrl+Shift+P` or run `corepilot --quick`. Select a profile card or choose a profile from `Custom profiles` to apply it immediately. On KDE Plasma, the pin keeps the panel open.
 
-For temporary fan control, adjust each fan and choose 5, 15 or 30 minutes, or leave the duration unlimited. Click `Try changes`. You can close the panel. Updating a timed setting restarts the timer.
+Drag either fan slider and release it to apply the change. Under `Duration`, choose `No limit` (the default), 5, 15 or 30 minutes. Closing the panel keeps the setting active. Changing the duration restarts the timer.
 
-Automatic switching pauses during temporary fan control. Click `Revert` on Plasma or `Restore` on the GTK panel to end it early. The service also restores the previous fan settings when the timer ends or the client disconnects.
+Click `Restore` to end temporary fan control early. The service also restores the previous fan settings when the timer ends, a rule switches profiles or the client disconnects. It then applies any fan settings in the new profile.
 
 [KDE Plasma panel](docs/quick-plasma.en.png) · [GTK panel](docs/quick-power.en.png)
 

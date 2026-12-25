@@ -17,7 +17,7 @@ from gi.repository import Adw, GLib, Gtk
 
 import automation
 import profiles
-from gtk_style import choice_factory, menu_item, page_body
+from gtk_style import choice_factory, menu_item, page_body, reading
 from gtk_style import popover as choice_popover
 
 POWER = {
@@ -127,8 +127,9 @@ def _backup(config, saved):
     for key in TARGETS:
         value = config.get(key, "")
         data[key] = value if value in saved else ""
-    for key in ("switch", "rules_enabled"):
+    for key in ("switch", "rules_enabled", "restore_on_exit"):
         data[key] = bool(config.get(key))
+    data["awake_profiles"] = [name for name in saved if name in config.get("awake_profiles", ())]
     for key, (_, _, _, default, _) in ALARMS.items():
         data[key + "_enabled"] = bool(config.get(key + "_enabled"))
         data[key + "_threshold"] = config.get(key + "_threshold", default)
@@ -150,11 +151,15 @@ def _read_backup(path):
         check_limits(values, {})
     if data.keys() == {"profiles"} and saved:
         return data
+    data.setdefault("restore_on_exit", False)
+    data.setdefault("awake_profiles", [])
     template = _backup({}, {})
     if data.keys() != template.keys() or any(type(data[k]) is not type(v) for k, v in template.items()):
         raise ValueError(
             tr("自动切换设置不完整或格式错误", "Automatic switching settings are incomplete or invalid")
         )
+    if any(type(name) is not str or name not in saved for name in data["awake_profiles"]):
+        raise ValueError(tr("保持屏幕常亮的方案无效", "Invalid keep-screen-on profile"))
     for key in TARGETS:
         if data[key] and data[key] not in saved:
             raise ValueError(
@@ -855,8 +860,8 @@ class Modes:
         group = Adw.PreferencesGroup(
             title=tr("默认方案", "Default profile"),
             description=tr(
-                "启用自定义规则后，如果上述条件和提醒条件均未满足，将采用此设置。",
-                "When rules are on, use this profile if no rules or alerts match.",
+                "选择恢复原方案时，最后一个匹配的程序退出后会恢复启动前的设置。其他生效的规则优先。",
+                "Restore the previous profile when the last matching app exits. Other matching rules take priority.",
             ),
         )
         self._target(group, "fallback")
@@ -953,12 +958,20 @@ class Modes:
                 self._profiles()
                 self._shown_rules = None
                 self._shown_profiles = deepcopy(list(self.saved.items()))
+            else:
+                for name, switch in self.awake_switches.items():
+                    switch.set_active(name in self.config.get("awake_profiles", ()))
             if self._shown_rules != self.items:
                 self._rules()
                 self._shown_rules = deepcopy(self.items)
             for key, row in self.targets.items():
                 name = self.config.get(key, "")
-                if getattr(row, "keys", None) != ["", *self.saved]:
+                keys = ["", *self.saved]
+                if key == "fallback":
+                    keys.append(None)
+                    if not name and self.config.get("restore_on_exit"):
+                        name = None
+                if getattr(row, "keys", None) != keys:
                     empty = (
                         tr("仅提醒", "Notify only")
                         if key == "alarm"
@@ -969,6 +982,8 @@ class Modes:
                         + profile_name(k, self.saved)
                         for k in self.saved
                     }
+                    if key == "fallback":
+                        choices[None] = tr("恢复程序启动前的方案", "Restore the previous profile")
                     _options(row, choices, name)
                 else:
                     row.set_selected(row.keys.index(name) if name in row.keys else 0)
@@ -1015,6 +1030,7 @@ class Modes:
             self.library.remove(row)
         self.profile_rows.clear()
         self.apply_buttons.clear()
+        self.awake_switches = {}
         if not self.saved:
             row = Adw.ActionRow(
                 title=tr("尚未保存方案", "No saved profiles"),
@@ -1043,21 +1059,45 @@ class Modes:
                 )
             )
             row.add_suffix(self._menu(name))
+            awake = Adw.SwitchRow(
+                title=tr("阻止自动锁屏和熄屏", "Prevent automatic screen locking and blanking"),
+                subtitle=tr(
+                    "仅在此方案生效时保持屏幕常亮。",
+                    "Keep the screen on only while this profile is active.",
+                ),
+                active=name in self.config.get("awake_profiles", ()),
+            )
+            awake.connect("notify::active", self._awake_changed, name)
+            self.awake_switches[name] = awake
+            row.add_row(awake)
             for key, value in profiles.visible_settings(values).items():
                 detail = profiles.describe(key, value)
                 if key == "offsets" and is_english():
                     detail = detail.replace("、", ", ")
                 row.add_row(
-                    Adw.ActionRow(
-                        title=profiles.NAMES[key],
-                        subtitle=detail,
-                        use_markup=False,
-                        subtitle_selectable=True,
+                    reading(
+                        Adw.ActionRow(
+                            title=profiles.NAMES[key],
+                            subtitle=detail,
+                            use_markup=False,
+                            subtitle_selectable=True,
+                        )
                     )
                 )
             row.set_expanded(name in expanded)
             self.library.add(row)
             self.profile_rows[name] = row
+
+    def _awake_changed(self, switch, _, name):
+        if self._updating or name not in self.saved:
+            return
+        selected = set(self.config.get("awake_profiles", ()))
+        if switch.get_active():
+            selected.add(name)
+        else:
+            selected.discard(name)
+        self.config["awake_profiles"] = [key for key in self.saved if key in selected]
+        self._changed()
 
     def _profile_subtitle(self, name):
         values = self.saved[name]
@@ -1242,7 +1282,6 @@ class Modes:
                 self.notify(tr("方案已变化，请重新选择。", "The profile changed. Select it again."))
                 return
             before = self.config.copy()
-            paused = previous != values and self._pause_affected({name})
             self.saved[name] = values
             self.config["profiles"] = self.saved
             if active:
@@ -1258,7 +1297,7 @@ class Modes:
                 self.config.update(before)
                 self.refresh()
                 return
-            self.notify(self._saved_message(paused))
+            self.notify(tr("方案已保存", "Profile saved"))
 
         if previous is None:
             store()
@@ -1278,8 +1317,8 @@ class Modes:
         policy = automation.compile_policy(self.config, self.saved)
         if previous != values and name in policy["profiles"] and policy["enabled"]:
             body += tr(
-                "引用该方案的规则会保留，自动切换将暂停。请在检查后恢复自动切换。",
-                " Rules using this profile will be kept. Automatic switching will pause until you resume it.",
+                "自动切换将使用更新后的方案。",
+                " Automatic switching will use the updated profile.",
             )
         _confirm(
             self.profiles,
@@ -1302,6 +1341,10 @@ class Modes:
         for key in (*TARGETS, "selected_profile"):
             if self.config.get(key) == original:
                 self.config[key] = name
+        if original in self.config.get("awake_profiles", ()):
+            self.config["awake_profiles"] = [
+                name if key == original else key for key in self.config["awake_profiles"]
+            ]
         if self._selection[0] == original:
             self._selection = (name, self._selection[1])
         row = self.profile_rows.pop(original, None)
@@ -1321,28 +1364,17 @@ class Modes:
         return False
 
     def _store(self, name, values, original=""):
-        changed = (original or name) != name or self.saved.get(name) != values
-        paused = changed and self._pause_affected({original or name})
         if original:
             self._rename(original, name)
         self.saved[name] = values
-        self._changed(self._saved_message(paused))
-
-    @staticmethod
-    def _saved_message(paused):
-        return (
-            tr(
-                "方案已保存，请检查后恢复自动切换。",
-                "Profile saved. Check your rules before resuming automatic switching.",
-            )
-            if paused
-            else tr("方案已保存", "Profile saved")
-        )
+        self._changed(tr("方案已保存", "Profile saved"))
 
     def _delete_profile(self, name):
         def delete():
             paused = self._pause_affected({name})
             del self.saved[name]
+            if name in self.config.get("awake_profiles", ()):
+                self.config["awake_profiles"].remove(name)
             self._clear_missing_selection()
             self.items[:] = [r for r in self.items if r["profile"] != name]
             for key in TARGETS:
@@ -1422,6 +1454,7 @@ class Modes:
             paused = complete or self._pause_affected(incoming.keys())
             if complete:
                 self.saved.clear()
+                self._shown_profiles = None
                 self.items[:] = data["rules"]
                 self.config.update({k: v for k, v in data.items() if k not in ("profiles", "rules")})
                 self.config["auto_paused"] = True
@@ -1603,7 +1636,10 @@ class Modes:
         if self._updating or row.get_selected() == Gtk.INVALID_LIST_POSITION:
             return
         name = _value(row)
-        if name == self.config.get(key, ""):
+        previous = self.config.get(key, "")
+        if key == "fallback" and not previous and self.config.get("restore_on_exit"):
+            previous = None
+        if name == previous:
             return
         if key == "alarm" and name:
             self.refresh()
@@ -1620,7 +1656,8 @@ class Modes:
                     lambda: self._set(key, name),
                 )
         elif key == "fallback":
-            self.config[key] = name
+            self.config["restore_on_exit"] = name is None
+            self.config[key] = name or ""
             self._rules_changed()
         elif key in ("ac", "dc"):
             active = self.config.get("switch")

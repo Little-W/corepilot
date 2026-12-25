@@ -77,10 +77,12 @@ def configure_memory():
 
 
 class Service:
-    def __init__(self, uid, root, power=None):
+    def __init__(self, uid, root, power=None, *, runtime=None):
         self.uid = uid
         self.path = root / f"automation-{uid}.json"
         self.sentinel = root / f"applying-{uid}"
+        self.program_path = runtime / f"program-{uid}.json" if runtime else None
+        self.program = None
         self.session = helper.Session()
         self.owner = None
         self.clients = set()
@@ -114,9 +116,32 @@ class Service:
             self.policy["enabled"] = False
             self.issue = "上次自动切换未完成，已暂停规则"
         self.engine = automation.Engine(self.policy, resuming=True)
+        if self.program_path and self.program_path.exists():
+            try:
+                data = json.loads(self.program_path.read_text())
+                automation.string(data["name"], 24, True)
+                for key in ("original", "applied"):
+                    if type(data[key]) is not dict:
+                        raise ValueError(key)
+                    if data[key]:
+                        controller.validate(data[key])
+                if profiles.expected(data["applied"], data["original"]) != data["applied"]:
+                    raise ValueError("参数不匹配")
+                self.program = data
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.issue = f"无法读取程序启动前的设置，{exc}"
         self.retry_time = 0
         self.failed = None
         self.stopping = False
+
+    def _blocked(self):
+        return bool(
+            self.holds
+            or (
+                self.session.pending is not None
+                and (not self.session.fan_override or self.session._restoring)
+            )
+        )
 
     def status(self):
         return dict(
@@ -126,7 +151,8 @@ class Service:
             reason=self.reason,
             issue=self.issue or self._notice(),
             revision=self.revision,
-            held=bool(self.owner or self.holds),
+            held=self._blocked(),
+            program_active=self.program is not None,
             count=len(self.policy["rules"]),
             power_owner=self.power.status(),
         )
@@ -184,7 +210,9 @@ class Service:
         if self.policy != policy or self.sentinel.exists():
             profiles.store(self.path, policy)
             self.policy = policy
-            self.engine = automation.Engine(policy)
+            if policy["enabled"] and not policy.get("restore_on_exit"):
+                self._save_program(None)
+            self.engine = automation.Engine(policy, resuming=True)
             self.failed = None
             self.retry_time = 0
             self.sentinel.unlink(missing_ok=True)
@@ -262,16 +290,19 @@ class Service:
                 self.issue = f"{self.reason}，重新读取硬件时出错，{exc}"[:460]
                 return {"service": self.status(), "refresh": True}
             return {"settings": result, "service": self.status()}
-        if op not in ("apply", "fan_override", "keep", "revert"):
+        if op not in ("apply", "activate_profile", "fan_override", "keep", "revert"):
             raise ValueError("未知操作")
-        if op == "apply":
-            name = automation.string(msg.get("name", ""), 24, True)
+        if op in ("activate_profile", "fan_override"):
+            if client not in self._power_clients or not self.power.status()["active"]:
+                raise PermissionError("请先通过当前连接接管系统电源管理")
+        if op in ("apply", "activate_profile"):
+            if op == "activate_profile" and msg.keys() != {"op", "name", "patch", "expected"}:
+                raise ValueError("请求无效")
+            name = automation.string(msg.get("name", ""), 24, op == "apply")
             if self.owner is not None:
                 raise RuntimeError("已有待确认的设置")
             self.candidate = name
         elif op == "fan_override":
-            if client not in self._power_clients or not self.power.status()["active"]:
-                raise PermissionError("请先通过当前连接接管系统电源管理")
             if self.session.pending is not None and self.owner is not client:
                 raise RuntimeError("请等待当前设置恢复")
         elif self.owner is not client:
@@ -280,13 +311,16 @@ class Service:
         try:
             if op == "fan_override":
                 reply = self.session.override_fans(msg)
+            elif op == "activate_profile":
+                reply = self._apply_profile(msg["patch"], msg["expected"])
             else:
                 reply = self.session.handle(msg)
         finally:
             self.owner = client if self.session.pending is not None else None
-        if op == "apply":
+        if op in ("apply", "activate_profile"):
             self._candidate_controls = reply["settings"]
-        if op == "keep":
+        if op in ("keep", "activate_profile"):
+            self._save_program(None)
             self._track(self._candidate_controls)
             self.active = self.candidate
             self.rule = self.issue = ""
@@ -299,6 +333,12 @@ class Service:
             reply["fan_override"] = True
         reply["service"] = self.status()
         return reply
+
+    def _apply_profile(self, patch, expected):
+        """Apply and verify the profile within a single service request."""
+        result = self.session.handle(dict(op="apply", patch=patch, expected=expected))
+        self.session.handle({"op": "keep"})
+        return {"kept": True, "settings": result["settings"], "previous": result["previous"]}
 
     def recover(self):
         if self.session.pending is None:
@@ -317,32 +357,109 @@ class Service:
             if self.session.pending is None:
                 self.owner = None
 
+    def _save_program(self, state):
+        if self.program == state:
+            return
+        self.program = state
+        if self.program_path:
+            try:
+                if state is None:
+                    self.program_path.unlink(missing_ok=True)
+                else:
+                    profiles.store(self.program_path, state)
+            except OSError:
+                logging.exception("Could not update the current program's settings in /run")
+
+    @staticmethod
+    def _overlay(base, changes):
+        result = base | changes
+        if "offsets" in changes:
+            result["offsets"] = base.get("offsets", {}) | changes["offsets"]
+        if "epp" in changes:
+            result.pop("epp_value", None)
+        elif "epp_value" in changes:
+            result.pop("epp", None)
+        return result
+
+    def _end_fan_override(self):
+        writer = self.owner
+        try:
+            reply = self.recover()
+        except Exception as exc:
+            self.issue = f"风扇恢复失败，{exc}"[:460]
+            reply = dict(error=self.issue, **self.pending_reply(writer))
+        if writer and not writer.is_closing():
+            try:
+                writer.write(encode(dict(op="timeout", switching_profile=True, **reply)))
+            except (OSError, RuntimeError):
+                pass
+        return self.session.pending is None
+
     def transition(self, index, name):
         self.rule = "" if index < 0 else self.policy["rules"][index].get("name") or f"规则 {index + 1}"
-        if not name:
+        entering = (
+            self.policy.get("restore_on_exit")
+            and index >= 0
+            and self.policy["rules"][index].get("program")
+        )
+        returning = self.program is not None and not entering
+        if not name and not returning:
             gpu_boost.restore()
             return True
+        if self.session.fan_override:
+            if name == self.active and not returning:
+                self.reason = self.rule or "默认方案"
+                return True
+            if not self._end_fan_override():
+                return False
         self.sentinel.touch(mode=0o600)
         try:
             old = controller.read_settings()
-            desired = self.policy["profiles"][name]
-            patch = profiles.mode_patch(old, desired, profiles.mode_diff(old, desired))
-            settings = old
-            if patch:
-                reply = self.session.handle(
-                    dict(op="apply", patch=patch, expected=profiles.expected(old, patch))
+            desired = self.policy["profiles"][name] if name else {}
+            warnings = []
+            if returning:
+                restore, warnings = helper._restore_patch(
+                    self.program["original"], self.program["applied"], old
                 )
-                self.session.handle({"op": "keep"})
+                desired = self._overlay(restore, desired)
+            changes = profiles.mode_diff(old, desired) if name else profiles.diff(old, desired)
+            patch = profiles.mode_patch(old, desired, changes)
+            settings = old
+            previous = {}
+            if patch:
+                reply = self._apply_profile(patch, profiles.expected(old, patch))
                 settings = reply["settings"]
-            announce = name != self.active and bool(self.active or patch or self.rule)
+                previous = reply["previous"]
+            reason = self.rule or "默认方案"
+            if entering:
+                state = self.program or dict(name=self.active, original={}, applied={})
+                # Keep one representation across programs using numeric and named preferences.
+                for key, other in (("epp", "epp_value"), ("epp_value", "epp")):
+                    if key in previous and other in state["original"]:
+                        previous = {k: v for k, v in previous.items() if k != key}
+                        previous[other] = state["original"][other]
+                        break
+                self._save_program(
+                    dict(
+                        name=state["name"],
+                        original=self._overlay(previous, state["original"]),
+                        applied=self._overlay(state["applied"], profiles.expected(settings, previous)),
+                    )
+                )
+            elif returning:
+                if not name:
+                    name = self.program["name"] if not warnings else ""
+                    reason = "程序已退出"
+                self._save_program(None)
+            announce = name != self.active and bool(self.active or patch or self.rule or returning)
             self._track(settings)
             self.active = name
-            self.reason = self.rule or "默认方案"
-            self.issue = ""
+            self.reason = reason
+            self.issue = "。".join(warnings)
             self.revision += 1
             logging.info("Applied profile %r", name)
         except Exception as exc:
-            self.issue = f"自动应用 {name} 失败，{exc}"[:460]
+            self.issue = f"自动应用 {name or '原设置'} 失败，{exc}"[:460]
             logging.warning("%s", self.issue)
             self.recover()
             self.sentinel.unlink(missing_ok=True)
@@ -377,13 +494,15 @@ class Service:
         self._owned = True
         if self.owner is None and not self.holds:
             self._check_controls(now)
-        if self.owner is not None or self.holds or not self.policy["enabled"]:
+        if self._blocked() or not self.policy["enabled"]:
             self.engine.since = {
                 i: start for i, start in self.engine.since.items() if i in self.engine.latched
             }
             return
         rules = self.policy["rules"]
         names = {r["program"] for r in rules if r.get("program")}
+        if self.session.fan_override and self.engine.active is None and not (names or self.program):
+            return
         programs = automation.running(self.uid, names)
         values = self.meter.sample()
         if any(r.get("metric") in ("gpu", "gpu_load") for r in rules):
@@ -521,7 +640,7 @@ class Service:
 
 
 async def run(uid):
-    app = Service(uid, Path("/var/lib/corepilot"))
+    app = Service(uid, Path("/var/lib/corepilot"), runtime=Path(SOCKET).parent)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

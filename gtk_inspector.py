@@ -12,6 +12,7 @@ from gi.repository import Adw, Gtk, Pango
 
 from gtk_controls import button, group, note, page_body
 from gtk_specs import limit_list, limit_name
+from gtk_style import reading
 
 _DOMAINS = {
     "CORE": tr("处理器核心", "CPU cores"),
@@ -196,6 +197,7 @@ class Inspector(Gtk.ScrolledWindow):
                 value.set_justify(Gtk.Justification.RIGHT)
                 value.set_xalign(1)
                 value.set_selectable(True)
+                reading(value)
                 value.set_hexpand(True)
                 row.add_suffix(value)
                 section.add(row)

@@ -158,6 +158,11 @@ def exercise():
             checks.assertIn(tr("已应用", "Active"), c.modes.profile_rows["我的配置"].get_subtitle())
             c.receive(dict(op="read", settings=custom | {"pl1": 45}))
             checks.assertEqual(ui.mode.get_label(), tr("性能优先", "Performance"))
+            c.config["auto_paused"] = True
+            c.sync()
+            checks.assertEqual(ui.owner.get_label(), tr("自动切换已暂停", "Auto switching paused"))
+            c.config["auto_paused"] = False
+            c.sync()
             checks.assertIsNotNone(c.power_tray)
             checks.assertNotEqual(c.tray._service, c.power_tray._service)
             checks.assertNotEqual(c.tray._bus.get_unique_name(), c.power_tray._bus.get_unique_name())
@@ -167,7 +172,6 @@ def exercise():
             checks.assertTrue(c.quick.get_visible())
             checks.assertFalse(c.win.get_visible())
             c.quick.scales["dell_fan_cpu"].set_value(21)
-            c.quick.apply.emit("clicked")
             checks.assertEqual(client_bus.send.call_args.args, ("fan_override",))
             checks.assertEqual(client_bus.send.call_args.kwargs["patch"], {"dell_fan_cpu": 21})
             checks.assertEqual(client_bus.send.call_args.kwargs["seconds"], 0)
@@ -182,7 +186,7 @@ def exercise():
                 )
             )
             checks.assertFalse(ui.keep.get_visible())
-            checks.assertFalse(c.quick.keep.get_visible())
+            checks.assertTrue(c.quick.restore.get_visible())
             checks.assertIn(tr("不限时", "until you restore"), c.status_text())
             c.quick.restore.emit("clicked")
             checks.assertEqual(client_bus.send.call_args.args, ("revert",))

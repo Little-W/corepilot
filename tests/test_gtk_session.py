@@ -13,7 +13,7 @@ try:
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gdk
+    from gi.repository import Adw, Gdk, Gtk
 except (ImportError, ValueError) as exc:
     raise unittest.SkipTest(str(exc)) from exc
 
@@ -146,6 +146,34 @@ class SessionTests(unittest.TestCase):
         s.quick.get_visible.return_value = True
         s.receive(sample)
         self.assertEqual(s.sync.call_count, 2)
+
+    def test_game_and_original_with_identical_settings_keep_distinct_names(self):
+        s = self.s
+        self.clock.localtime.return_value = Mock(tm_hour=12, tm_min=30)
+        s.remember_profile("日常均衡")
+        s.saved["游戏模式"] = deepcopy(s.saved["日常均衡"])
+        self.server.configure(
+            dict(
+                enabled=True,
+                rules=[dict(profile="游戏模式", program="HTGame.exe")],
+                profiles={"游戏模式": s.saved["游戏模式"]},
+                fallback="",
+                restore_on_exit=True,
+            )
+        )
+        with patch.object(automation, "running", return_value={"HTGame.exe"}) as running:
+            self.server.tick(100)
+            s.read()
+            self.reply("read")
+            self.assertEqual(s.selected_profile, "游戏模式")
+            self.assertEqual(s.config["selected_profile"], "日常均衡")
+            running.return_value = set()
+            self.server.tick(101)
+            s.read()
+            self.reply("read")
+        self.assertEqual(s.selected_profile, "日常均衡")
+        self.cpu_write.assert_not_called()
+        self.dell_write.assert_not_called()
 
     def test_automatic_switch_notification_and_reconnect(self):
         s = self.s
@@ -304,8 +332,9 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(q.get_visible())
         q.custom_buttons["游戏"].emit("clicked")
         self.assertFalse(q.custom.get_popover().get_visible())
-        self.assertEqual(q.review_title.get_label(), "游戏")
-        q.cancel_review()
+        self.reply("read")
+        self.assertEqual(self.reply("activate_profile")["name"], "游戏")
+        self.assertEqual(self.cpu["pl1"], 55)
         self.assertFalse(s.quick_editing)
         self.assertFalse(self.requests)
         del s.saved["游戏"], s.saved["编译"]
@@ -313,22 +342,21 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(q.custom.get_sensitive())
         self.assertFalse(q.custom_buttons)
 
-    def test_tray_profile_keeps_main_window_hidden_and_supports_confirmation(self):
+    def test_tray_profile_activates_once_and_keeps_main_window_hidden(self):
         q = self.panel()
         s = self.s
         s.saved["渲染"] = {"pl1": 52, "dell_fan_gpu": 31}
         q.refresh()
         q.custom_buttons["渲染"].emit("clicked")
-        self.assertTrue(s.quick_editing)
-        self.assertIn("52", q.changes.get_label())
-        self.assertFalse(self.requests)
-        q.confirm.emit("clicked")
-        self.assertEqual(self.reply("apply")["name"], "渲染")
+        q.custom_buttons["渲染"].emit("clicked")
         self.assertFalse(q.custom.get_sensitive())
         self.assertFalse(q.plans.get_sensitive())
-        self.assertTrue(q.keep.get_visible())
-        q.keep.emit("clicked")
-        self.reply("keep")
+        self.reply("read")
+        self.assertEqual(self.reply("activate_profile")["name"], "渲染")
+        self.assertFalse(s.pending)
+        self.assertIsNone(self.server.session.pending)
+        self.assertEqual(s.undo, {"pl1": 45, "dell_fan_gpu": 0})
+        self.assertFalse(self.requests)
         self.assertEqual(q.custom_name.get_label(), "渲染")
         self.assertTrue(q.custom_buttons["渲染"].has_css_class("selected"))
         self.assertEqual(self.device["dell_fan_gpu"], 31)
@@ -337,23 +365,83 @@ class SessionTests(unittest.TestCase):
         s.win.present.assert_not_called()
         s.shell.confirm.assert_not_called()
 
-    def test_profile_preview_cancel_blur_and_late_callback(self):
+    def test_quick_profile_switch_can_finish_after_hiding_panel(self):
         q = self.panel()
         q.plan_buttons["性能优先"].emit("clicked")
-        self.assertTrue(q.pending_action)
-        q.cancel_review()
-        self.assertFalse(self.s.quick_editing)
-        q.plan_buttons["性能优先"].emit("clicked")
         q.set_visible(False)
-        q.confirm.emit("clicked")
+        self.reply("read")
+        self.reply("activate_profile")
+        self.assertEqual(self.s.selected_profile, "性能优先")
+        self.assertFalse(self.s.pending or self.s.quick_editing)
+        q.plan_buttons["日常均衡"].emit("clicked")
         self.assertFalse(self.requests)
-        self.assertFalse(self.s.quick_editing)
-        self.assertIsNone(q.pending_action)
-        q.toggle()
-        q.plan_buttons["性能优先"].emit("clicked")
-        self.s.controls.fields["pl1"].set_value(61)
-        q.confirm.emit("clicked")
+        self.s.win.present.assert_not_called()
+        self.s.shell.confirm.assert_not_called()
+
+    def test_profile_switch_rechecks_saved_profile_and_recovers_on_error(self):
+        q = self.panel()
+        s = self.s
+        s.saved["游戏"] = {"pl1": 60}
+        q.refresh()
+        q.custom_buttons["游戏"].emit("clicked")
+        s.saved["游戏"]["pl1"] = 56
+        self.reply("read")
         self.assertFalse(self.requests)
+        q.custom_buttons["游戏"].emit("clicked")
+        self.reply("read")
+        self.reply("activate_profile", error="无法切换")
+        self.reply("read")
+        self.assertFalse(s.pending or s.working or self.requests)
+        self.assertNotEqual(s.selected_profile, "游戏")
+        self.assertFalse(s.undo)
+        self.assertTrue(q.plans.get_sensitive())
+
+    def test_quick_panel_cannot_accept_or_cancel_main_window_trial(self):
+        q = self.panel()
+        self.trial()
+        self.assertFalse(q.plans.get_sensitive())
+        self.assertFalse(q.restore.get_visible())
+        self.assertFalse(q.auto.get_visible())
+        q.restore.emit("clicked")
+        self.assertFalse(self.requests)
+        self.s.finish(False)
+        self.reply("revert")
+
+    def test_slider_drag_submits_on_release_and_resets_on_error(self):
+        q = self.panel()
+        slider = q.scales["dell_fan_cpu"]
+        slider.set_state_flags(Gtk.StateFlags.ACTIVE, False)
+        for value in (22, 58, 91):
+            slider.set_value(value)
+        self.assertTrue(self.s.quick_editing)
+        self.assertFalse(self.requests)
+        slider.unset_state_flags(Gtk.StateFlags.ACTIVE)
+        request = self.reply("fan_override", error="未能修改风扇")
+        self.assertEqual(request["patch"], {"dell_fan_cpu": 91})
+        self.reply("read")
+        self.assertEqual(slider.get_value(), 7)
+        self.assertFalse(self.s.pending or self.s.quick_editing or self.requests)
+
+    def test_both_fans_auto_sends_one_request(self):
+        q = self.panel()
+        self.device.update(dell_fan_gpu=28)
+        self.s.read()
+        self.reply("read")
+        q.auto.emit("clicked")
+        self.assertEqual(self.reply("fan_override")["patch"], {"dell_fan_cpu": 0, "dell_fan_gpu": 0})
+        self.assertFalse(self.requests)
+
+    def test_temporary_fans_allow_switches_and_end_with_a_profile_change(self):
+        s = self.s
+        self.panel()
+        s.adjust_fans({"dell_fan_cpu": 80}, 0)
+        self.reply("fan_override")
+        self.assertTrue(s.temporary_fans)
+        s.maintain(100)
+        self.assertFalse(any(x.get("op") == "hold" and x["value"] for x in self.requests))
+        s.receive(dict(op="timeout", switching_profile=True, restored=True, fan_override=True))
+        self.assertFalse(s.pending)
+        self.assertFalse(s.temporary_fans)
 
     def test_tray_fans_timer_and_renewal_preserve_profile_and_first_readings(self):
         q = self.panel()
@@ -361,11 +449,9 @@ class SessionTests(unittest.TestCase):
         saved = deepcopy(s.saved)
         self.assertIn("2210", q.readouts["dell_fan_gpu"].get_label())
         self.assertIn("88%", q.summary.get_label())
-        q.scales["dell_fan_cpu"].set_value(90)
         q.duration_buttons[1800].set_active(True)
-        self.assertTrue(q.apply.get_sensitive())
         self.assertFalse(self.requests)
-        q.apply.emit("clicked")
+        q.scales["dell_fan_cpu"].set_value(90)
         self.assertEqual(
             self.reply("fan_override"),
             {
@@ -375,7 +461,6 @@ class SessionTests(unittest.TestCase):
                 "expected": {"dell_fan_cpu": 7},
             },
         )
-        self.assertFalse(q.keep.get_visible())
         self.assertTrue(q.restore.get_visible())
         self.assertTrue(s.temporary_fans)
         self.assertTrue(s.pending)
@@ -392,8 +477,8 @@ class SessionTests(unittest.TestCase):
         q.toggle()
         self.assertTrue(q.duration_buttons[1800].get_active())
         q.duration_buttons[300].set_active(True)
+        self.assertEqual(self.reply("fan_override")["seconds"], 300)
         q.scales["dell_fan_gpu"].set_value(56)
-        q.apply.emit("clicked")
         self.assertEqual(self.reply("fan_override")["seconds"], 300)
         self.assertIn("5:00", s.status_text())
         q.restore.emit("clicked")
@@ -412,41 +497,30 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(q.duration_buttons[0].get_active())
         self.assertEqual(q.duration_buttons[0].get_label(), tr("不限时", "No limit"))
         q.duration_buttons[300].set_active(True)
-        self.assertFalse(q.apply.get_sensitive())
         self.assertFalse(s.quick_editing)
         q.set_visible(False)
         q.toggle()
         self.assertEqual(q.seconds, 0)
         q.scales["dell_fan_gpu"].set_value(42)
-        q.apply.emit("clicked")
         self.assertEqual(self.reply("fan_override")["seconds"], 0)
         self.assertIn(tr("不限时", "until you restore"), q.hint.get_label())
-        self.assertFalse(q.apply.get_sensitive())
         self.dell_write.reset_mock()
-        q.duration_buttons[900].set_active(True)
-        q.refresh()
-        self.assertTrue(s.quick_editing)
-        self.assertTrue(q.apply.get_sensitive())
-        self.assertEqual(q.apply.get_label(), tr("更新时长", "Update duration"))
         with patch.object(s, "adjust_fans", wraps=s.adjust_fans) as adjust:
-            q.apply.emit("clicked")
+            q.duration_buttons[900].set_active(True)
             adjust.assert_called_once_with({"dell_fan_cpu": 7, "dell_fan_gpu": 42}, 900)
         renewal = self.reply("fan_override")
         self.assertEqual(renewal["patch"], {"dell_fan_gpu": 42})
         self.assertEqual(renewal["expected"], renewal["patch"])
         self.assertEqual(s.fan_duration, 900)
         self.assertIn("15:00", q.hint.get_label())
-        self.assertFalse(q.apply.get_sensitive())
         self.assertFalse(s.quick_editing)
         q.duration_buttons[0].set_active(True)
-        self.assertTrue(q.apply.get_sensitive())
-        q.apply.emit("clicked")
         self.assertEqual(self.reply("fan_override")["seconds"], 0)
         self.dell_write.assert_not_called()
         self.assertEqual(s.fan_duration, 0)
         self.assertTrue(s.temporary_fans)
-        self.assertFalse(q.apply.get_sensitive())
         q.duration_buttons[300].set_active(True)
+        self.assertEqual(self.reply("fan_override")["seconds"], 300)
         q.restore.emit("clicked")
         self.reply("revert")
         self.assertFalse(s.pending or s.quick_editing)
@@ -462,7 +536,9 @@ class SessionTests(unittest.TestCase):
         q.refresh()
         self.assertFalse(q.scales["dell_fan_gpu"].get_sensitive())
         q.auto.emit("clicked")
-        self.assertEqual(q._patch(), {"dell_fan_cpu": 0})
+        self.assertEqual(self.reply("fan_override")["patch"], {"dell_fan_cpu": 0})
+        q.restore.emit("clicked")
+        self.reply("revert")
         for flag in ("monitor", "edited", "lost"):
             s.config["monitor"] = flag == "monitor"
             s.bridge.ready = flag != "lost"
@@ -472,9 +548,8 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(q.custom.get_sensitive())
             self.assertFalse(q.duration.get_sensitive())
             q.custom_buttons["游戏"].emit("clicked")
-            self.assertIsNone(q.pending_action)
-            self.assertFalse(q.apply.get_sensitive())
-            q.apply.emit("clicked")
+            self.assertFalse(s.quick_editing)
+            q.auto.emit("clicked")
             self.assertFalse(self.requests)
         q.set_visible(False)
         self.assertFalse(s.quick_editing)
@@ -484,7 +559,6 @@ class SessionTests(unittest.TestCase):
         s = self.s
         q.duration_buttons[300].set_active(True)
         q.scales["dell_fan_cpu"].set_value(70)
-        q.apply.emit("clicked")
         self.reply("fan_override")
         s.receive(
             dict(
@@ -497,7 +571,6 @@ class SessionTests(unittest.TestCase):
             )
         )
         self.assertTrue(s.recovery_only)
-        self.assertFalse(q.keep.get_visible())
         self.assertFalse(q.scales["dell_fan_cpu"].get_sensitive())
         self.assertTrue(q.restore.get_sensitive())
         s.receive(dict(op="timeout", **self.server.recover()))
@@ -518,22 +591,18 @@ class SessionTests(unittest.TestCase):
         self.cpu.update(pl1=42)
         self.reply("read")
         self.assertEqual(s.startup["pl1"], 45)
-        self.assertFalse(self.requests)
-        self.confirm()
         self.assertEqual(
-            self.reply("apply"),
+            self.reply("activate_profile"),
             dict(
-                op="apply",
+                op="activate_profile",
                 name="剪辑",
                 patch={"pl1": 55, "offsets": {"core": -20}},
                 expected={"pl1": 42, "offsets": {"core": 0}},
             ),
         )
-        self.assertFalse(s.available)
-        s.finish(True)
-        s.finish(True)
-        self.assertEqual(len(self.requests), 1)
-        self.reply("keep")
+        self.assertFalse(s.pending)
+        s.shell.confirm.assert_not_called()
+        self.assertFalse(self.requests)
         self.assertTrue(s.available)
         self.assertEqual(s.service["active"], "剪辑")
         self.assertEqual(s.undo, {"pl1": 42, "offsets": {"core": 0}})
@@ -567,20 +636,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(s.selected_profile, "性能优先")
         self.assertTrue(s.profile_applied)
 
-    def test_only_confirmed_selection_survives_restart(self):
+    def test_successful_profile_selection_survives_restart(self):
         s = self.s
         s.saved["静音工作"] = {"pl1": 30}
-        for keep in (False, True):
-            s.profile("静音工作")
-            self.reply("read")
-            self.confirm()
-            self.reply("apply")
-            self.assertEqual(s.selected_profile, "日常均衡")
-            self.assertFalse(s.profile_applied)
-            s.finish(keep)
-            self.reply("keep" if keep else "revert")
-            self.assertEqual(s.selected_profile, "静音工作" if keep else "日常均衡")
-            self.assertTrue(s.profile_applied)
+        s.profile("静音工作")
+        self.reply("read")
+        self.assertEqual(s.selected_profile, "日常均衡")
+        self.reply("activate_profile")
+        self.assertEqual(s.selected_profile, "静音工作")
+        self.assertTrue(s.profile_applied)
+        self.assertFalse(s.pending)
         bridge = s.bridge
         s.init_session(s.filename)
         self.assertEqual(s.config["selected_profile"], "静音工作")
@@ -624,12 +689,11 @@ class SessionTests(unittest.TestCase):
             s.modes._save_snapshot(name, current, active=True)
             confirm.call_args.args[4]()
         self.assertEqual(s.cpu_changes(), {"pl1": 36})
-        self.assertEqual(self.reply("configure")["policy"], automation.IDLE)
+        self.assertFalse(s.config.get("auto_paused"))
         self.assertEqual(s.selected_profile, name)
         self.assertEqual(self.saved_config()["profiles"][name], current)
-        s.config["auto_paused"] = False
-        s.changed()
         policy = self.reply("configure")["policy"]
+        self.assertTrue(policy["enabled"])
         self.assertEqual(policy["rules"][0]["profile"], name)
         self.assertEqual(policy["profiles"][name], current)
         restored = gtk_session.Session()
@@ -638,6 +702,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(restored.config["selected_profile"], name)
         self.assertEqual(restored.config["ac"], name)
         self.assertEqual(restored.config["selected_context"], current)
+        self.assertTrue(restored.last_policy["enabled"])
         self.cpu_write.assert_not_called()
         self.dell_write.assert_not_called()
 

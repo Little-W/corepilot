@@ -20,6 +20,16 @@ PlasmaCore.Window {
     mainItem: PowerPanel {
         id: panel
         dataState: host.state
+        Rectangle {
+            z: -1
+            anchors.fill: parent
+            anchors.leftMargin: -Math.max(0, popup.leftPadding - 1)
+            anchors.topMargin: -Math.max(0, popup.topPadding - 1)
+            anchors.rightMargin: -Math.max(0, popup.rightPadding - 1)
+            anchors.bottomMargin: -Math.max(0, popup.bottomPadding - 1)
+            radius: 14
+            color: panel.dark ? "#59242932" : "#70f8f9fc"
+        }
         onCommand: (op, value) => {
             host.send(op, value)
             if (op === "close")

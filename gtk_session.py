@@ -64,7 +64,6 @@ class Session:
         self.scheduled = None
         self.previous_mode = "balanced"
         self.previous_fans = {}
-        self.trial_profile = ""
         self.capture_requested = False
         self.requested = ""
         self.bridge = None
@@ -99,6 +98,10 @@ class Session:
         remembered = self.config.get("selected_profile")
         if not self.settings or not self.bridge or not self.bridge.ready:
             return ""
+        if self.service.get("program_active"):
+            active = self.service.get("active")
+            if self.matches_profile(active, explicit=True):
+                return active
         if self.matches_profile(remembered):
             return remembered
         return next((name for name in self.saved if self.matches_profile(name)), "")
@@ -287,7 +290,7 @@ class Session:
             or self.quick_editing
             or self.win.get_visible_dialog() is not None
             or self.working
-            or self.pending
+            or (self.pending and (not self.temporary_fans or self.recovery_only))
         )
         if (hold and now >= self.hold_at) or (not hold and self.hold_at):
             self.bridge.send("hold", value=hold)
@@ -389,8 +392,10 @@ class Session:
                 self.save()
             active = self.service.get("active")
             if (
-                self.revision is not None or self.service.get("enabled")
-            ) and self.revision != self.service.get("revision"):
+                (self.revision is not None or self.service.get("enabled"))
+                and self.revision != self.service.get("revision")
+                and not self.service.get("program_active")
+            ):
                 self.remember_profile(active)
         if not self.startup:
             self.startup = profiles.snapshot(self.settings)
@@ -425,7 +430,6 @@ class Session:
         self.working = self.pending = self.recovery_only = False
         self.temporary_fans = False
         self.fan_duration = 0
-        self.trial_profile = ""
         self.hold_at = 0
         self.service = {"issue": reason}
         self.sync()
@@ -472,6 +476,13 @@ class Session:
                 if reason and reason != title:
                     text += " · " + reason
                 self.notify(text, automatic=True)
+            elif not name and not error and self.config.get("notifications", True):
+                self.notify(
+                    tr(
+                        "已恢复程序启动前的设置。", "Restored the settings from before the app started."
+                    ),
+                    automatic=True,
+                )
             self.sync()
             return
         if op == "configure":
@@ -509,7 +520,6 @@ class Session:
         if error:
             self.scheduled = None
             self.capture_requested = False
-            self.trial_profile = ""
             if msg.get("pending"):
                 self.pending = True
                 self.temporary_fans = bool(msg.get("fan_override"))
@@ -518,8 +528,9 @@ class Session:
                     if msg.get("unlimited"):
                         self.fan_duration = 0
                     self.deadline = time.monotonic() + msg["seconds"]
-            elif op in ("keep", "revert", "timeout", "fan_override"):
+            elif op in ("keep", "revert", "timeout", "fan_override", "activate_profile"):
                 self.pending = self.temporary_fans = False
+                self.recovery_only = False
                 if "settings" not in msg:
                     self.read()
             self.notify(error)
@@ -540,15 +551,16 @@ class Session:
             self.deadline = time.monotonic() + msg["seconds"]
         elif msg.get("kept"):
             self.pending = self.temporary_fans = False
-            self.remember_profile(self.service.get("active") or self.trial_profile)
-            self.trial_profile = ""
-            self.undo = self.previous
+            self.remember_profile(self.service.get("active", ""))
+            self.undo = msg["previous"] if op == "activate_profile" else self.previous
             self.revision = self.service.get("revision")
-            self.notify(tr("已保留设置。", "Settings kept."))
+            if op != "activate_profile":
+                self.notify(tr("已保留设置。", "Settings kept."))
         elif op in ("timeout", "revert") or msg.get("restored"):
             self.pending = self.temporary_fans = False
-            self.trial_profile = ""
-            self.notify(tr("已恢复调整前的参数。", "Previous settings restored."))
+            self.recovery_only = False
+            if not msg.get("switching_profile"):
+                self.notify(tr("已恢复调整前的参数。", "Previous settings restored."))
         elif op == "read":
             if self.capture_requested:
                 self.capture_requested = False
@@ -573,7 +585,8 @@ class Session:
     def schedule(self, patch, name=""):
         if self.closing:
             return
-        self.win.present()
+        if not name:
+            self.win.present()
         if not self.available:
             self.notify(
                 tr(
@@ -628,8 +641,13 @@ class Session:
         except ValueError as exc:
             self.notify(str(exc))
 
-    def submit(self, desired, name="", *, confirm=None):
+    def submit(self, desired, name=""):
         if not self.available:
+            return
+        if name and (self.saved.get(name) != desired or self.edited()):
+            self.notify(
+                tr("方案或设置已有变化，请重新选择。", "Settings changed. Select the profile again.")
+            )
             return
         try:
             patch = (
@@ -651,6 +669,9 @@ class Session:
             before = profiles.expected(self.settings, patch)
             controls = profiles.mode_patch(self.settings, desired, patch)
             original = profiles.expected(self.settings, controls)
+            if name:
+                self.request("activate_profile", patch=controls, expected=original, name=name)
+                return
             lines = [
                 f"{profiles.NAMES[k]}　{profiles.describe(k, before[k])} → {profiles.describe(k, v)}"
                 for k, v in profiles.visible_settings(patch).items()
@@ -673,12 +694,11 @@ class Session:
             )
 
         def send():
-            if self.available and (confirm is None or not self.quick_block()):
-                self.trial_profile = name
-                self.request("apply", patch=controls, expected=original, name=name)
+            if self.available:
+                self.request("apply", patch=controls, expected=original, name="")
 
-        (confirm or self.shell.confirm)(
-            profile_name(name, self.saved) or tr("应用硬件设置", "Apply hardware settings"),
+        self.shell.confirm(
+            tr("应用硬件设置", "Apply hardware settings"),
             "\n".join(lines),
             tr("临时应用", "Try changes"),
             send,
@@ -731,8 +751,8 @@ class Session:
             if self.temporary_fans:
                 if not self.fan_duration:
                     return tr(
-                        "风扇调节不限时，可手动恢复，退出程序后自动恢复",
-                        "Fan settings stay active until you restore them or quit",
+                        "风扇调节不限时，切换方案或退出时恢复",
+                        "Fan settings stay active until you restore them, switch profiles or quit",
                     )
                 left = max(0, math.ceil(self.deadline - time.monotonic()))
                 return (

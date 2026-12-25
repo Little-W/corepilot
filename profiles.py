@@ -333,6 +333,7 @@ def checked_config(data):
         "unclean",
         "monitor",
         "rules_enabled",
+        "restore_on_exit",
         "auto_paused",
     ):
         if key in result and type(result[key]) is not bool:
@@ -379,6 +380,10 @@ def checked_config(data):
             result.update(switch=False, alarm="", rules_enabled=False)
     elif "profiles" in data:
         result.update(switch=False, alarm="", rules_enabled=False)
+    result.pop("awake_profiles", None)
+    if isinstance(data.get("awake_profiles"), list):
+        awake = {name for name in data["awake_profiles"] if isinstance(name, str)}
+        result["awake_profiles"] = [name for name in result.get("profiles", {}) if name in awake]
     if "rules" in data or "fallback" in data:
         from automation import check_rule
 

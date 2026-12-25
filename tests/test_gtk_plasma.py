@@ -176,9 +176,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn("Battery 78%", en["summary"])
         for name in ("性能优先", "Performance", "工作室"):
             self.panel.command("profile", name)
-            self.client.submit.assert_called_with(
-                self.client.saved[name], name, confirm=self.panel._review
-            )
+            self.client.profile.assert_called_with(name)
 
     @unittest.skipUnless(shutil.which("qmltestrunner6"), "需要 Qt 6 Quick Test")
     def test_qml_languages(self):
@@ -208,32 +206,24 @@ class PanelTests(unittest.TestCase):
         c.quick_block.return_value = "仅监测"
         panel.command("profile", "安静")
         panel.command("fans", '{"cpu":5,"seconds":300}')
-        c.submit.assert_not_called()
+        c.profile.assert_not_called()
         c.adjust_fans.assert_not_called()
 
-    def test_profile_review_confirm_and_revert(self):
+    def test_direct_profile_selection_and_main_trial_isolation(self):
         panel, c = self.panel, self.client
-        send = Mock()
-        c.submit.side_effect = lambda data, name, confirm: confirm(name, "差异", "应用", send)
         panel.command("profile", "安静")
-        self.assertIn("安静", panel.state()["review"])
-        self.assertTrue(c.quick_editing)
-        panel.command("cancel", "")
-        panel.command("confirm", "")
-        send.assert_not_called()
-        panel.command("profile", "安静")
-        panel.command("confirm", "")
-        panel.command("confirm", "")
-        send.assert_called_once()
+        c.profile.assert_called_once_with("安静")
         self.assertFalse(c.quick_editing)
+        self.assertNotIn("review", panel.state())
         c.pending = True
+        panel.command("profile", "安静")
         panel.command("keep", "")
-        c.finish.assert_called_once_with(True)
-        c.temporary_fans = True
-        panel.command("keep", "")
-        c.finish.assert_called_once()
         panel.command("revert", "")
-        c.finish.assert_called_with(False)
+        c.profile.assert_called_once()
+        c.finish.assert_not_called()
+        c.temporary_fans = True
+        panel.command("revert", "")
+        c.finish.assert_called_once_with(False)
 
     def test_only_changed_fans_and_authorized_durations(self):
         panel, c = self.panel, self.client
@@ -256,17 +246,16 @@ class PanelTests(unittest.TestCase):
         c.adjust_fans.assert_called_once_with({"dell_fan_cpu": 8}, 900)
         self.assertFalse(c.quick_editing)
 
-    def test_close_discards_preview_and_delayed_commands(self):
+    def test_close_discards_drag_and_delayed_commands(self):
         panel, c = self.panel, self.client
-        send = Mock()
-        panel._review("安静", "关闭睿频", "应用", send)
+        panel.command("edit", "1")
         panel.command("close", "")
-        panel.command("confirm", "")
+        panel.command("fans", '{"cpu":50,"seconds":0}')
         panel.command("profile", "安静")
         self.assertFalse(c.quick_editing)
         self.assertFalse(panel.get_visible())
-        send.assert_not_called()
-        c.submit.assert_not_called()
+        c.adjust_fans.assert_not_called()
+        c.profile.assert_not_called()
 
     def test_custom_profile_choices_follow_saved_names(self):
         c, panel = self.client, self.panel
@@ -278,9 +267,9 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(state["selected"], "工作室")
         del c.saved["工作室"]
         panel.command("profile", "工作室")
-        c.submit.assert_not_called()
+        c.profile.assert_not_called()
         panel.command("profile", "渲染")
-        c.submit.assert_called_once_with({"pl1": 60}, "渲染", confirm=panel._review)
+        c.profile.assert_called_once_with("渲染")
         del c.saved["渲染"]
         self.assertEqual(panel.state()["customProfiles"], [])
 
@@ -478,7 +467,7 @@ import QtTest
 
 Item {
     width: 460
-    height: 550
+    height: 640
     PowerPanel { id: panel; dataState: ({}) }
     SignalSpy { id: commands; target: panel; signalName: "command" }
 
@@ -508,7 +497,8 @@ Item {
                 compare(control("powerSummary").text, state.summary)
                 compare(control("profileTitle").text, state.title)
                 compare(control("gpuBoost").text, en ? "N/A" : "不可调")
-                compare(control("fanDuration").displayText, en ? "No time limit" : "不限时")
+                verify(control("duration:0").checked)
+                compare(control("duration:0").text, en ? "No limit" : "不限时")
                 for (const key of state.profiles) {
                     const card = control("profile:" + key)
                     compare(card.text, en ? state.profileLabels[key] : key)
@@ -528,17 +518,16 @@ Item {
                 compare(control("customProfileBox").displayText, "工作室")
                 compare(control("profileTitle").text, "工作室")
                 panel.dataState = Object.assign({}, state, {pending: true, seconds: 65})
-                compare(control("pendingStatus").text,
-                    en ? "Profile preview · 1:05 left" : "方案试用 · 剩余 1:05")
+                verify(!findChild(panel, "pendingStatus").visible)
+                verify(!findChild(panel, "revertButton").visible)
                 panel.dataState = Object.assign({}, state, {
                     pending: true, temporary: true, fanDuration: 300, seconds: 65
                 })
-                compare(control("fanDuration").displayText, en ? "5 min" : "5 分钟")
+                verify(control("duration:300").checked)
+                compare(control("duration:300").text, en ? "5 min" : "5 分钟")
                 compare(control("pendingStatus").text,
                     en ? "Temporary fan settings · 1:05 left" : "风扇临时调节 · 剩余 1:05")
-                panel.dataState = Object.assign({}, state, {review: state.title})
-                compare(control("backButton").text, en ? "Back" : "返回")
-                click("backButton", "cancel", "")
+                click("revertButton", "revert", "")
                 panel.dataState = state
                 compare(control("backButton").text, en ? "Close" : "关闭")
                 click("backButton", "close", "")

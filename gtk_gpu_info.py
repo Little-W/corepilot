@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
-from gtk_style import SECTION_GAP, Fields  # noqa: E402
+from gtk_style import SECTION_GAP, Fields, reading  # noqa: E402
 from i18n import tr  # noqa: E402
 
 _MISSING = "—"
@@ -268,14 +268,16 @@ def _entries(value, path=""):
 
 
 def _label(text="", *, dim=False):
-    return Gtk.Label(
-        label=text,
-        xalign=0,
-        yalign=0,
-        wrap=True,
-        wrap_mode=Pango.WrapMode.WORD_CHAR,
-        selectable=True,
-        css_classes=["dim-label"] if dim else [],
+    return reading(
+        Gtk.Label(
+            label=text,
+            xalign=0,
+            yalign=0,
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            selectable=True,
+            css_classes=["dim-label"] if dim else [],
+        )
     )
 
 

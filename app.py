@@ -44,6 +44,7 @@ from gtk_dell import DellPage
 from gtk_firmware import FirmwarePage
 from gtk_gpu import GpuPage
 from gtk_gpu_diagnostics import Diagnostics
+from gtk_idle import ScreenIdle
 from gtk_inspector import Inspector
 from gtk_inventory import Devices
 from gtk_modes import Modes
@@ -67,6 +68,7 @@ class Window(Session):
     def __init__(self, app, win, command="", filename=CONF, transport=Bridge):
         self.app, self.win = app, win
         self.scroll = WheelScroll(win)
+        self.screen_idle = ScreenIdle(app, win, self.notify)
         self.init_session(filename)
         self.shell = None
         self.alerting = False
@@ -384,13 +386,14 @@ class Window(Session):
             self.power_tray = Tray(self.app, self.toggle_power, power=True)
             if self.quick is None:
                 self.quick = prepare_power_panel(self)
-        state = self.status_text() if self.pending else title
+        can_restore = self.pending and (self.temporary_fans or self.recovery_only)
+        state = self.status_text() if can_restore else title
         self.power_tray.update(f"{power_summary(self)}\n{state}", None, False)
         entries = [
             (tr("电源管理", "Power management"), self.toggle_power, True, None),
             (state, None, False, None),
         ]
-        if self.pending:
+        if can_restore:
             entries.append(
                 (tr("恢复原值", "Restore"), lambda: self.finish(False), not self.working, None)
             )
@@ -485,6 +488,14 @@ class Window(Session):
         s.prepare_profile_menus(mode, title, not blocked, can_capture)
         guard = busy or self.bench.running
         monitoring = bool(self.config.get("monitor"))
+        self.screen_idle.set_active(
+            active
+            and connected
+            and not monitoring
+            and bool(mode)
+            and mode in self.config.get("awake_profiles", ())
+            and (not self.pending or self.temporary_fans)
+        )
         flags = blocked, guard, monitoring, self.gpu.busy(), connected, active
         if flags != self.flags:
             self.flags = flags
@@ -496,9 +507,10 @@ class Window(Session):
             self.gpu.set_monitor_only(guard or monitoring or not active)
             self.modes.set_monitor_only(blocked)
             self.bench.set_monitor_only(busy or self.gpu.busy())
+        paused = self.config.get("auto_paused") and not monitoring
         state = (
             tr("自动切换已暂停", "Automatic switching paused")
-            if self.service.get("held") and self.service.get("enabled")
+            if paused or (self.service.get("held") and self.service.get("enabled"))
             else tr("自动切换运行中", "Automatic switching on")
             if self.service.get("enabled")
             else tr("自动切换已停用", "Automatic switching off")
@@ -540,6 +552,8 @@ class Window(Session):
             detail = (
                 tr("等待恢复", "Restore pending") if self.recovery_only else tr("试用中", "Preview")
             )
+        elif paused:
+            detail = tr("自动切换已暂停", "Auto switching paused")
         else:
             detail = (
                 tr("自动切换", "Automatic switching")
@@ -791,6 +805,7 @@ class Window(Session):
         if self.closing:
             return
         self.closing = True
+        self.screen_idle.set_active(False)
         GLib.source_remove(self.timer)
         if getattr(self.app, "restart_language", False) is True:
             self.app.power_connection = self.bridge.handover()

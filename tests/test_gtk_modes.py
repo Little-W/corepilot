@@ -67,6 +67,42 @@ class ModesTests(unittest.TestCase):
         self.m = Modes(self.config, self.saved, self.changed, self.apply, self.notify)
         self.m.load(LIVE)
 
+    def test_screen_setting_follows_profile_rename_and_backup(self):
+        switch = self.m.awake_switches["均衡"]
+        self.assertFalse(switch.get_active())
+        switch.set_active(True)
+        self.assertEqual(self.config["awake_profiles"], ["均衡"])
+        self.assertFalse(self.m.awake_switches["安静"].get_active())
+        self.m._rename("均衡", "办公")
+        self.m.refresh()
+        self.assertTrue(self.m.awake_switches["办公"].get_active())
+        data = modes._backup(self.config, self.saved)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "profiles.json"
+            path.write_text(json.dumps(data))
+            self.assertEqual(modes._read_backup(path)["awake_profiles"], ["办公"])
+            data.pop("awake_profiles")
+            data.pop("restore_on_exit")
+            path.write_text(json.dumps(data))
+            self.assertEqual(modes._read_backup(path)["awake_profiles"], [])
+        self.config["awake_profiles"] = []
+        self.m.refresh()
+        self.assertFalse(self.m.awake_switches["办公"].get_active())
+
+    def test_return_to_actual_profile_is_separate_from_fixed_fallback(self):
+        row = self.m.targets["fallback"]
+        row.set_selected(row.keys.index(None))
+        self.assertTrue(self.config["restore_on_exit"])
+        self.assertEqual(self.config["fallback"], "")
+        self.m.refresh()
+        self.assertIsNone(row.keys[row.get_selected()])
+        rules = automation.compile_policy(self.config | {"rules_enabled": True}, self.saved)
+        self.assertTrue(rules["restore_on_exit"])
+        self.assertNotIn(None, self.saved)
+        row.set_selected(row.keys.index("安静"))
+        self.assertFalse(self.config["restore_on_exit"])
+        self.assertEqual(self.config["fallback"], "安静")
+
     def test_full_and_partial(self):
         d = ProfileDialog(self.m, "安静")
         self.assertFalse(d.dell.initialize.get_visible())
@@ -307,7 +343,7 @@ class ModesTests(unittest.TestCase):
         d = ProfileDialog(self.m, "均衡")
         d.name.set_text("办公")
         d.commit()
-        self.assertTrue(self.config["auto_paused"])
+        self.assertFalse(self.config.get("auto_paused"))
         self.assertIs(self.config["profiles"], self.saved)
         self.assertEqual(list(self.saved), ["办公", "安静"])
         self.assertEqual(self.config["selected_profile"], "办公")
@@ -600,7 +636,7 @@ class ModesTests(unittest.TestCase):
             wait()
             confirm = window.get_visible_dialog()
             self.assertIn("均衡", confirm.get_body())
-            self.assertIn(tr("暂停", "pause"), confirm.get_body())
+            self.assertIn(tr("更新后的方案", "updated profile"), confirm.get_body())
             self.assertEqual(confirm.get_default_response(), "cancel")
             self.assertEqual(self.config, before)
             confirm.emit("response", response)
@@ -615,7 +651,7 @@ class ModesTests(unittest.TestCase):
         self.assertEqual(self.config["selected_profile"], "均衡")
         self.assertEqual(self.config["selected_context"], self.saved["均衡"])
         self.assertEqual(self.config["rules"], before["rules"])
-        self.assertTrue(self.config["auto_paused"])
+        self.assertFalse(self.config.get("auto_paused"))
         for key in ("ac", "dc", "fallback"):
             self.assertEqual(self.config[key], before[key])
         self.apply.assert_not_called()
@@ -642,6 +678,15 @@ class ModesTests(unittest.TestCase):
         self.assertEqual(self.config["selected_profile"], "安静")
         self.assertNotIn("auto_paused", self.config)
         self.apply.assert_not_called()
+
+    def test_profile_edits_preserve_manual_pause_and_rules(self):
+        self.config.update(rules_enabled=True, auto_paused=True)
+        self.m._store("均衡", {"pl1": 60}, "均衡")
+        self.assertTrue(self.config["auto_paused"])
+        self.config["auto_paused"] = False
+        self.m._store("均衡", {"pl1": 52}, "均衡")
+        self.assertFalse(self.config["auto_paused"])
+        self.assertEqual(self.m.items[0]["profile"], "均衡")
 
     def test_replace_same_values_or_changed_target(self):
         self.config.update(rules_enabled=True)

@@ -8,6 +8,7 @@ from memory_ifr import read_message
 _REASONS = {
     "手动应用": "Applied manually",
     "默认方案": "Default profile",
+    "程序已退出": "App closed",
     "固件设置已更新": "Firmware settings updated",
     "已发送键盘灯效": "Keyboard lighting sent",
 }

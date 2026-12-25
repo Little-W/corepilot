@@ -11,6 +11,27 @@ PAGE_MARGIN = 18
 SECTION_GAP = 20
 
 
+def _reading_cursor(label, *_):
+    cursor = label.get_cursor()
+    if cursor and cursor.get_name() == "text":
+        label.set_cursor_from_name("default")
+
+
+def reading(widget):
+    """Keep selectable readings copyable without showing a text insertion cursor."""
+    if isinstance(widget, Gtk.Label):
+        if widget.get_selectable():
+            # GTK updates the cursor on pointer entry and when selection changes.
+            widget.connect("notify::cursor", _reading_cursor)
+            _reading_cursor(widget)
+    else:
+        child = widget.get_first_child()
+        while child:
+            reading(child)
+            child = child.get_next_sibling()
+    return widget
+
+
 def clamp(content):
     return Adw.Clamp(child=content, maximum_size=960, tightening_threshold=780)
 
@@ -219,7 +240,7 @@ class Fields(Adw.PreferencesGroup):
                     justify=Gtk.Justification.RIGHT,
                 )
                 line.append(key)
-                line.append(text)
+                line.append(reading(text))
                 row.set_child(line)
                 self.add(row)
                 self.rows.append((row, key, text))

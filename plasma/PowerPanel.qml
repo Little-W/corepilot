@@ -3,21 +3,21 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
+import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.components as PlasmaComponents3
-import org.kde.plasma.extras as PlasmaExtras
 
 Item {
     id: panel
 
-    implicitWidth: 420
-    implicitHeight: 490
+    implicitWidth: 380
+    implicitHeight: Math.min(Screen.height > 0 ? Screen.height - 80 : 640,
+                             Math.max(548, Math.ceil(layout.implicitHeight + 24)))
 
     required property var dataState
     property bool pinned: false
     signal command(string op, string value)
 
-    readonly property string review: dataState.review || ""
     readonly property string blocked: dataState.blocked || ""
     readonly property string notice: dataState.message || blocked
     readonly property var profiles: dataState.profiles || []
@@ -30,7 +30,7 @@ Item {
     readonly property int remaining: Math.max(0, dataState.seconds || 0)
     readonly property bool canModify: !working && !blocked
     readonly property bool canAdjustFans: canModify && !recovery && (!pending || temporary)
-    readonly property bool showFanActions: !review && !recovery && (!pending || temporary)
+    readonly property bool showFanActions: !recovery && (!pending || temporary)
     readonly property int cpuReading: typeof dataState.cpu === "number" ? dataState.cpu : -1
     readonly property int gpuReading: typeof dataState.gpu === "number" ? dataState.gpu : -1
     readonly property bool hasAdjustableFan: cpuReading >= 0 || gpuReading >= 0
@@ -47,6 +47,7 @@ Item {
         property int cpu: -1
         property int gpu: -1
         property int seconds: -1
+        property int sent: -1
     }
 
     onCpuReadingChanged: draft.cpu = -1
@@ -57,10 +58,11 @@ Item {
             draft.seconds = -1
     }
     onDirtyChanged: command("edit", dirty ? "1" : "0")
-    onReviewChanged: {
-        const view = reviewScroll.contentItem as Flickable
-        if (view)
-            view.contentY = view.originY
+    onDataStateChanged: {
+        if (draft.sent >= 0 && !dataState.working && dataState.fanSequence !== draft.sent)
+            discardDraft()
+        else if (draft.sent < 0 && dataState.blocked)
+            discardDraft()
     }
     onVisibleChanged: {
         if (!visible)
@@ -78,13 +80,14 @@ Item {
     }
 
     function discardDraft() {
+        draft.sent = -1
         draft.cpu = -1
         draft.gpu = -1
         draft.seconds = -1
     }
 
     function applyFans() {
-        if (!canAdjustFans || !dirty)
+        if (!visible || !canAdjustFans || !dirty || draft.sent >= 0)
             return
         const values = { seconds: selectedFanDuration }
         if (cpuChanged)
@@ -97,10 +100,13 @@ Item {
             else
                 values.gpu = gpuReading
         }
+        draft.sent = dataState.fanSequence || 0
         command("fans", JSON.stringify(values))
     }
 
     function selectProfile(name) {
+        if (!visible || !canModify || pending)
+            return
         discardDraft()
         command("profile", name)
     }
@@ -110,97 +116,261 @@ Item {
         command("close", "")
     }
 
-    function profileStyle(name) {
+    readonly property bool dark: Kirigami.Theme.backgroundColor.hslLightness < 0.5
+    readonly property color ink: Kirigami.Theme.textColor
+    readonly property color secondary: Qt.alpha(ink, dark ? 0.80 : 0.72)
+    readonly property color blue: dark ? "#8cbdff" : "#0064cf"
+    readonly property color accent: dark ? "#74aeff" : "#3584ff"
+    readonly property color surface: dark ? "#96474853" : "#bbfcfdff"
+    readonly property color track: Qt.alpha(ink, dark ? 0.22 : 0.15)
+
+    function profileStyle(name: string): var {
         switch (name) {
         case "性能优先":
-            return { glyph: "battery-profile-performance-symbolic", tint: Kirigami.Theme.neutralTextColor }
+            return { glyph: "speed", tint: dark ? "#ffac6b" : "#ce6000" }
         case "安静节能":
-            return { glyph: "audio-volume-muted-symbolic", tint: Kirigami.Theme.visitedLinkColor }
+            return { glyph: "leaf", tint: dark ? "#71dc9c" : "#168645" }
         case "电池续航":
-            return { glyph: "battery-profile-powersave-symbolic", tint: Kirigami.Theme.positiveTextColor }
+            return { glyph: "battery", tint: dark ? "#64d6e5" : "#008b9d" }
         default:
-            return { glyph: "battery-profile-balanced-symbolic", tint: Kirigami.Theme.linkColor }
+            return { glyph: "balance", tint: blue }
         }
     }
 
     Shortcut {
         sequences: [StandardKey.Cancel]
         enabled: panel.visible
-        onActivated: {
-            if (panel.review && !panel.working)
-                panel.command("cancel", "")
-            else
-                panel.closePanel()
+        onActivated: panel.closePanel()
+    }
+
+    component PanelText: PlasmaComponents3.Label {
+        renderType: Text.NativeRendering
+        font.weight: Font.Normal
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+    }
+
+    component Caption: PanelText {
+        font.pixelSize: Math.max(12, Kirigami.Theme.smallFont.pixelSize)
+        color: panel.secondary
+    }
+
+    component Heading: PanelText {
+        font.weight: Font.Medium
+        color: panel.ink
+    }
+
+    component Glyph: Shape {
+        id: mark
+        required property string glyph
+        required property color tint
+        implicitWidth: 20
+        implicitHeight: 20
+        preferredRendererType: Shape.CurveRenderer
+        antialiasing: true
+        ShapePath {
+            strokeWidth: 2
+            strokeColor: mark.tint
+            fillColor: mark.glyph === "grid" ? mark.tint : "transparent"
+            capStyle: ShapePath.RoundCap
+            joinStyle: ShapePath.RoundJoin
+            PathSvg {
+                path: {
+                    switch (mark.glyph) {
+                    case "speed":
+                        return "M2 13 A8 8 0 0 1 18 13 M3 12 V13 M17 12 V13 M10 14 L13 9 M9 14 A1 1 0 1 0 11 14 A1 1 0 1 0 9 14"
+                    case "balance":
+                        return "M2 10 H18 M10 11 L7 17 H13 Z M2 5 L5 2 L8 5 L5 8 Z M12 5 A3 3 0 1 0 18 5 A3 3 0 1 0 12 5"
+                    case "leaf":
+                        return "M2 18 L13 7 M4 14 V11 Q4 3 12 3 H17 V9 Q17 16 10 16 H6 M9 11 V8"
+                    case "grid":
+                        return "M3 3 H8 V8 H3 Z M12 3 H17 V8 H12 Z M3 12 H8 V17 H3 Z M12 12 H17 V17 H12 Z"
+                    case "check":
+                        return "M4 10 L8 14 L16 6"
+                    case "down":
+                        return "M5 8 L10 13 L15 8"
+                    default:
+                        const battery = "M8 2 H12 M6 4 H14 Q16 4 16 6 V16 Q16 18 14 18 H6 Q4 18 4 16 V6 Q4 4 6 4 Z "
+                        return battery + (mark.glyph === "power" ? "M11 7 L8 11 H12 L9 15" : "M8 10 H12 V14 H8 Z")
+                    }
+                }
+            }
+        }
+    }
+
+    component Badge: Rectangle {
+        id: badge
+        required property string glyph
+        required property color tint
+        property int size: 32
+        implicitWidth: size
+        implicitHeight: size
+        radius: size * 0.32
+        color: Qt.alpha(tint, panel.dark ? 0.18 : 0.12)
+        Glyph {
+            anchors.centerIn: parent
+            glyph: badge.glyph
+            tint: badge.tint
+            scale: badge.size === 32 ? 0.92 : 1.12
+        }
+    }
+
+    component PanelToolTip: PlasmaComponents3.ToolTip {
+        id: tip
+        objectName: "panelToolTip"
+        leftPadding: 10
+        rightPadding: 10
+        topPadding: 7
+        bottomPadding: 7
+        implicitWidth: Math.min(panel.width - 20, contentWidth + leftPadding + rightPadding)
+        contentItem: PanelText {
+            text: tip.text
+            color: panel.ink
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            color: Qt.alpha(panel.Kirigami.Theme.backgroundColor, 0.98)
+            border.color: Qt.alpha(panel.ink, 0.18)
+            radius: 9
         }
     }
 
     component HeaderButton: PlasmaComponents3.ToolButton {
         id: button
+        implicitWidth: 32
+        implicitHeight: 32
+        padding: 0
         display: Controls.AbstractButton.IconOnly
-        PlasmaComponents3.ToolTip { text: button.text }
-    }
-
-    component SectionTitle: RowLayout {
-        id: section
-        property string glyph
-        property string title
-
-        Layout.minimumWidth: implicitWidth
-        spacing: Kirigami.Units.largeSpacing
-        Kirigami.Icon {
-            source: section.glyph
-            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-            Layout.preferredHeight: Layout.preferredWidth
-        }
-        PlasmaExtras.Heading {
-            Layout.fillWidth: true
-            level: 4
-            text: section.title
-            wrapMode: Text.NoWrap
-        }
-    }
-
-    component RoundedSurface: Rectangle {
-        radius: Kirigami.Units.smallSpacing * 1.5
-        color: Kirigami.Theme.alternateBackgroundColor
-        border.color: Qt.alpha(Kirigami.Theme.textColor, 0.18)
-    }
-
-    component PanelComboBox: PlasmaComponents3.ComboBox {
-        id: combo
-        property string glyph
-
-        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7)
-
-        contentItem: RowLayout {
-            spacing: combo.spacing
+        contentItem: Item {
             Kirigami.Icon {
-                source: combo.glyph
-                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                Layout.preferredHeight: Layout.preferredWidth
+                source: button.icon.name
+                isMask: true
+                color: button.checked ? panel.blue : panel.ink
+                anchors.centerIn: parent
+                width: 16
+                height: width
             }
-            PlasmaComponents3.Label {
+        }
+        background: Rectangle {
+            radius: 9
+            color: button.checked ? Qt.alpha(panel.accent, 0.16)
+                : Qt.alpha(panel.ink, button.down ? 0.15 : button.hovered ? 0.08 : 0)
+            border.color: button.visualFocus ? panel.accent : "transparent"
+        }
+        PanelToolTip { text: button.text }
+    }
+
+    component Card: Rectangle {
+        property bool selected: false
+        property bool hovered: false
+        property bool down: false
+        property bool focused: false
+        radius: 13
+        color: Qt.tint(selected ? Qt.alpha(panel.surface, 0.36) : panel.surface,
+            Qt.alpha(panel.accent, down ? 0.28 : selected ? 0.15 : hovered ? 0.09 : 0))
+        border.color: selected || focused ? Qt.alpha(panel.accent, focused ? 1 : 0.55)
+            : Qt.alpha(panel.ink, hovered ? 0.18 : 0.07)
+        border.width: focused ? 2 : 1
+        Behavior on color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
+    }
+
+    component ProfileCard: PlasmaComponents3.RadioDelegate {
+        id: profile
+        required property string modelData
+        readonly property var style: panel.profileStyle(modelData)
+        objectName: "profile:" + modelData
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        implicitHeight: 46
+        horizontalPadding: 10
+        verticalPadding: 7
+        text: panel.profileLabel(modelData)
+        checkable: false
+        checked: panel.dataState.selected === modelData
+        Accessible.checkable: true
+        Accessible.checked: checked
+        enabled: panel.canModify && !panel.pending
+        opacity: enabled || checked ? 1 : 0.6
+        indicator: null
+        background: Card {
+            selected: profile.checked
+            hovered: profile.hovered
+            down: profile.down
+            focused: profile.visualFocus
+        }
+        contentItem: RowLayout {
+            spacing: 8
+            Badge { glyph: profile.style.glyph; tint: profile.style.tint }
+            PanelText {
                 Layout.fillWidth: true
-                font: combo.font
-                text: combo.displayText
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: combo.enabled ? Kirigami.Theme.textColor : panel.Kirigami.Theme.textColor
+                Layout.minimumWidth: 0
+                text: profile.text
+                color: profile.checked ? panel.blue : panel.ink
             }
+            Glyph {
+                visible: profile.checked
+                glyph: "check"
+                tint: panel.blue
+            }
+        }
+        PanelToolTip { text: profile.text }
+        onClicked: panel.selectProfile(modelData)
+    }
+
+    component CustomProfiles: PlasmaComponents3.ComboBox {
+        id: combo
+        objectName: "customProfileBox"
+        readonly property int selectedIndex: panel.customProfiles.indexOf(panel.dataState.selected)
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        implicitHeight: 46
+        topPadding: 7
+        bottomPadding: 7
+        leftPadding: 10
+        rightPadding: 10
+        indicator: null
+        Accessible.name: panel.tr("自定义方案", "Custom profiles")
+        textRole: "modelData"
+        model: panel.customProfiles
+        currentIndex: selectedIndex
+        displayText: !count ? panel.tr("暂无方案", "None saved")
+            : selectedIndex < 0 ? panel.tr("请选择", "Select") : panel.dataState.selected
+        enabled: count > 0 && panel.canModify && !panel.pending
+        opacity: enabled || selectedIndex >= 0 ? 1 : 0.6
+        onActivated: index => panel.selectProfile(textAt(index))
+        background: Card {
+            selected: combo.selectedIndex >= 0
+            hovered: combo.hovered
+            down: combo.down
+            focused: combo.visualFocus
+        }
+        contentItem: RowLayout {
+            spacing: 9
+            Badge {
+                glyph: "grid"
+                tint: panel.dark ? "#c7a1ff" : "#8444cf"
+            }
+            PanelText { text: panel.tr("自定义方案", "Custom profiles") }
+            PanelText {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                horizontalAlignment: Text.AlignRight
+                text: combo.displayText
+                color: combo.selectedIndex >= 0 ? panel.blue : panel.secondary
+            }
+            Glyph { glyph: "down"; tint: panel.ink }
         }
         delegate: PlasmaComponents3.ItemDelegate {
             id: option
             required property int index
-            required property var model
-
+            required property string modelData
             width: ListView.view.width
-            text: model[combo.textRole]
+            text: modelData
             highlighted: combo.highlightedIndex === index
-            contentItem: PlasmaComponents3.Label {
-                font: option.font
+            contentItem: PanelText {
                 text: option.text
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
+                font.weight: option.index === combo.selectedIndex ? Font.Medium : Font.Normal
                 verticalAlignment: Text.AlignVCenter
             }
         }
@@ -208,41 +378,24 @@ Item {
 
     component FanControl: ColumnLayout {
         id: fan
-        property string title
-        property string readout
-        property int reading: -1
-        property int adjustment: -1
+        required property string title
+        required property string readout
+        required property int reading
+        required property int adjustment
         signal adjusted(int amount)
 
-        spacing: Kirigami.Units.smallSpacing
+        spacing: 0
         RowLayout {
             Layout.fillWidth: true
-            PlasmaComponents3.Label { text: fan.title }
-            PlasmaExtras.DescriptiveLabel {
+            spacing: 10
+            Heading { text: fan.title }
+            Caption {
                 Layout.fillWidth: true
-                horizontalAlignment: Text.AlignRight
                 text: fan.readout
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
             }
-        }
-        RowLayout {
-            Layout.fillWidth: true
-            PlasmaComponents3.Slider {
-                objectName: fan.objectName + "Slider"
-                Layout.fillWidth: true
-                enabled: panel.canAdjustFans && fan.reading >= 0
-                from: 0
-                to: 255
-                stepSize: 1
-                value: fan.adjustment >= 0 ? fan.adjustment : Math.max(0, fan.reading)
-                Accessible.name: fan.title + panel.tr("增量", " boost")
-                onMoved: fan.adjusted(Math.round(value))
-            }
-            PlasmaComponents3.Label {
-                horizontalAlignment: Text.AlignRight
-                Layout.preferredWidth: Kirigami.Units.gridUnit * 3
+            Heading {
                 objectName: fan.objectName + "Boost"
+                color: panel.blue
                 text: {
                     if (fan.reading < 0)
                         return panel.tr("不可调", "N/A")
@@ -251,53 +404,202 @@ Item {
                 }
             }
         }
+        PlasmaComponents3.Slider {
+            id: slider
+            objectName: fan.objectName + "Slider"
+            Layout.fillWidth: true
+            implicitHeight: 30
+            enabled: panel.canAdjustFans && fan.reading >= 0
+            from: 0
+            to: 255
+            stepSize: 1
+            value: fan.adjustment >= 0 ? fan.adjustment : Math.max(0, fan.reading)
+            Accessible.name: fan.title + panel.tr(" 风扇增量", " fan boost")
+            background: Rectangle {
+                x: slider.leftPadding + slider.handle.width / 2
+                y: Math.round((slider.height - height) / 2)
+                width: slider.availableWidth - slider.handle.width
+                height: 4
+                radius: 2
+                color: panel.track
+                Rectangle {
+                    x: slider.mirrored ? parent.width - width : 0
+                    width: slider.position * parent.width
+                    height: parent.height
+                    radius: 2
+                    color: panel.accent
+                }
+            }
+            handle: Item {
+                x: slider.leftPadding + slider.visualPosition * (slider.availableWidth - width)
+                y: Math.round((slider.height - height) / 2)
+                implicitWidth: 20
+                implicitHeight: 20
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    radius: width / 2
+                    color: Qt.alpha(panel.accent, 0.2)
+                    opacity: slider.pressed || slider.visualFocus ? 1 : slider.hovered ? 0.6 : 0
+                    Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -1
+                    anchors.topMargin: 0
+                    anchors.bottomMargin: -2
+                    radius: width / 2
+                    color: "#16000000"
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: width / 2
+                    color: panel.dark ? "#f2e8edf6" : "#f8fcfdff"
+                    border.color: slider.visualFocus || slider.pressed ? panel.accent : "#20000000"
+                    border.width: slider.visualFocus || slider.pressed ? 2 : 1
+                }
+            }
+            onMoved: {
+                fan.adjusted(Math.round(value))
+                if (!pressed)
+                    panel.applyFans()
+            }
+            onPressedChanged: {
+                if (!pressed)
+                    panel.applyFans()
+            }
+        }
+    }
+
+    component DurationSelector: Rectangle {
+        id: duration
+        objectName: "fanDuration"
+        readonly property int currentValue: panel.selectedFanDuration
+        readonly property var options: [0, 300, 900, 1800]
+
+        enabled: panel.canAdjustFans && panel.hasAdjustableFan
+        opacity: enabled ? 1 : 0.55
+        implicitWidth: segments.implicitWidth + 6
+        implicitHeight: 38
+        radius: 12
+        color: Qt.alpha(panel.ink, panel.dark ? 0.1 : 0.06)
+        RowLayout {
+            id: segments
+            anchors.fill: parent
+            anchors.margins: 3
+            spacing: 2
+            Repeater {
+                model: duration.options
+                PlasmaComponents3.RadioDelegate {
+                    id: segment
+                    required property int modelData
+                    objectName: "duration:" + modelData
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    horizontalPadding: 8
+                    verticalPadding: 0
+                    indicator: null
+                    checkable: false
+                    checked: duration.currentValue === modelData
+                    Accessible.checkable: true
+                    Accessible.checked: checked
+                    Accessible.name: panel.tr("持续时间 ", "Duration ") + text
+                    text: modelData === 0 ? panel.tr("不限时", "No limit")
+                        : panel.tr("%1 分钟", "%1 min").arg(modelData / 60)
+                    contentItem: PanelText {
+                        text: segment.text
+                        color: segment.checked ? panel.blue : panel.ink
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 9
+                        color: segment.checked ? panel.surface
+                            : Qt.alpha(panel.ink, segment.down ? 0.12 : segment.hovered ? 0.06 : 0)
+                        border.color: segment.visualFocus ? panel.accent : "transparent"
+                    }
+                    onClicked: {
+                        draft.seconds = modelData
+                        panel.applyFans()
+                    }
+                }
+            }
+        }
+    }
+
+    component ActionButton: PlasmaComponents3.Button {
+        id: action
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        implicitHeight: 34
+        padding: 0
+        opacity: enabled ? 1 : 0.5
+        contentItem: PanelText {
+            text: action.text
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: 9
+            color: Qt.alpha(panel.ink, action.down ? 0.2 : action.hovered ? 0.14 : 0.09)
+            border.color: action.visualFocus ? panel.accent : "transparent"
+        }
     }
 
     ColumnLayout {
+        id: layout
         anchors.fill: parent
-        spacing: 0
+        anchors.margins: 12
+        spacing: 10
 
-        PlasmaExtras.PlasmoidHeading {
-            leftPadding: Kirigami.Units.smallSpacing
-            rightPadding: Kirigami.Units.smallSpacing
-            topPadding: Kirigami.Units.smallSpacing
-            bottomPadding: Kirigami.Units.smallSpacing
-
-            contentItem: RowLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                HeaderButton {
-                    objectName: "backButton"
-                    text: panel.review ? panel.tr("返回", "Back") : panel.tr("关闭", "Close")
-                    icon.name: panel.review ? "go-previous-symbolic" : "window-close-symbolic"
-                    enabled: !panel.review || !panel.working
-                    onClicked: panel.review ? panel.command("cancel", "") : panel.closePanel()
-                }
-                PlasmaExtras.Heading {
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+            Badge {
+                Layout.rightMargin: 4
+                glyph: "power"
+                tint: panel.blue
+                size: 40
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 2
+                Heading {
                     Layout.fillWidth: true
-                    level: 1
-                    elide: Text.ElideRight
-                    wrapMode: Text.NoWrap
+                    font.pixelSize: 18
                     objectName: "panelHeading"
                     text: panel.tr("电源管理", "Power")
                 }
-                HeaderButton {
-                    objectName: "settingsButton"
-                    text: panel.tr("设置", "Settings")
-                    icon.name: "configure"
-                    onClicked: {
-                        panel.discardDraft()
-                        panel.command("settings", "")
-                    }
+                Caption {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    objectName: "powerSummary"
+                    text: panel.dataState.summary || panel.tr("正在读取电源状态…", "Reading power status…")
                 }
-                HeaderButton {
-                    objectName: "pinButton"
-                    text: panel.pinned ? panel.tr("取消固定", "Unpin panel") : panel.tr("固定面板", "Pin panel")
-                    icon.name: panel.pinned ? "window-unpin" : "window-pin"
-                    checkable: true
-                    checked: panel.pinned
-                    onClicked: panel.pinned = checked
+            }
+            HeaderButton {
+                objectName: "settingsButton"
+                text: panel.tr("打开性能方案", "Manage profiles")
+                icon.name: "configure"
+                onClicked: {
+                    panel.discardDraft()
+                    panel.command("settings", "")
                 }
+            }
+            HeaderButton {
+                objectName: "pinButton"
+                text: panel.pinned ? panel.tr("取消固定", "Unpin panel") : panel.tr("固定面板", "Pin panel")
+                icon.name: panel.pinned ? "window-unpin" : "window-pin"
+                checkable: true
+                checked: panel.pinned
+                onClicked: panel.pinned = checked
+            }
+            HeaderButton {
+                objectName: "backButton"
+                text: panel.tr("关闭", "Close")
+                icon.name: "window-close-symbolic"
+                onClicked: panel.closePanel()
             }
         }
 
@@ -306,7 +608,7 @@ Item {
             objectName: "overviewScroll"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: !panel.review
+            Layout.minimumHeight: 0
             contentWidth: availableWidth
             contentHeight: overview.implicitHeight
             Controls.ScrollBar.horizontal.policy: Controls.ScrollBar.AlwaysOff
@@ -314,362 +616,162 @@ Item {
             ColumnLayout {
                 id: overview
                 width: overviewScroll.availableWidth
-                spacing: Kirigami.Units.largeSpacing
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Kirigami.Units.largeSpacing
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
-
-                    SectionTitle {
-                        Layout.fillWidth: true
-                        glyph: "battery-good-symbolic"
-                        title: panel.tr("电源状态", "Power status")
-                    }
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        Layout.leftMargin: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.largeSpacing
-                        objectName: "powerSummary"
-                        text: panel.dataState.summary || panel.tr("正在读取电源状态…", "Reading power status…")
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        SectionTitle {
-                            glyph: "dashboard-show-symbolic"
-                            title: panel.tr("性能方案", "Profiles")
-                        }
-                        PlasmaComponents3.Label {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            horizontalAlignment: Text.AlignRight
-                            objectName: "profileTitle"
-                            text: panel.profileLabel(panel.dataState.title || panel.dataState.selected
-                                || panel.tr("自定义", "Custom"))
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                        }
-                    }
-                    GridLayout {
-                        Layout.fillWidth: true
-                        uniformCellWidths: true
-                        visible: panel.profiles.length > 0
-                        columns: panel.profiles.length > 1 ? 2 : 1
-                        rowSpacing: Kirigami.Units.smallSpacing
-                        columnSpacing: Kirigami.Units.smallSpacing
-                        Repeater {
-                            model: panel.profiles
-                            PlasmaComponents3.RadioDelegate {
-                                id: profile
-                                required property string modelData
-                                objectName: "profile:" + modelData
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                Layout.minimumHeight: Kirigami.Units.gridUnit * 2
-                                leftPadding: Kirigami.Units.smallSpacing * 2
-                                rightPadding: leftPadding
-                                topPadding: Kirigami.Units.smallSpacing
-                                bottomPadding: topPadding
-                                text: panel.profileLabel(modelData)
-                                font.weight: checked ? Font.DemiBold : Font.Normal
-                                readonly property var style: panel.profileStyle(modelData)
-                                icon.name: style.glyph
-                                icon.width: Kirigami.Units.iconSizes.smallMedium
-                                icon.height: Kirigami.Units.iconSizes.smallMedium
-                                checkable: false
-                                checked: panel.dataState.selected === modelData
-                                Accessible.checkable: true
-                                Accessible.checked: checked
-                                enabled: panel.canModify && !panel.pending
-
-                                background: RoundedSurface {
-                                    readonly property color accent: Kirigami.Theme.highlightColor
-                                    color: Qt.tint(Kirigami.Theme.alternateBackgroundColor, Qt.alpha(accent, profile.down ? 0.32
-                                        : profile.checked ? 0.22 : profile.hovered ? 0.13 : 0))
-                                    border.color: profile.visualFocus || profile.checked
-                                        ? Qt.alpha(accent, profile.visualFocus ? 1 : 0.75)
-                                        : Qt.alpha(Kirigami.Theme.textColor, profile.hovered ? 0.30 : 0.18)
-                                    border.width: profile.visualFocus ? 2 : 1
-                                    opacity: profile.enabled ? 1 : 0.65
-                                }
-
-                                contentItem: RowLayout {
-                                    spacing: profile.spacing
-
-                                    Kirigami.Icon {
-                                        source: profile.icon.name
-                                        isMask: true
-                                        color: Qt.tint(Kirigami.Theme.textColor, Qt.alpha(profile.style.tint, 0.78))
-                                        Layout.preferredWidth: profile.icon.width
-                                        Layout.preferredHeight: profile.icon.height
-                                    }
-                                    PlasmaComponents3.Label {
-                                        Layout.fillWidth: true
-                                        font: profile.font
-                                        text: profile.text
-                                        textFormat: Text.PlainText
-                                        elide: Text.ElideRight
-                                    }
-                                    Item {
-                                        Layout.preferredWidth: profile.implicitIndicatorWidth
-                                    }
-                                }
-
-                                PlasmaComponents3.ToolTip {
-                                    text: profile.text
-                                    textFormat: Text.PlainText
-                                }
-
-                                onClicked: panel.selectProfile(modelData)
-                            }
-                        }
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-
-                        PlasmaComponents3.Label { text: panel.tr("自定义方案", "Custom profiles") }
-                        PanelComboBox {
-                            objectName: "customProfileBox"
-                            readonly property int selectedIndex: panel.customProfiles.indexOf(panel.dataState.selected)
-
-                            Layout.fillWidth: true
-                            implicitWidth: Kirigami.Units.gridUnit * 12
-                            glyph: "view-list-details-symbolic"
-                            Accessible.name: panel.tr("自定义方案", "Custom profiles")
-                            textRole: "modelData"
-                            model: panel.customProfiles
-                            currentIndex: selectedIndex
-                            displayText: !count ? panel.tr("暂无自定义方案", "No custom profiles")
-                                : selectedIndex < 0 ? panel.tr("选择自定义方案", "Select a profile")
-                                : panel.dataState.selected
-                            enabled: count > 0 && panel.canModify && !panel.pending
-                            onActivated: index => panel.selectProfile(textAt(index))
-                        }
-                    }
-                }
-
-                Kirigami.Separator {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    Layout.bottomMargin: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
-
-                    SectionTitle {
-                        Layout.fillWidth: true
-                        glyph: "temperature-normal-symbolic"
-                        title: panel.tr("风扇临时调节", "Temporary fan settings")
-                    }
-                    PlasmaComponents3.Frame {
-                        objectName: "fanFrame"
-                        Layout.fillWidth: true
-                        padding: Kirigami.Units.smallSpacing * 2
-                        background: RoundedSurface {}
-
-                        contentItem: ColumnLayout {
-                            spacing: Kirigami.Units.smallSpacing
-                            FanControl {
-                                objectName: "cpu"
-                                Layout.fillWidth: true
-                                title: panel.tr("CPU 风扇", "CPU fan")
-                                readout: panel.dataState.cpuText || ""
-                                reading: panel.cpuReading
-                                adjustment: draft.cpu
-                                onAdjusted: amount => draft.cpu = amount
-                            }
-                            FanControl {
-                                objectName: "gpu"
-                                Layout.fillWidth: true
-                                title: panel.tr("GPU 风扇", "GPU fan")
-                                readout: panel.dataState.gpuText || ""
-                                reading: panel.gpuReading
-                                adjustment: draft.gpu
-                                onAdjusted: amount => draft.gpu = amount
-                            }
-                        }
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        visible: panel.showFanActions
-                        PlasmaComponents3.Label {
-                            Layout.fillWidth: true
-                            text: panel.tr("持续时间", "Duration")
-                        }
-                        PanelComboBox {
-                            objectName: "fanDuration"
-                            implicitWidth: Kirigami.Units.gridUnit * 8
-                            glyph: "chronometer-symbolic"
-                            textRole: "label"
-                            valueRole: "seconds"
-                            model: [
-                                { label: panel.tr("不限时", "No time limit"), seconds: 0 },
-                                { label: panel.tr("5 分钟", "5 min"), seconds: 300 },
-                                { label: panel.tr("15 分钟", "15 min"), seconds: 900 },
-                                { label: panel.tr("30 分钟", "30 min"), seconds: 1800 }
-                            ]
-                            currentValue: panel.selectedFanDuration
-                            enabled: panel.canAdjustFans && panel.hasAdjustableFan
-                            Accessible.name: panel.tr("风扇调节时长", "Fan adjustment duration")
-                            onActivated: draft.seconds = currentValue
-                        }
-                    }
-                }
-            }
-        }
-
-        PlasmaComponents3.ScrollView {
-            id: reviewScroll
-            objectName: "reviewScroll"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            visible: !!panel.review
-            contentWidth: availableWidth
-            contentHeight: reviewBody.implicitHeight
-            Controls.ScrollBar.horizontal.policy: Controls.ScrollBar.AlwaysOff
-
-            ColumnLayout {
-                id: reviewBody
-                width: reviewScroll.availableWidth
-                spacing: Kirigami.Units.largeSpacing
-
-                PlasmaExtras.Heading {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Kirigami.Units.largeSpacing
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    level: 3
-                    text: panel.tr("确认临时应用", "Review changes")
-                }
-                PlasmaComponents3.Label {
-                    Layout.fillWidth: true
-                    Layout.bottomMargin: Kirigami.Units.largeSpacing
-                    Layout.leftMargin: Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    text: panel.review
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                }
-            }
-        }
-
-        PlasmaExtras.PlasmoidHeading {
-            position: Controls.ToolBar.Footer
-            padding: Kirigami.Units.largeSpacing
-
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents3.Label {
-                    Layout.fillWidth: true
-                    visible: !!text
-                    text: panel.notice
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    elide: Text.ElideRight
-                    maximumLineCount: 3
-                }
+                spacing: 10
                 RowLayout {
                     Layout.fillWidth: true
-                    visible: panel.pending && !panel.review || panel.working
-                    PlasmaComponents3.BusyIndicator {
-                        visible: panel.working
-                        running: visible
-                        Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-                        Layout.preferredHeight: Layout.preferredWidth
-                    }
-                    PlasmaComponents3.Label {
-                        objectName: "pendingStatus"
+                    Heading { text: panel.tr("性能方案", "Profiles") }
+                    Caption {
                         Layout.fillWidth: true
-                        visible: !!text
-                        text: {
-                            if (panel.review)
-                                return ""
-                            if (panel.recovery)
-                                return panel.tr("等待恢复", "Waiting to restore settings")
-                            if (!panel.pending)
-                                return ""
-                            if (panel.temporary && panel.unlimited)
-                                return panel.tr("风扇临时调节 · 不限时", "Temporary fan settings · No time limit")
-                            const time = Math.floor(panel.remaining / 60) + ":"
-                                + ("0" + panel.remaining % 60).slice(-2)
-                            return panel.temporary
-                                ? panel.tr("风扇临时调节 · 剩余 %1", "Temporary fan settings · %1 left").arg(time)
-                                : panel.tr("方案试用 · 剩余 %1", "Profile preview · %1 left").arg(time)
-                        }
+                        Layout.minimumWidth: 0
+                        horizontalAlignment: Text.AlignRight
+                        objectName: "profileTitle"
+                        text: panel.profileLabel(panel.dataState.title || panel.dataState.selected
+                            || panel.tr("自定义", "Custom"))
                     }
                 }
+                GridLayout {
+                    Layout.fillWidth: true
+                    uniformCellWidths: true
+                    visible: panel.profiles.length > 0
+                    columns: panel.profiles.length > 1 ? 2 : 1
+                    rowSpacing: 8
+                    columnSpacing: 8
+                    Repeater {
+                        model: panel.profiles
+                        ProfileCard {}
+                    }
+                }
+                CustomProfiles {}
                 RowLayout {
                     Layout.fillWidth: true
-                    PlasmaComponents3.Button {
-                        objectName: "autoFansButton"
-                        visible: panel.showFanActions && !panel.pending
-                        text: panel.tr("双风扇自动", "Set both fans to auto")
-                        enabled: panel.canAdjustFans && ((draft.cpu < 0 ? panel.cpuReading : draft.cpu) > 0
-                            || (draft.gpu < 0 ? panel.gpuReading : draft.gpu) > 0)
-                        onClicked: {
-                            if (panel.cpuReading >= 0)
-                                draft.cpu = 0
-                            if (panel.gpuReading >= 0)
-                                draft.gpu = 0
-                        }
-                    }
+                    Heading { text: panel.tr("临时调节风扇", "Temporary fan settings") }
                     Item { Layout.fillWidth: true }
-                    PlasmaComponents3.Button {
-                        objectName: "cancelButton"
-                        visible: !!panel.review
-                        enabled: !panel.working
-                        text: panel.tr("取消", "Cancel")
-                        onClicked: panel.command("cancel", "")
-                    }
-                    PlasmaComponents3.Button {
-                        objectName: "confirmButton"
-                        visible: !!panel.review
-                        enabled: panel.canModify
-                        text: panel.tr("临时应用", "Try changes")
-                        onClicked: panel.command("confirm", "")
-                    }
-                    PlasmaComponents3.Button {
-                        objectName: "revertButton"
-                        visible: !panel.review && panel.pending
-                        enabled: !panel.working
-                        text: panel.tr("恢复", "Revert")
-                        onClicked: {
-                            panel.discardDraft()
-                            panel.command("revert", "")
+                    Caption { text: panel.temporary ? panel.tr("临时调节中", "Temporary") : panel.tr("增量 0–255", "Boost 0–255") }
+                }
+                PlasmaComponents3.Frame {
+                    objectName: "fanFrame"
+                    Layout.fillWidth: true
+                    horizontalPadding: 14
+                    topPadding: 10
+                    bottomPadding: 6
+                    background: Card {}
+                    contentItem: ColumnLayout {
+                        spacing: 3
+                        FanControl {
+                            objectName: "cpu"
+                            Layout.fillWidth: true
+                            title: "CPU"
+                            readout: panel.dataState.cpuText || ""
+                            reading: panel.cpuReading
+                            adjustment: draft.cpu
+                            onAdjusted: amount => draft.cpu = amount
+                        }
+                        FanControl {
+                            objectName: "gpu"
+                            Layout.fillWidth: true
+                            title: "GPU"
+                            readout: panel.dataState.gpuText || ""
+                            reading: panel.gpuReading
+                            adjustment: draft.gpu
+                            onAdjusted: amount => draft.gpu = amount
                         }
                     }
-                    PlasmaComponents3.Button {
-                        objectName: "keepButton"
-                        visible: !panel.review && panel.pending && !panel.temporary && !panel.recovery
-                        enabled: !panel.working && panel.remaining > 0
-                        text: panel.tr("保留", "Keep")
-                        onClicked: panel.command("keep", "")
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: panel.showFanActions
+                    PanelText {
+                        Layout.fillWidth: true
+                        color: panel.secondary
+                        text: panel.tr("持续时间", "Duration")
                     }
-                    PlasmaComponents3.Button {
-                        objectName: "applyFansButton"
-                        visible: panel.showFanActions
-                        text: !panel.temporary ? panel.tr("临时应用", "Try changes")
-                            : panel.selectedFanDuration === 0 ? panel.tr("更新调节", "Update fans")
-                            : panel.tr("更新并重新计时", "Update and restart timer")
-                        enabled: panel.canAdjustFans && panel.dirty
-                        onClicked: panel.applyFans()
+                    DurationSelector {}
+                }
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.minimumHeight: 30
+                spacing: 6
+                PlasmaComponents3.BusyIndicator {
+                    visible: panel.working
+                    running: visible
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
+                }
+                Caption {
+                    id: pendingStatus
+                    objectName: "pendingStatus"
+                    Layout.fillWidth: true
+                    visible: !!text && !panel.notice
+                    color: panel.blue
+                    text: {
+                        if (panel.recovery)
+                            return panel.tr("等待恢复", "Waiting to restore settings")
+                        if (!panel.temporary)
+                            return ""
+                        if (panel.unlimited)
+                            return panel.tr("风扇临时调节 · 不限时", "Temporary fan settings · No time limit")
+                        const time = Math.floor(panel.remaining / 60) + ":"
+                            + ("0" + panel.remaining % 60).slice(-2)
+                        return panel.tr("风扇临时调节 · 剩余 %1", "Temporary fan settings · %1 left").arg(time)
+                    }
+                }
+                Caption {
+                    objectName: "fanHint"
+                    Layout.fillWidth: true
+                    visible: !pendingStatus.visible
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                    text: {
+                        if (panel.notice)
+                            return panel.notice
+                        if (!panel.hasAdjustableFan)
+                            return panel.tr("设备未提供可调节的风扇。", "No adjustable fans found.")
+                        if (panel.selectedFanDuration)
+                            return panel.tr("松开滑块后立即生效，到期后恢复原值。",
+                                "Release the slider to adjust the fan. The timer restores the previous settings.")
+                        return panel.tr("松开滑块即生效。可手动恢复，自动切换方案或退出时也会恢复。",
+                            "Release to apply. Fans reset when you select Restore, switch profiles or quit.")
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                uniformCellSizes: true
+                spacing: 8
+                ActionButton {
+                    objectName: "autoFansButton"
+                    visible: panel.showFanActions
+                    text: {
+                        if (panel.cpuReading < 0 && panel.gpuReading >= 0)
+                            return panel.tr("GPU 风扇自动", "Auto GPU fan")
+                        if (panel.gpuReading < 0 && panel.cpuReading >= 0)
+                            return panel.tr("CPU 风扇自动", "Auto CPU fan")
+                        return panel.tr("双风扇自动", "Auto fan control")
+                    }
+                    enabled: panel.canAdjustFans && ((draft.cpu < 0 ? panel.cpuReading : draft.cpu) > 0
+                        || (draft.gpu < 0 ? panel.gpuReading : draft.gpu) > 0)
+                    onClicked: {
+                        if (panel.cpuReading >= 0)
+                            draft.cpu = 0
+                        if (panel.gpuReading >= 0)
+                            draft.gpu = 0
+                        panel.applyFans()
+                    }
+                }
+                ActionButton {
+                    objectName: "revertButton"
+                    visible: panel.pending && (panel.temporary || panel.recovery)
+                    enabled: !panel.working
+                    text: panel.tr("恢复原值", "Restore")
+                    onClicked: {
+                        panel.discardDraft()
+                        panel.command("revert", "")
                     }
                 }
             }

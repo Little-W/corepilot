@@ -49,9 +49,9 @@ class PlasmaPanel:
         self._clear()
 
     def _clear(self):
-        self.review = self.message = ""
+        self.fan_sequence = 0
+        self.message = ""
         self.until = 0
-        self.pending_action = None
         self.client.quick_editing = False
         self.sent = self.writing = None
         self.latest = None
@@ -174,39 +174,26 @@ class PlasmaPanel:
         if self.proc is proc and not self._stopping:
             stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._read, proc)
 
-    def _review(self, name, text, title, callback):
-        self.review = name + "\n\n" + text
-        self.pending_action = callback
-        self.client.quick_editing = True
-
     def command(self, op, value):
         c = self.client
         if c.closing or not self.get_visible() or not self.proc or not isinstance(value, str):
             return
         if op in ("prepared", "ready"):
             return
+        if op == "fans":
+            self.fan_sequence += 1
+            c.quick_editing = False
         if op in ("close", "settings"):
             self.set_visible(False)
             if op == "settings":
                 c.open("profiles")
         elif op == "edit":
-            c.quick_editing = bool(self.pending_action or value == "1")
-        elif op == "cancel":
-            self.review = ""
-            self.pending_action = None
-            c.quick_editing = False
-        elif op == "confirm" and self.pending_action and not c.quick_block():
-            callback, self.pending_action = self.pending_action, None
-            self.review = ""
-            c.quick_editing = False
-            callback()
-        elif op == "revert" and c.pending:
+            c.quick_editing = value == "1"
+        elif op == "revert" and c.pending and (c.temporary_fans or c.recovery_only):
             c.finish(False)
-        elif op == "keep" and c.pending and not c.temporary_fans:
-            c.finish(True)
-        elif not self.pending_action and not c.quick_block():
+        elif not c.quick_block():
             if op == "profile" and not c.pending and value in c.saved:
-                c.submit(c.saved[value], value, confirm=self._review)
+                c.profile(value)
             elif op == "fans":
                 raw = json.loads(value)
                 if not isinstance(raw, dict) or set(raw) - {"cpu", "gpu", "seconds"}:
@@ -217,7 +204,6 @@ class PlasmaPanel:
                 if not raw or any(type(n) is not int or not 0 <= n <= 255 for n in raw.values()):
                     raise ValueError(tr("风扇增量无效", "Invalid fan boost"))
                 c.adjust_fans({"dell_fan_" + k: v for k, v in raw.items()}, duration)
-                c.quick_editing = False
         self.refresh()
 
     def toast(self, text):
@@ -241,12 +227,12 @@ class PlasmaPanel:
             blocked=c.quick_block(),
             temporary=c.temporary_fans,
             pending=c.pending,
-            seconds=max(0, math.ceil(c.deadline - now)) if c.pending and not unlimited else 0,
+            seconds=max(0, math.ceil(c.deadline - now)) if c.temporary_fans and not unlimited else 0,
             unlimited=unlimited,
             fanDuration=c.fan_duration if c.temporary_fans else 0,
+            fanSequence=self.fan_sequence,
             recovery=c.recovery_only,
             working=c.working,
-            review=self.review,
             message=self.message if now < self.until else "",
         )
         for role in ("cpu", "gpu"):
