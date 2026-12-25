@@ -1,0 +1,76 @@
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -321,6 +321,9 @@
+         #[property(get, set)]
+         summary_mode: Cell<bool>,
+         #[property(get, set)]
++        wheel_scrolling: Cell<bool>,
++        pub deferred_lists: RefCell<Option<Readings>>,
++        #[property(get, set)]
+         collapse_threshold: Cell<i32>,
+ 
+         pub last_refresh: Cell<u128>,
+@@ -364,6 +367,8 @@
+                 _search_button_visible: [0; 0],
+ 
+                 summary_mode: Cell::new(false),
++                wheel_scrolling: Cell::new(false),
++                deferred_lists: RefCell::new(None),
+                 collapse_threshold: Cell::new(0),
+                 last_refresh: Cell::new(0),
+                 cached_refresh_ticks: Cell::new(1),
+@@ -770,6 +775,16 @@
+         fn constructed(&self) {
+             self.parent_constructed();
+ 
++            self.obj().connect_wheel_scrolling_notify(|window| {
++                if !window.wheel_scrolling() {
++                    let weak = window.downgrade();
++                    idle_add_local_once(move || {
++                        if let Some(window) = weak.upgrade() {
++                            window.refresh_deferred_lists();
++                        }
++                    });
++                }
++            });
+             self.configure_actions();
+             self.configure_theme_selection();
+ 
+@@ -1208,8 +1223,15 @@
+         result &= this.performance_page.update_readings(readings);
+ 
+         if readings.includes_app_data {
+-            result &= this.apps_page.update_readings(readings);
+-            result &= this.update_services(readings);
++            // Keep graph samples current and keep rows stable during wheel motion.
++            if self.wheel_scrolling() {
++                this.deferred_lists
++                    .replace(Some(std::mem::replace(readings, Readings::new())));
++            } else {
++                this.deferred_lists.take();
++                result &= this.apps_page.update_readings(readings);
++                result &= this.update_services(readings);
++            }
+         }
+ 
+         this.last_refresh.set(Self::get_current_timestamp());
+@@ -1257,7 +1279,19 @@
+             if let Some(mut readings) = this.stored_readings.take() {
+                 self.update_readings(&mut readings);
+             }
++            self.refresh_deferred_lists();
++        }
++    }
++
++    fn refresh_deferred_lists(&self) {
++        if self.wheel_scrolling() || self.refreshing_paused() {
++            return;
++        }
++        let this = self.imp();
++        if let Some(mut readings) = this.deferred_lists.take() {
++            this.apps_page.update_readings(&mut readings);
++            this.update_services(&mut readings);
+         }
+     }
+ 
+     pub fn refreshing_paused(&self) -> bool {

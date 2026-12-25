@@ -1,0 +1,44 @@
+[Desktop Entry]
+Type=Application
+Name=CorePilot
+GenericName=Performance control center
+GenericName[zh_CN]=性能控制中心
+Comment=Monitor and tune CPU, GPU, cooling and lighting profiles
+Comment[zh_CN]=调整处理器、显卡、散热与键盘灯效，设置性能方案和自动切换规则
+Exec=corepilot
+Icon=io.corepilot.CorePilot
+Terminal=false
+Categories=System;Monitor;GTK;
+Keywords=CPU;GPU;AlienFX;Dell;Turbo;Voltage;Performance;Thermal;
+StartupNotify=true
+Actions=Overview;Cooling;Profile1;Profile2;Profile3;Profile4;
+
+[Desktop Action Overview]
+Name=Overview
+Name[zh_CN]=概览
+Exec=corepilot --page dashboard
+
+[Desktop Action Cooling]
+Name=Cooling
+Name[zh_CN]=风扇与散热
+Exec=corepilot --page cooling
+
+[Desktop Action Profile1]
+Name=Select profile 1
+Name[zh_CN]=选择性能方案 1
+Exec=corepilot --profile 1
+
+[Desktop Action Profile2]
+Name=Select profile 2
+Name[zh_CN]=选择性能方案 2
+Exec=corepilot --profile 2
+
+[Desktop Action Profile3]
+Name=Select profile 3
+Name[zh_CN]=选择性能方案 3
+Exec=corepilot --profile 3
+
+[Desktop Action Profile4]
+Name=Select profile 4
+Name[zh_CN]=选择性能方案 4
+Exec=corepilot --profile 4

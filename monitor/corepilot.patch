@@ -1,0 +1,587 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 828d066..358b875 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++autobins = false
+ name = "missioncenter"
+ version = "1.2.0"
+ authors = [
+@@ -45,3 +46,8 @@ default-features = false
+ [profile.release]
+ opt-level = 3
+ codegen-units = 1
++
++[lib]
++name = "corepilot_monitor"
++path = "src/main.rs"
++crate-type = ["cdylib"]
+diff --git a/data/io.missioncenter.MissionCenter.gschema.xml b/data/io.missioncenter.MissionCenter.gschema.xml
+index e05bfec..96b8602 100644
+--- a/data/io.missioncenter.MissionCenter.gschema.xml
++++ b/data/io.missioncenter.MissionCenter.gschema.xml
+@@ -28,13 +28,13 @@
+         <value nick="dark" value="4"/>
+     </enum>
+ 
+-    <schema id="io.missioncenter.MissionCenter" path="/io/missioncenter/MissionCenter/">
++    <schema id="io.missioncenter.MissionCenter" path="/io/corepilot/CorePilot/monitor/">
+         <key name="window-width" type="i">
+-            <default>600</default>
++            <default>1180</default>
+         </key>
+ 
+         <key name="window-height" type="i">
+-            <default>400</default>
++            <default>820</default>
+         </key>
+ 
+         <key name="is-maximized" type="b">
+@@ -308,7 +308,7 @@
+         </key>
+ 
+         <key name="first-time-running" type="b">
+-            <default>true</default>
++            <default>false</default>
+             <summary>If it's your first time running Mission Center</summary>
+         </key>
+     </schema>
+diff --git a/resources/ui/window.blp b/resources/ui/window.blp
+index 7cf52cf..b43bf74 100644
+--- a/resources/ui/window.blp
++++ b/resources/ui/window.blp
+@@ -25,9 +25,9 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+     height-request: 400;
+     default-width: 800;
+     default-height: 480;
+-    title: "Mission Center";
++    title: "CorePilot";
+     summary-mode: bind performance_page.summary-mode;
+-    collapse-threshold: 1000;
++    collapse-threshold: 930;
+ 
+     Adw.Breakpoint breakpoint {}
+ 
+@@ -38,7 +38,7 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+             [top]
+             Adw.HeaderBar {
+                 [start]
+-                Box {
++                Box edit_tools {
+                     visible: bind toggle_sidebar_edit_mode_button.active;
+ 
+                     Button sidebar_edit_mode_enable_all {
+@@ -58,7 +58,7 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+                 }
+ 
+                 title-widget: Adw.WindowTitle {
+-                    title: _("Devices");
++                    title: "CorePilot";
+                 };
+ 
+                 [end]
+@@ -69,35 +69,61 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+                 }
+             }
+ 
+-            Stack sidebar_stack {
+-                transition-type: crossfade;
++            ScrolledWindow sidebar_scroll {
++                hscrollbar-policy: never;
+ 
+-                StackPage {
+-                    name: "placeholders";
++                Box navigation {
++                    orientation: vertical;
+ 
+-                    child: ScrolledWindow {
+-                        hscrollbar-policy: never;
++                    Box nav_top {
++                        orientation: vertical;
++                    }
+ 
+-                        $Placeholder {
+-                            profile: "sidebar";
+-                        }
+-                    };
+-                }
++                    Revealer resource_panel {
++                        transition-type: slide_down;
++                        transition-duration: 200;
++
++                        Stack sidebar_stack {
++                            transition-type: crossfade;
+ 
+-                StackPage {
+-                    name: "content";
++                            StackPage {
++                                name: "placeholders";
+ 
+-                    child: ScrolledWindow {
+-                        hscrollbar-policy: never;
++                                child: Box {
++                                    orientation: vertical;
+ 
+-                        ListBox sidebar {
+-                            styles [
+-                                "navigation-sidebar",
+-                            ]
++                                    $Placeholder {
++                                        profile: "sidebar";
++                                    }
++                                };
++                            }
++
++                            StackPage {
++                                name: "content";
++
++                                child: Box {
++                                    orientation: vertical;
++
++                                    ListBox sidebar {
++                                        styles [
++                                            "navigation-sidebar",
++                                        ]
++                                    }
++                                };
++                            }
+                         }
+-                    };
++                    }
++
++                    Box nav_bottom {
++                        orientation: vertical;
++                    }
+                 }
+             }
++
++            [bottom]
++            Box power_state {
++                orientation: vertical;
++            }
+         };
+ 
+         content: Adw.ToolbarView window_content {
+@@ -110,6 +136,9 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+                     tooltip-text: _("Toggle Sidebar");
+                 }
+ 
++                [start]
++                Box main_actions {}
++
+                 title-widget: Stack header_stack {
+                     transition-type: crossfade;
+                     hhomogeneous: false;
+@@ -117,10 +146,8 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+                     StackPage {
+                         name: "view-switcher";
+ 
+-                        child: Adw.ViewSwitcher header_tabs {
+-                            halign: center;
+-                            policy: wide;
+-                            stack: stack;
++                        child: Adw.WindowTitle page_title {
++                            title: "概览";
+                         };
+                     }
+ 
+@@ -179,47 +206,53 @@ template $MissionCenterWindow: Adw.ApplicationWindow {
+                 }
+             }
+ 
+-            content: Box {
+-                orientation: vertical;
+-
+-                Adw.ViewStack stack {
+-                    hexpand: true;
+-                    vexpand: true;
+-
+-                    Adw.ViewStackPage {
+-                        name: "performance-page";
+-                        icon-name: "speedometer-symbolic";
+-                        title: _("Performance");
+-
+-                        child: $PerformancePage performance_page {
+-                            infobar-visible: bind info_button.active bidirectional;
+-                            summary-mode: bind header_bar.visible bidirectional inverted;
+-                            sidebar: sidebar;
+-                            sidebar-edit-mode: bind toggle_sidebar_edit_mode_button.active bidirectional;
+-                        };
+-                    }
++            content: Adw.ToastOverlay notifications {
++                child: Box {
++                    orientation: vertical;
++
++                    Adw.ViewStack stack {
++                        hhomogeneous: false;
++                        vhomogeneous: false;
++                        enable-transitions: true;
++                        transition-duration: 210;
++                        hexpand: true;
++                        vexpand: true;
++
++                        Adw.ViewStackPage {
++                            name: "performance-page";
++                            icon-name: "speedometer-symbolic";
++                            title: _("Performance");
++
++                            child: $PerformancePage performance_page {
++                                infobar-visible: bind info_button.active bidirectional;
++                                summary-mode: bind header_bar.visible bidirectional inverted;
++                                sidebar: sidebar;
++                                sidebar-edit-mode: bind toggle_sidebar_edit_mode_button.active bidirectional;
++                            };
++                        }
+ 
+-                    Adw.ViewStackPage {
+-                        name: "apps-page";
+-                        icon-name: "overlapping-windows-symbolic";
+-                        title: _("Apps");
++                        Adw.ViewStackPage {
++                            name: "apps-page";
++                            icon-name: "overlapping-windows-symbolic";
++                            title: _("Apps");
+ 
+-                        child: $AppsPage apps_page {};
+-                    }
++                            child: $AppsPage apps_page {};
++                        }
+ 
+-                    Adw.ViewStackPage services_stack_page {
+-                        name: "services-page";
+-                        icon-name: "system-run-symbolic";
+-                        title: _("Services");
++                        Adw.ViewStackPage services_stack_page {
++                            name: "services-page";
++                            icon-name: "system-run-symbolic";
++                            title: _("Services");
+ 
+-                        child: $ServicesPage services_page {};
++                            child: $ServicesPage services_page {};
++                        }
+                     }
+-                }
++                };
+             };
+ 
+             [bottom]
+-            Adw.ViewSwitcherBar bottom_bar {
+-                stack: stack;
++            Box footer {
++                orientation: vertical;
+             }
+         };
+     };
+@@ -234,7 +267,17 @@ menu primary_menu {
+ 
+     section {
+         item {
+-            label: _("_Preferences");
++            label: "偏好设置";
++            action: "app.tuning-preferences";
++        }
++
++        item {
++            label: "CorePilot 使用指南";
++            action: "app.guide";
++        }
++
++        item {
++            label: "资源监测选项";
+             action: "app.preferences";
+         }
+ 
+@@ -246,21 +289,26 @@ menu primary_menu {
+ 
+     section {
+         item {
+-            label: _("Open _Wiki");
++            label: "资源监测帮助";
+             verb-icon: "external-link-symbolic";
+             action: "app.open-wiki";
+         }
+ 
+         item {
+-            label: _("Show _First Run Dialog");
++            label: "高级监测权限";
+             action: "app.first-run-dialog";
+         }
+     }
+ 
+     section {
+         item {
+-            label: _("_About Mission Center");
+-            action: "app.about";
++            label: "关于 CorePilot";
++            action: "app.about-corepilot";
++        }
++
++        item {
++            label: "退出";
++            action: "app.quit";
+         }
+     }
+ }
+diff --git a/src/application.rs b/src/application.rs
+index f843055..32f3366 100644
+--- a/src/application.rs
++++ b/src/application.rs
+@@ -376,7 +376,7 @@ impl MissionCenterApplication {
+ 
+         g_message!(
+             "MissionCenter::Application",
+-            "Starting Mission Center v{}",
++            "CorePilot • Mission Center v{}",
+             VERSION
+         );
+ 
+@@ -387,7 +387,7 @@ impl MissionCenterApplication {
+         #[cfg(unix)]
+         use std::os::unix::process::CommandExt;
+ 
+-        let exe = std::env::current_exe().expect("Failed to get exe");
++        let exe = std::env::var_os("COREPILOT_BIN").expect("Missing CorePilot launcher");
+ 
+         #[cfg(unix)]
+         {
+diff --git a/src/main.rs b/src/main.rs
+index 5dee6e8..7287907 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -496,8 +496,12 @@ fn app_id(fallback: String) -> String {
+     app_id
+ }
+ 
+-fn main() {
+-    bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR).expect("Unable to bind the text domain");
++#[no_mangle]
++pub extern "C" fn corepilot_application() -> *mut gio::ffi::GApplication {
++    use glib::translate::IntoGlibPtr;
++    adw::init().expect("Cannot initialize Libadwaita");
++    let locale = env::var("COREPILOT_LOCALE").unwrap_or_else(|_| LOCALEDIR.to_owned());
++    bindtextdomain(GETTEXT_PACKAGE, locale).expect("Unable to bind the text domain");
+     bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8")
+         .expect("Unable to set the text domain encoding");
+     textdomain(GETTEXT_PACKAGE).expect("Unable to switch to the text domain");
+@@ -528,6 +532,5 @@ fn main() {
+ 
+     gtk::Application::set_default(app.upcast_ref::<gtk::Application>());
+ 
+-    let exit_code = app.run();
+-    std::process::exit(exit_code.get() as _);
++    app.upcast::<gio::Application>().into_glib_ptr()
+ }
+diff --git a/src/window.rs b/src/window.rs
+index 754a74c..3c4c44f 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -25,7 +25,7 @@ use std::time::Duration;
+ 
+ use adw::{prelude::*, subclass::prelude::*};
+ use glib::{
+-    g_critical, idle_add_local_once, BindingFlags, ParamSpec, Propagation, Properties, Value,
++    g_critical, idle_add_local_once, ParamSpec, Propagation, Properties, Value,
+ };
+ use gtk::glib::{g_debug, ControlFlow};
+ use gtk::{gdk, gio, glib};
+@@ -274,8 +274,6 @@ mod imp {
+         #[template_child]
+         pub window_content: TemplateChild<adw::ToolbarView>,
+         #[template_child]
+-        pub bottom_bar: TemplateChild<adw::ViewSwitcherBar>,
+-        #[template_child]
+         pub sidebar_edit_mode_enable_all: TemplateChild<gtk::Button>,
+         #[template_child]
+         pub sidebar_edit_mode_disable_all: TemplateChild<gtk::Button>,
+@@ -300,8 +298,6 @@ mod imp {
+         #[template_child]
+         pub header_stack: TemplateChild<gtk::Stack>,
+         #[template_child]
+-        pub header_tabs: TemplateChild<adw::ViewSwitcher>,
+-        #[template_child]
+         pub header_search_entry: TemplateChild<gtk::SearchEntry>,
+         #[template_child]
+         pub search_button: TemplateChild<gtk::ToggleButton>,
+@@ -343,7 +339,6 @@ mod imp {
+                 split_view: TemplateChild::default(),
+                 window_content: TemplateChild::default(),
+                 menu_button: TemplateChild::default(),
+-                bottom_bar: TemplateChild::default(),
+                 sidebar_edit_mode_enable_all: TemplateChild::default(),
+                 sidebar_edit_mode_disable_all: TemplateChild::default(),
+                 sidebar_edit_mode_reset: TemplateChild::default(),
+@@ -356,7 +351,6 @@ mod imp {
+                 services_page: TemplateChild::default(),
+                 header_bar: TemplateChild::default(),
+                 header_stack: TemplateChild::default(),
+-                header_tabs: TemplateChild::default(),
+                 header_search_entry: TemplateChild::default(),
+                 search_button: TemplateChild::default(),
+                 stack: TemplateChild::default(),
+@@ -444,6 +438,14 @@ mod imp {
+                 self.obj().notify_services_page_active();
+             }
+ 
++            if !matches!(visible_child_name.as_str(), "performance-page" | "apps-page" | "services-page") {
++                self.performance_page_active.set(false);
++                self.apps_page_active.set(false);
++                self.services_page_active.set(false);
++                self.obj().notify_performance_page_active();
++                self.obj().notify_apps_page_active();
++                self.obj().notify_services_page_active();
++            }
+             self.obj().notify_info_button_visible();
+             self.obj().notify_search_button_visible();
+ 
+@@ -507,9 +509,7 @@ mod imp {
+ 
+                         this.header_stack.set_visible(true);
+                     } else {
+-                        if this.window_width_below_threshold() {
+-                            this.header_stack.set_visible(false);
+-                        }
++
+ 
+                         this.header_search_entry.set_text("");
+                         this.header_stack.set_visible_child_name("view-switcher");
+@@ -627,17 +627,10 @@ mod imp {
+                     imp.toggle_sidebar_button.set_active(new_state);
+ 
+                     if old_state != imp.user_hid_sidebar.get() {
+-                        if imp.performance_page_active.get() {
+-                            if !imp.window_width_below_threshold() {
+-                                imp.split_view.set_collapsed(false);
+-                            }
+-                        } else if new_state == false {
+-                            // If the use dismisses the siderbar using the keyboard shortcut, while
+-                            // not in the performance page, don't treat it as an intentional action.
+-                            return;
++                        if !imp.window_width_below_threshold() {
++                            imp.split_view.set_collapsed(false);
++                            imp.user_hid_sidebar.set(old_state);
+                         }
+-
+-                        imp.user_hid_sidebar.set(old_state);
+                         imp.obj().notify_user_hid_sidebar();
+                     }
+                 }
+@@ -728,14 +721,10 @@ mod imp {
+ 
+         #[inline]
+         pub(crate) fn should_hide_sidebar(&self) -> bool {
+-            let performance_page_active = self.performance_page_active.get();
+             let summary_mode = self.summary_mode.get();
+             let user_hid_sidebar = self.user_hid_sidebar.get();
+ 
+-            !performance_page_active
+-                || user_hid_sidebar
+-                || summary_mode
+-                || self.window_width_below_threshold()
++            user_hid_sidebar || summary_mode || self.window_width_below_threshold()
+         }
+     }
+ 
+@@ -866,6 +855,10 @@ mod imp {
+                     };
+                     let imp = this.imp();
+ 
++                    if !imp.performance_page_active.get() && !imp.apps_page_active.get() && !imp.services_page_active.get() {
++                        return Propagation::Proceed;
++                    }
++
+                     if key == gdk::Key::Control_L || key == gdk::Key::Control_R {
+                         this.pause_refreshing();
+                     }
+@@ -956,17 +949,11 @@ mod imp {
+                     };
+                     let this = this.imp();
+ 
+-                    this.bottom_bar.set_reveal(true);
+-                    if !this.search_button.is_active() {
+-                        this.header_stack.set_visible(false);
+-                    }
+-
+                     this.apps_page.collapse();
+                     this.services_page.collapse();
+ 
+-                    if this.performance_page_active.get() {
+-                        this.split_view.set_collapsed(this.should_hide_sidebar());
+-                    }
++                    this.split_view.set_collapsed(true);
++                    this.split_view.set_show_sidebar(false);
+                 }
+             });
+             self.breakpoint.connect_unapply({
+@@ -979,7 +966,7 @@ mod imp {
+                     let this = this.imp();
+ 
+                     this.header_stack.set_visible(true);
+-                    this.bottom_bar.set_reveal(false);
++
+ 
+                     this.apps_page.expand();
+                     this.services_page.expand();
+@@ -988,26 +975,6 @@ mod imp {
+                 }
+             });
+ 
+-            self.obj().connect_performance_page_active_notify({
+-                let this = self.obj().downgrade();
+-                move |_| {
+-                    let this = match this.upgrade() {
+-                        Some(this) => this,
+-                        None => return,
+-                    };
+-                    let this = this.imp();
+-
+-                    if this.performance_page_active.get() {
+-                        let should_hide_sidebar = this.should_hide_sidebar();
+-                        this.split_view.set_collapsed(should_hide_sidebar);
+-                        this.split_view.set_show_sidebar(!should_hide_sidebar);
+-                    } else {
+-                        this.split_view.set_collapsed(true);
+-                        this.split_view.set_show_sidebar(false);
+-                    }
+-                }
+-            });
+-
+             self.obj().connect_summary_mode_notify({
+                 let this = self.obj().downgrade();
+                 move |_| {
+@@ -1018,6 +985,7 @@ mod imp {
+                     let this = this.imp();
+ 
+                     if this.summary_mode.get() {
++                        this.split_view.set_collapsed(true);
+                         this.split_view.set_show_sidebar(false);
+                     } else if !this.window_width_below_threshold() {
+                         this.split_view.set_collapsed(false);
+@@ -1038,14 +1006,7 @@ mod imp {
+         }
+     }
+ 
+-    impl WidgetImpl for MissionCenterWindow {
+-        fn realize(&self) {
+-            self.parent_realize();
+-
+-            self.stack
+-                .set_visible_child_name(settings!().string("window-selected-page").as_str());
+-        }
+-    }
++    impl WidgetImpl for MissionCenterWindow {}
+ 
+     impl WindowImpl for MissionCenterWindow {}
+ 
+@@ -1209,11 +1170,6 @@ impl MissionCenterWindow {
+         imp.header_bar.set_visible(true);
+         imp.stack.set_visible(true);
+ 
+-        imp.bottom_bar.set_visible(true);
+-        self.bind_property("summary-mode", &imp.bottom_bar.get(), "visible")
+-            .flags(BindingFlags::INVERT_BOOLEAN)
+-            .build();
+-
+         imp.split_view.set_collapsed(imp.should_hide_sidebar());
+ 
+         if let Ok(sys_info) = app!().sys_info() {

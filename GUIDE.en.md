@@ -1,0 +1,179 @@
+# CorePilot user guide
+
+[Installation and system requirements](README.en.md) · [中文使用指南](GUIDE.md)
+
+## Getting started
+
+Open CorePilot from the desktop application menu. Choose a page in the sidebar. Press `F9` or click the top left button to show or hide the sidebar.
+
+CorePilot starts in Chinese by default. Press `Ctrl+9` to open Preferences. In the first row, select English under `Language` and click `Restart`. Finish any edits, tests or recordings first. Your profiles and custom names stay the same.
+
+The gauge in the title bar opens the profile menu. The round record button starts or stops recording sensor readings. Press `F1` to open this guide.
+
+[Overview](docs/dashboard.png) · [Light theme](docs/light.png) · [Narrow window](docs/narrow.png) · [Compact view](docs/compact.png)
+
+## Power management
+
+CorePilot asks its system service to manage power at startup. Hover over the status at the bottom of the sidebar to see which services are paused. If the request fails, click the button beside the status to retry.
+
+Power management continues in the tray. Choose Quit or press `Ctrl+Q` to exit. When the last client disconnects, the service restarts the previous power managers, which may change processor and fan settings.
+
+Turn on `Monitor only` in Preferences to pause manual adjustments and automatic switching while readings continue. Linux still manages sleep, screen brightness and thermal protection.
+
+## Try and restore settings
+
+1. Save your work. Click the profile name at the bottom left and choose `Save current settings as a profile`.
+2. Edit processor speed, power, voltage, cooling or keyboard settings. Click `Apply` to review changes from all these pages together.
+3. Click `Try changes`. If the system runs well, click `Keep` within 25 seconds. To go back, click `Restore`, press `Esc` or let the timer expire.
+4. Use `Undo last change` to go back one step, or choose `Restore startup settings` from the profile menu to return to the values CorePilot first read.
+
+The system service runs the timer and tries to restore unconfirmed settings when the client disconnects or the service stops normally. It preserves changes made by other programs. A freeze, power loss or hardware error can prevent recovery.
+
+## Monitor the system
+
+In Overview, select a gauge and choose a 60-second or 5-minute chart. Hover over the line to see the time and value. Some readings, including package power, need two samples.
+
+Expand [Resources](docs/resources.png) to see processor, memory, storage, network and graphics activity. Right-click a chart for display options, such as showing each logical processor separately. Open Monitor settings from the main menu for more options.
+
+Use Processes to find and inspect running programs. Services shows user and system services and their logs. Save your work before ending a process or stopping a service.
+
+In [Threads and limits](docs/threads.png), C0 shows active time and C-states show idle time. VID is the requested voltage. DTS shows how many degrees remain before the maximum junction temperature. `Clear history` resets session statistics. The hardware log may include earlier events.
+
+## Device information
+
+Press `Ctrl+8` or choose Device information above a resource chart. Select a tab, then use the buttons at the top right to refresh or copy its details.
+
+- [CPU and cache](docs/devices.png) show processor groups, logical processors, supported instructions and shared caches.
+- [Board](docs/board.png) shows the computer model, chipset, BIOS and slots. In [Memory](docs/modules.png), select a slot to see the module's capacity, rated speed and configured speed. Linux may report less usable memory than the installed capacity.
+- [GPU](docs/gpu-info.png) identifies each device by PCI address. Inspect [clock speeds and voltages](docs/clocks.png), sensors, displays and running programs. Search Vulkan features or extensions by name. Copying includes matches on every page.
+- System shows the kernel, desktop, uptime and memory use. Power shows the power source, battery, charging limits, fans and processor power policy.
+
+## Profiles
+
+The bottom-left corner shows the matching profile, or `Custom` if none matches. If several match, CorePilot prefers the last one you confirmed.
+
+1. Open [Profiles](docs/profiles.png), click `New profile` and enter a name.
+2. In the [profile editor](docs/editor.png), select the groups to save. Leave a group unchecked to keep its current values when you switch. Turn off `Save only existing and edited settings` to include every setting in a selected group.
+3. Choose a graphics profile if needed, then click `Save`. To save pending edits from a tuning page, use `Save edits as a new profile` in the bottom bar.
+4. Choose a profile from the sidebar, title bar, Profiles page or tray. Review the changes, try them and click `Keep`.
+
+Under Manage, choose `Export all profiles and switching rules` to make a backup. Use `Import profiles` to restore it, then check the rules before enabling them.
+
+On supported Dell G15 5511 laptops, set the gaming profile’s `GPU temperature target` to 87 °C. In the default profile for automatic switching, select `BIOS default (85 °C)` to restore the original target when you exit the game. The graphics profile controls the voltage and frequency curve separately.
+
+## Automatic switching
+
+Test each profile manually first. Automatic switching applies profiles without asking for confirmation.
+
+When CorePilot switches profiles automatically, a desktop notification shows the new profile and what triggered the change. Click it to view your profiles. To turn these alerts off, open Preferences and turn off Notifications.
+
+1. Open [Automatic switching](docs/rules.png), click `Add rule` and choose a profile. You can combine a program, power source, time range and sensor reading. All conditions must match.
+2. Program names are case-sensitive. CorePilot checks your own processes and executable file names. A time range can cross midnight, for example 22:00 to 07:00.
+3. Set the duration and `Reset gap`. For example, require a temperature of at least 85 °C for 5 seconds. With a gap of 3 °C, the rule clears at 82 °C.
+4. Arrange rules by priority and turn on `Enable rules`. CorePilot checks alerts first, then rules from top to bottom, then the power source. If nothing matches, it uses the default profile or keeps the current settings.
+
+`Enable rules` again after editing them. Switching continues in the tray and pauses when you quit. To keep a manual selection, choose `Pause automatic switching` in the tray.
+
+## System tray and quick settings
+
+Click the CorePilot tray icon to show or hide the window. Right-click for profiles and recording. In Preferences, use `Tray icon` to display a live reading and `Show power icon` to add a second icon.
+
+Click the power icon, press `Ctrl+Shift+P` or run `corepilot --quick`. Choose a built-in or custom profile, review the changes and click `Try changes`. Click `Keep` within 25 seconds. On KDE Plasma, the pin keeps the panel open.
+
+For temporary fan control, adjust each fan and choose 5, 15 or 30 minutes, or leave the duration unlimited. Click `Try changes`. You can close the panel. Updating a timed setting restarts the timer.
+
+Automatic switching pauses during temporary fan control. Click `Revert` on Plasma or `Restore` on the GTK panel to end it early. The service also restores the previous fan settings when the timer ends or the client disconnects.
+
+[KDE Plasma panel](docs/quick-plasma.png) · [GTK panel](docs/quick-power.png)
+
+## Processor speed
+
+CorePilot supports processor tuning on the Intel Core i7-11800H. Available controls depend on the firmware and Linux drivers.
+
+On [Processor speed](docs/frequency.png), turbo ratios run from one active core to all cores. Each ratio must be no higher than the one to its left. CorePilot checks the maximum ratio and the number of extra steps the processor allows. On an i7-11800H with four extra steps, you can select up to 50× with one or two active cores and 46× with eight. System requests, temperature, current and power limits affect actual speeds.
+
+Speed Shift sets a performance range in percent. Choose an energy preference preset or enter a value from 0 to 255. Energy bias ranges from 0 to 15. Lower values favor performance. Set clock modulation to 100% to turn it off.
+
+## Power and heat
+
+On [Power and heat](docs/power.png), PL1 sets the sustained power limit and PL2 sets the short-term limit. Both range from 1 to 150 W. Keep PL1 at or below PL2.
+
+The processor limits and the additional power limits can both take effect. Use `Copy processor limits` to give both sets the same PL1 and PL2 values. The hardware rounds time windows to supported values. Changing the additional limits may disable kernel power notifications. Restoring the limits cannot re-enable those notifications.
+
+Power weights range from 0 to 31. A higher weight gives that component higher priority when the processor cores and integrated graphics share power. Set the temperature at which the processor should start reducing speed.
+
+## Voltage
+
+Open Voltage to adjust offsets for the processor cores, cache, integrated graphics and system agent. Enter a value from −200 to +50 mV. The processor uses steps of about 0.98 mV. Positive values raise the voltage and can increase heat and power use. Negative values lower the voltage and can cause calculation errors if set too low. Enter 0 to clear an offset. Check the reading after applying your changes.
+
+## Cooling
+
+On supported Dell laptops, use the `G mode` switch in Cooling. Turning it on sets both fan boosts to 100. You can then adjust each fan separately. Turning it off selects balanced cooling. The profile editor can save G mode and both fan boosts in the same performance profile.
+
+The built-in processor and graphics fans each accept boost values from 0 to 255. At 0, firmware regulates that fan automatically in the current mode. `Clear boosts` sets both to 0. On the Dell G15 5511, a boost of 100 reaches full speed, and `Full speed` sets both boosts to 100. Use the measured revolutions per minute (RPM) in each row to check that fan’s actual speed.
+
+## Keyboard lighting
+
+1. In [Keyboard lighting](docs/lighting.png), set the keyboard backlight above zero. Click `Apply`, try the change and click `Keep`. Lighting brightness controls the intensity of the four zones separately from the backlight level.
+2. Select a zone in the keyboard preview. Choose an effect, colors and step time. Use `Copy to all zones` for a uniform effect, such as [steady white](docs/white.png).
+3. For the first setup, click `Set initial lighting…` and confirm with `Set lighting`. The controller cannot read back the previous colors, so this replaces them. Later changes use `Apply` and `Keep`.
+
+Click `Resend` to repeat the last successful lighting command for this connection. Set up lighting again after restarting or reconnecting the device.
+
+## Graphics
+
+Open [Graphics](docs/gpu.png) and select a device. Use `Device info` for specifications and Monitor for live readings. For supported AMD devices, open Clocks and power and select `Show all performance states` to edit intermediate levels. Intel integrated graphics use the clock range reported by the driver.
+
+Click `Try settings` and review the changes. Choose `Keep settings` or `Revert now`. The graphics service restores the previous settings when the countdown expires.
+
+## NVIDIA voltage and frequency curve
+
+1. In Clocks and power, turn on `Enable curve editing`. This replaces the core clock offset controls for individual performance states. Click `Open editor` for a [larger view](docs/gpu-curve.png).
+2. The horizontal axis shows voltage in mV and the vertical axis shows frequency in MHz. The dashed line shows the base curve and the solid line shows your edits. Click `Show all` for the full range.
+3. Drag a point vertically or enter a frequency or offset. Drag over empty space to select several points, then drag one to move them together. Hold Shift while dragging to move the visible curve. Right-click a point for options to flatten part of the curve.
+4. Use Left and Right to select a point and Up and Down to adjust it by 1 MHz. Press `Ctrl+Z` to undo or `Ctrl+Shift+Z` to redo.
+5. Click `Revert edits` to reload the original curve or `Default curve` to set every offset to zero. Use `Try settings` to test the result.
+
+## Graphics fans and profiles
+
+In the Fan tab, select `Temperature curve` if available. Drag points or enter temperatures and fan duty cycles. With software control, choose the temperature source, sample interval, slowdown delay and temperature threshold. Use Cooling for the laptop's built-in fans.
+
+Use GPU profiles to create or duplicate profiles and set switching rules. In a system profile, choose `Keep current settings` to leave graphics unchanged. A named or default graphics profile turns off automatic switching for graphics. Select `Automatic graphics switching` to resume it.
+
+## Memory settings
+
+The current memory settings on the Firmware page are read-only. CorePilot uses the draft only to generate the RU guide.
+
+1. Under BIOS memory settings, click [Edit draft](docs/memory-editor.en.png). Choose the values you want and click `Save draft`.
+2. Click `Export RU guide` and save the Markdown file locally. The guide uses the current language and your saved draft.
+3. In RU.EFI, follow the guide to check the original bytes and change the listed values manually.
+
+## Firmware
+
+On Dell laptops with a `G mode` switch, use Cooling to set G mode and both fan boosts. Firmware lists the available cooling options on devices that use firmware cooling controls.
+
+Open Firmware to adjust charging and keyboard backlighting. You can set separate backlight timeouts for battery and external power. For custom charging, set the stop threshold at least 5 percentage points above the start threshold.
+
+Click `Review changes`, check the values and click `Apply changes`. Firmware settings have a separate confirmation step and persist after restart. The 25-second timer does not apply. Restart if prompted, then click `Refresh`.
+
+## Stress tests and recording
+
+Open Stress test and choose the thread count. Set a time limit or select a workload of 120, 960 or 7,680 million integers. Turn on `Vary the load` to alternate work and rest periods. Click `Start test`.
+
+Each run sums the squares of the integers from 1 to 50,000 and checks the result. Speed shows completed runs per second. Compare scores under the same conditions. The test stops if the processor temperature reaches 93 °C or the reading becomes unavailable.
+
+Press `Ctrl+L` to record sensor readings in a CSV file. Press it again to stop. In Preferences, set the update interval between 0.25 and 5 seconds. Use `Pause updates` to freeze the display while sampling, alerts and recording continue.
+
+## Scrolling
+
+The page follows the speed of your mouse wheel. Drag the scrollbar to take control at any time. The touchpad uses your system settings. The process and service lists keep their order while you scroll and update when you stop. Sampling, alerts and recording continue in the background.
+
+## Keyboard shortcuts
+
+- `Ctrl+1`, `Ctrl+2`, `Ctrl+3` open Resources, Processes and Services.
+- `Ctrl+4`, `Ctrl+5`, `Ctrl+6` open Overview, Stress test and Profiles.
+- `Ctrl+7`, `Ctrl+8`, `Ctrl+9` open Threads and limits, Device information and Preferences.
+- `Ctrl+Shift+1` through `Ctrl+Shift+4` select the first four profiles.
+- `Ctrl+M` toggles compact view. `Ctrl+P` pauses or resumes display updates.
+- `F5` refreshes the current device details on Device information. On other pages it reloads hardware settings and can discard pending edits.
+- `F9` toggles the sidebar. `F1` opens this guide. `Ctrl+Q` quits CorePilot.

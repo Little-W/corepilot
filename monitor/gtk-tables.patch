@@ -1,0 +1,119 @@
+--- a/gtk/gtkcolumnview.c
++++ b/gtk/gtkcolumnview.c
+@@ -124,6 +124,7 @@
+   GtkWidget *header;
+ 
+   GtkListView *listview;
++  guint viewport_rows;
+ 
+   GtkSorter *sorter;
+ 
+@@ -506,6 +507,19 @@
+   GtkColumnView *self = GTK_COLUMN_VIEW (widget);
+   int full_width, header_height, min, nat, x, dx;
+ 
++  /* The table style guarantees 50 logical pixels per row. Keep the
++   * visible rows and two more at either edge for smooth scrolling. */
++  if (gtk_widget_has_css_class (widget, "corepilot-table"))
++    {
++      guint rows = (height + 49) / 50 + 1;
++
++      if (rows != self->viewport_rows)
++        {
++          self->viewport_rows = rows;
++          gtk_list_base_set_anchor_max_widgets (GTK_LIST_BASE (self->listview), rows, 2);
++        }
++    }
++
+   x = gtk_adjustment_get_value (self->hadjustment);
+   full_width = gtk_column_view_allocate_columns (self, width);
+ 
+--- a/gtk/gtklistbase.c
++++ b/gtk/gtklistbase.c
+@@ -201,7 +201,12 @@
+   across = CLAMP (across, 0, total_size - 1);
+ 
+   gtk_list_base_get_adjustment_values (self, priv->orientation, &area.y, &total_size, &area.height);
+-  if (total_size == area.height)
++  GtkWidget *parent = gtk_widget_get_parent (GTK_WIDGET (self));
++  gboolean top_row = parent && gtk_widget_has_css_class (parent, "corepilot-table");
++
++  if (top_row)
++    align_along = 0;
++  else if (total_size == area.height)
+     align_along = 0.5;
+   else if (adjustment != priv->adjustment[OPPOSITE_ORIENTATION(priv->orientation)])
+     align_along = CLAMP (priv->anchor_align_along, 0, 1);
+@@ -234,7 +239,9 @@
+   else
+     side_across = GTK_PACK_START;
+ 
+-  if (cell_area.y < area.y && cell_area.y + cell_area.height <= area.y + area.height)
++  if (top_row)
++    side_along = GTK_PACK_START;
++  else if (cell_area.y < area.y && cell_area.y + cell_area.height <= area.y + area.height)
+     side_along = GTK_PACK_END;
+   else if (cell_area.y >= area.y && cell_area.y + cell_area.height > area.y + area.height)
+     side_along = GTK_PACK_START;
+@@ -258,10 +265,23 @@
+   else
+     align_along = (double) (cell_area.y + cell_area.height - area.y) / area.height;
+ 
+-  gtk_list_base_set_anchor (self,
+-                            pos,
+-                            align_across, side_across,
+-                            align_along, side_along);
++  /* Within a row the set of bound items stays constant. Only the
++   * pixel offsets change, so the item tracker can keep its widgets. */
++  if (top_row &&
++      priv->anchor_align_along <= 0 &&
++      align_along <= 0 &&
++      gtk_list_item_tracker_get_position (priv->item_manager, priv->anchor) == pos)
++    {
++      priv->anchor_align_across = align_across;
++      priv->anchor_side_across = side_across;
++      priv->anchor_align_along = align_along;
++      priv->anchor_side_along = side_along;
++    }
++  else
++    gtk_list_base_set_anchor (self,
++                              pos,
++                              align_across, side_across,
++                              align_along, side_along);
+ 
+   gtk_widget_queue_allocate (GTK_WIDGET (self));
+ }
+--- a/gtk/gtkcolumnviewcellwidget.c
++++ b/gtk/gtkcolumnviewcellwidget.c
+@@ -333,7 +333,17 @@
+   GtkColumnViewCellWidget *self = GTK_COLUMN_VIEW_CELL_WIDGET (widget);
+ 
+   if (self->column)
+-    gtk_column_view_column_queue_resize (self->column);
++    {
++      GtkColumnView *view = gtk_column_view_column_get_column_view (self->column);
++
++      /* Rebinding an offscreen cell does not change the visible columns. */
++      if (view && gtk_widget_get_mapped (GTK_WIDGET (view)) &&
++          !gtk_widget_get_mapped (widget) &&
++          gtk_widget_has_css_class (GTK_WIDGET (view), "corepilot-table"))
++        return;
++
++      gtk_column_view_column_queue_resize (self->column);
++    }
+ }
+ 
+ static void
+--- a/gtk/gtkmain.c
++++ b/gtk/gtkmain.c
+@@ -1143,7 +1143,9 @@
+       check_crossing_invariants (widget, &crossing);
+       translate_coordinates (surface_x, surface_y, &x, &y, widget);
+       gtk_widget_handle_crossing (widget, &crossing, x, y);
+-      if (crossing_type == GTK_CROSSING_POINTER)
++      /* The pointer stays inside the common ancestor. Preserve its hover
++       * state while still delivering both crossing events to controllers. */
++      if (crossing_type == GTK_CROSSING_POINTER && !seen_ancestor)
+         gtk_widget_unset_state_flags (widget, GTK_STATE_FLAG_PRELIGHT);
+       prev = widget;
+       widget = _gtk_widget_get_parent (widget);

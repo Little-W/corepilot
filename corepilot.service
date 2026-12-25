@@ -1,0 +1,39 @@
+[Unit]
+Description=CorePilot hardware monitoring and profile service
+After=local-fs.target systemd-modules-load.service corepilot-gpu.service
+Wants=corepilot-gpu.service
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/bin/touch --no-dereference /run/corepilot.lock
+ExecStart=/usr/bin/python3 -I -S -B /opt/corepilot/service.py
+ExecStopPost=/usr/bin/python3 -I -S -B /opt/corepilot/gpu_target.py
+ExecStopPost=/usr/bin/python3 -I -S -B /opt/corepilot/power_owner.py --restore
+Environment=COREPILOT_UID=@uid@
+Environment=PATH=/usr/bin:/usr/sbin
+RuntimeDirectory=corepilot
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=corepilot
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/systemd/system -/run/corepilot.lock
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+LockPersonality=true
+RestrictRealtime=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

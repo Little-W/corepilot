@@ -1,0 +1,19 @@
+[package]
+name = "corepilot-gpu"
+version = "2.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+lact-schema = { git = "https://github.com/ilya-zlobintsev/LACT.git", rev = "30dc182391e2c002f6f7c988e76aa477a4772aa2" }
+lact-daemon = { git = "https://github.com/ilya-zlobintsev/LACT.git", rev = "30dc182391e2c002f6f7c988e76aa477a4772aa2", features = ["nvidia", "display-info"] }
+
+[patch.crates-io]
+zbus_polkit = { git = "https://github.com/ilya-zlobintsev/zbus_polkit", rev = "cebdd40f9f91780816427922e6c8aa41b4d59e66" }
+
+[profile.release]
+strip = "symbols"
+opt-level = 2
