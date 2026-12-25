@@ -4,7 +4,7 @@
 
 ## 系统依赖
 
-目标环境为 Linux x86-64、systemd、Python 3.11 或更高版本、PyGObject、PyCairo、GTK 4.22 或更高版本及 Libadwaita 1.9 或更高版本。请确保 `/usr/bin/python3` 可以导入 `gi` 和 `cairo`，并安装 GTK、Libadwaita 与 GLibUnix 的类型库。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。
+目标环境为 Linux x86-64、systemd、Python 3.11 或更高版本、PyGObject、PyCairo、GTK 4.22 或更高版本及 Libadwaita 1.9 或更高版本。请确保 `/usr/bin/python3` 可以导入 `gi` 和 `cairo`，并安装 GTK、Libadwaita 与 GLibUnix 的类型库。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。在支持 NVIDIA 动态加速的笔记本上，按方案启用动态加速需要安装 `nvidia-powerd.service`。
 
 KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编译面板需要 Qt 6 Quick、QML、Wayland 客户端、LayerShellQt 和 KWindowSystem 的开发库。运行时需要 Plasma Components、Kirigami、KSvg 以及 KWindowSystem 的 Wayland 插件。其他桌面以及缺少 KDE 组件的环境使用 GTK 快捷面板，Wayland 定位可使用 GTK4 Layer Shell，X11 定位使用 libX11。
 
@@ -36,6 +36,8 @@ KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编�
 本机的 AW-ELC 控制器提供四区灯效，Alienware WMI 提供两路风扇。显卡服务可读取 Intel 核显与 NVIDIA GeForce RTX 3060 Laptop GPU。驱动未提供核显使用率时，可在“设备信息”中查看基于 RC6 驻留时间计算的活跃比例。
 
 ### 核对内存设置
+
+内存设置读取和 RU 指引导出已适配 Dell G15 5511，主板型号为 `0YC2KJ`，BIOS 为 1.29.0。CorePilot 会核对机型、主板、处理器、固件和内存设置表，再根据[内存草稿](GUIDE.md#内存设置)生成指引。
 
 已有 16 MiB BIOS 区域镜像或 32 MiB SPI 镜像时，可用 `/usr/bin/python3 tools/check_memory_rom.py "/path/to/bios.rom"` 离线核对表单。工具仅输出版本、摘要和字段数量。原始镜像可能包含设备私有信息，请妥善保管。
 
