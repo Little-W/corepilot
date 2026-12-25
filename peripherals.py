@@ -21,6 +21,11 @@ _SYS = Path("/sys")
 _VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel"}
 _MIB = 1024 * 1024
 _SMI = "/usr/bin/nvidia-smi"
+_POWER_LIMITS = {
+    "enforced.power.limit": "power_limit_enforced",
+    "power.default_limit": "power_limit_default",
+    "power.max_limit": "power_limit_max",
+}
 
 
 def _paths(root, pattern):
@@ -198,6 +203,7 @@ def _devices():
                 "memory_used",
                 "memory_total",
                 "watts",
+                *_POWER_LIMITS.values(),
                 "fan_pct",
                 "active_pct",
                 "memory_load",
@@ -231,19 +237,15 @@ def _active(gpu):
     return gpu["state"] == "active"
 
 
-def _nvidia(devices):
-    targets = [g for g in devices.values() if g["vendor"] == "NVIDIA"]
-    if not any(g["driver"] == "nvidia" for g in targets):
-        return
-    # nvidia-smi 初始化时可能枚举所有显卡。任意 NVIDIA 显卡未活动便跳过查询。
-    if not all(_active(gpu) for gpu in targets):
-        return
+def _smi_query(limits):
     fields = (
         "pci.bus_id,name,temperature.gpu,utilization.gpu,clocks.current.graphics,"
         "clocks.current.memory,memory.used,memory.total,power.draw,fan.speed,"
         "utilization.memory,pstate"
     )
-    result = subprocess.run(
+    if limits:
+        fields += "," + ",".join(_POWER_LIMITS)
+    return subprocess.run(
         [_SMI, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -252,7 +254,10 @@ def _nvidia(devices):
         check=True,
         encoding="utf-8",
         errors="replace",
-    )
+    ).stdout
+
+
+def _nvidia_rows(devices, output):
     keys = (
         "temp",
         "load",
@@ -264,18 +269,20 @@ def _nvidia(devices):
         "fan_pct",
         "memory_load",
     )
-    for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
-        if len(row) != 12:
+    for row in csv.reader(output.splitlines(), skipinitialspace=True):
+        if len(row) not in (12, 12 + len(_POWER_LIMITS)):
             continue
         gpu = devices.get(row[0].strip().lower()[-12:])
         if not gpu or gpu["vendor"] != "NVIDIA":
             continue
         gpu["name"] = row[1].strip() or gpu["name"]
-        gpu["pstate"] = row[-1] if row[-1].startswith("P") else None
-        for key, raw in zip(keys, row[2:-1]):
+        gpu["pstate"] = row[11] if row[11].startswith("P") else None
+        for key, raw in zip(keys, row[2:11]):
             value = _smi_value(raw)
             if value is not None:
                 gpu[key] = value
+        for key, raw in zip(_POWER_LIMITS.values(), row[12:]):
+            gpu[key] = _smi_value(raw)
 
 
 def _dpm(path):
@@ -315,7 +322,27 @@ class Peripherals:
     def __init__(self):
         self._counters = {}
         self._retry = 0
+        self._limits_retry = 0
         self._previous = {}
+
+    def _nvidia(self, devices):
+        targets = [g for g in devices.values() if g["vendor"] == "NVIDIA"]
+        if not any(g["driver"] == "nvidia" for g in targets):
+            return
+        # nvidia-smi 可能枚举所有显卡，降级查询前也要重新检查休眠状态。
+        if not all(_active(gpu) for gpu in targets):
+            return
+        limits = time.monotonic() >= self._limits_retry
+        try:
+            output = _smi_query(limits)
+        except subprocess.CalledProcessError:
+            if not limits:
+                raise
+            if not all(_active(gpu) for gpu in targets):
+                return
+            output = _smi_query(False)
+            self._limits_retry = time.monotonic() + 300
+        _nvidia_rows(devices, output)
 
     def _rate(self, path):
         value = _number(path)
@@ -388,7 +415,7 @@ class Peripherals:
                 self._gpu_stats(gpu, _SYS / "bus/pci/devices" / pci)
         if time.monotonic() >= self._retry:
             try:
-                _nvidia(devices)
+                self._nvidia(devices)
             except (OSError, subprocess.SubprocessError, csv.Error):
                 self._retry = time.monotonic() + 15
 

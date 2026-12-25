@@ -310,6 +310,43 @@ def rate_summary(values):
     )
 
 
+def rate_difference(values, modules):
+    """比较 BIOS 保存的倍率与本次启动时所有已装内存条的配置速率。"""
+    if values["profile"] != 1 or values["ratio"] <= 0 or len(modules) < 2:
+        return ""
+    reported = modules[0].get("mt")
+    if type(reported) is not int or reported <= 0:
+        return ""
+    if any(type(m.get("mt")) is not int or m["mt"] != reported for m in modules[1:]):
+        return ""
+    target = multiplier_rate(values["ref"], values["ratio"])
+    if target == reported:
+        return ""
+    message = tr(
+        "按 BIOS 保存的倍率推算，目标速率为 {} MT/s，本次启动报告的配置速率为 {} MT/s。",
+        "The saved BIOS multiplier gives a target of {} MT/s. "
+        "The system reported {} MT/s on this boot.",
+    ).format(target, reported)
+    if (
+        target == 3200
+        and reported == 2933
+        and values["sagv"] == 0
+        and values.get("gear") == 1
+        and values["rate"] in (0, 3200)
+        and all(
+            m.get("type") == "DDR4" and type(m.get("rated_mt")) is int and m["rated_mt"] >= 3200
+            for m in modules
+        )
+    ):
+        message += tr(
+            "Intel 的动态调频表列出 DDR4-2933 配 Gear 1、DDR4-3200 配 Gear 2。"
+            "手动选择 DDR4-3200 和 Gear 1 后，请在重启时核对配置速率。",
+            " Intel’s dynamic frequency table lists DDR4-2933 with Gear 1 and DDR4-3200 with Gear 2. "
+            "If you set DDR4-3200 with Gear 1 manually, check the configured speed after restarting.",
+        )
+    return message
+
+
 def choices(snapshot, modules, values):
     """根据内存配置和内存条额定速率计算草稿的可选值。"""
     available = {"profile": (0, 1, 2, 3) if snapshot["xmp"] else (0, 1), "ref": (0, 1)}

@@ -25,6 +25,11 @@ class GameTargetTests(unittest.TestCase):
         self.target = 0
         self.lact = "default"
         self.writes = []
+        self.boost = None
+        self.enterContext(patch.object(controller.gpu_boost, "read", side_effect=lambda: self.boost))
+        self.boost_write = self.enterContext(
+            patch.object(controller.gpu_boost, "apply", side_effect=lambda v: setattr(self, "boost", v))
+        )
 
         self.enterContext(patch.object(helper, "Telemetry"))
         self.enterContext(patch.object(helper, "_stopping", False))
@@ -319,6 +324,58 @@ class GameTargetTests(unittest.TestCase):
         app.configure(policy)
         app.meter.sample.return_value = {"ac": True}
         return app
+
+    def test_boost_released_when_switching_to_existing_profile(self):
+        self.boost = False
+        app = self.automatic_service(_GAME | {"gpu_dynamic_boost": True}, _NORMAL)
+        app.tick(100)
+        self.assertEqual(app.active, "Game")
+        self.assertTrue(self.boost)
+        self.assert_state(_GAME | {"gpu_dynamic_boost": True})
+        app.tick(101)
+        app.meter.sample.return_value = {"ac": False}
+        app.tick(102)
+        self.assertEqual(app.active, "Normal")
+        self.assert_state(_NORMAL | {"gpu_dynamic_boost": False})
+        self.assertEqual(self.boost_write.call_args_list, [call(True), call(False)])
+        self.assertEqual(
+            profiles.diff({"gpu_dynamic_boost": True, "pl1": 25}, {"pl1": 35}), {"pl1": 35}
+        )
+
+    def test_boost_type_readback_and_trial_restore(self):
+        key = "gpu_dynamic_boost"
+        self.boost = False
+        for invalid in (0, 1, None, "true"):
+            with self.assertRaises(ValueError):
+                profiles.validate_saved({key: invalid})
+            with self.assertRaises(ValueError):
+                controller.validate({key: invalid})
+        request = dict(op="apply", expected={key: False}, patch={key: True})
+        self.session.handle(request)
+        self.assertTrue(self.boost)
+        self.session.handle({"op": "revert"})
+        self.assertFalse(self.boost)
+        self.session.handle(request)
+        self.boost = False
+        with self.assertRaises(ValueError):
+            self.session.handle({"op": "keep"})
+        self.assertFalse(self.boost)
+        self.boost_write.side_effect = lambda _: None
+        with self.assertRaises(ValueError):
+            self.session.handle(request)
+
+    def test_boost_failure_recovers_gaming_controls(self):
+        self.boost = False
+
+        def fail(value):
+            self.boost = value
+            if value:
+                raise RuntimeError("unavailable")
+
+        self.boost_write.side_effect = fail
+        with self.assertRaises(RuntimeError):
+            controller.apply_settings(_GAME | {"gpu_dynamic_boost": True})
+        self.assert_state(_NORMAL | {"gpu_dynamic_boost": False})
 
     def test_ac_and_battery_switch_full_profiles_once(self):
         app = self.automatic_service(_GAME, _NORMAL)

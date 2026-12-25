@@ -102,6 +102,10 @@ BASE_CSS = """
   --cp-selection: alpha(var(--accent-bg-color), .15);
   --cp-hover: alpha(var(--accent-bg-color), .09);
 }
+label {
+  caret-color: transparent;
+  -gtk-secondary-caret-color: transparent;
+}
 popover.choice-menu, popover.menu {
   background: transparent;
   border: none;

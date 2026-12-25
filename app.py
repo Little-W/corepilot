@@ -34,7 +34,7 @@ from gi.repository import Gdk
 gtk_runtime.prefer_wayland(Gdk)
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, GLibUnix, Gtk
+from gi.repository import Adw, Gio, GLib, GLibUnix, GObject, Gtk
 
 import gtk_host
 from gtk_bench import Bench
@@ -95,6 +95,7 @@ class Window(Session):
         self.bench = Bench(self.records, self.changed, self.notify)
         self.modes = Modes(self.config, self.saved, self.changed, self.profile, self.notify)
         self.modes.on_capture = self.capture_profile
+        self.modes.on_save = lambda: self.changed(require_save=True)
         self.inspector = Inspector()
         self.devices = Devices(
             self.open,
@@ -121,6 +122,12 @@ class Window(Session):
         )
         self.tray = Tray(app, self.toggle_visibility)
         self.shell = Shell(win, self.pages, self)
+        self.prefs.sidebar_pinned.bind_property(
+            "active",
+            self.shell.pin,
+            "active",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
         self.resources = Resources(self.shell.stack.get_child_by_name(RESOURCES), self.open_device)
         self.win.connect("close-request", self.close_requested)
         keys = Gtk.EventControllerKey()
@@ -146,6 +153,7 @@ class Window(Session):
             )
         if command in ("tray", "quick") or (not command and self.config.get("start_hidden")):
             self.hidden_until = time.monotonic() + 5
+            self.win.set_visible(False)
         if command:
             self.command(command)
 
@@ -192,14 +200,14 @@ class Window(Session):
         if self.tray_available != self.tray.available:
             self.tray_available = self.tray.available
             self.prefs.set_tray_available(self.tray_available)
-            if not self.tray_available and not self.win.get_visible():
+            if not self.tray_available and not self.hidden_until and not self.win.get_visible():
                 self.present()
         if self.hidden_until:
             if self.tray.available:
                 self.win.set_visible(False)
                 self.hidden_until = 0
             elif now > self.hidden_until:
-                self.hidden_until = 0
+                self.present()
         return True
 
     def reset(self):

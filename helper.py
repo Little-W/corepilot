@@ -30,6 +30,7 @@ from profiles import COOLING_MODES, MODE_CONTROLS
 from telemetry import Telemetry
 
 TIMEOUT = 25
+_VERIFIED = {"lact_profile", "gpu_temp_target", "gpu_dynamic_boost"} | COOLING_MODES
 _FAN_FIELDS = {"dell_fan_cpu", "dell_fan_gpu"}
 _FAN_DURATIONS = (0, 300, 900, 1800)
 _stopping = False
@@ -162,7 +163,7 @@ class Session:
         errors = []
         for part in device_parts(patch):
             try:
-                if ({"lact_profile", "gpu_temp_target"} | COOLING_MODES) & part.keys():
+                if _VERIFIED & part.keys():
                     apply_settings(part, restoring=True)
                 else:
                     apply_settings(part)
@@ -324,6 +325,8 @@ class Session:
                     raise ValueError("显卡方案回读与请求不一致")
                 if actual.get("gpu_temp_target") != patch.get("gpu_temp_target"):
                     raise ValueError("显卡目标温度回读与请求不一致")
+                if actual.get("gpu_dynamic_boost") is not patch.get("gpu_dynamic_boost"):
+                    raise ValueError("NVIDIA 动态加速状态与请求不一致")
                 if any(actual[k] != patch[k] for k in (COOLING_MODES | _FAN_FIELDS) & patch.keys()):
                     raise ValueError("散热策略或风扇增量与请求不一致")
                 self.applied = actual
@@ -342,7 +345,7 @@ class Session:
                 raise ValueError("确认已超时")
             if self.applied is None or self._restoring or _stopping:
                 raise ValueError("请求已失效")
-            if ({"lact_profile", "gpu_temp_target"} | COOLING_MODES) & self.applied.keys():
+            if _VERIFIED & self.applied.keys():
                 try:
                     if COOLING_MODES & self.applied.keys():
                         controls = {k: v for k, v in self.applied.items() if k in MODE_CONTROLS}
@@ -353,6 +356,10 @@ class Session:
                         current = read_settings(recovering={"gpu_temp_target": 0})
                         if current.get("gpu_temp_target") != self.applied["gpu_temp_target"]:
                             raise ValueError("显卡目标温度回读与请求不一致")
+                    if "gpu_dynamic_boost" in self.applied:
+                        current = read_settings(recovering={"gpu_dynamic_boost": False})
+                        if current.get("gpu_dynamic_boost") is not self.applied["gpu_dynamic_boost"]:
+                            raise ValueError("NVIDIA 动态加速状态与请求不一致")
                     if (
                         "lact_profile" in self.applied
                         and lact_values()["lact_profile"] != self.applied["lact_profile"]

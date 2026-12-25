@@ -49,7 +49,7 @@ DELL_FIELDS = (
     "dell_trigger_touchpad",
     "dell_rgb",
 )
-FIELDS = CPU_FIELDS + DELL_FIELDS + ("lact_profile", "gpu_temp_target")
+FIELDS = CPU_FIELDS + DELL_FIELDS + ("lact_profile", "gpu_temp_target", "gpu_dynamic_boost")
 COOLING_MODES = frozenset({"dell_profile", "dell_thermal"})
 FAN_BOOSTS = frozenset({"dell_fan_cpu", "dell_fan_gpu"})
 MODE_CONTROLS = (
@@ -86,6 +86,7 @@ DOMAINS = {
     "analogio": tr("模拟 I/O", "Analog input and output"),
 }
 NAMES = {
+    "gpu_dynamic_boost": tr("NVIDIA 动态加速", "NVIDIA Dynamic Boost"),
     "gpu_temp_target": tr("显卡目标温度", "GPU temperature target"),
     "lact_profile": tr("显卡方案", "Graphics profile"),
     "dell_profile": tr("G 模式", "G mode"),
@@ -159,6 +160,8 @@ def matches_context(current, desired, reference):
         desired = coupled(current, desired)
     sampled = snapshot(current)
     included = set(desired)
+    # The request belongs to the selected profile and is released when switching away.
+    included.add("gpu_dynamic_boost")
     if "epp" in included or "epp_value" in included:
         included.update(("epp", "epp_value"))
     if sampled.keys() - included != reference.keys() - included:
@@ -202,6 +205,13 @@ def diff(current, desired):
     return patch
 
 
+def mode_diff(current, desired):
+    changes = diff(current, desired)
+    if current.get("gpu_dynamic_boost") is True and "gpu_dynamic_boost" not in desired:
+        changes["gpu_dynamic_boost"] = False
+    return changes
+
+
 def mode_patch(current, desired, changes):
     """Recheck requested settings after the firmware switches cooling mode."""
     if not changes.keys() & COOLING_MODES and not (
@@ -219,6 +229,8 @@ def expected(settings, patch):
 
 
 def describe(key, value):
+    if key == "gpu_dynamic_boost":
+        return tr("请求动态加速", "Request boost") if value else tr("由系统管理", "System managed")
     if key == "dell_profile":
         return tr("开启", "On") if value == "performance" else tr("关闭", "Off")
     if key == "gpu_temp_target":
@@ -274,6 +286,11 @@ def validate_gpu_target(value):
         raise ValueError(tr("显卡目标温度无效", "Invalid GPU temperature target"))
 
 
+def validate_boost(value):
+    if type(value) is not bool:
+        raise ValueError(tr("NVIDIA 动态加速选项无效", "Invalid NVIDIA Dynamic Boost setting"))
+
+
 def validate_saved(values):
     """Validate stored controls before loading them into the editor."""
     import dell
@@ -286,6 +303,8 @@ def validate_saved(values):
     dell.validate({k: values[k] for k in DELL_FIELDS if k in values})
     if "gpu_temp_target" in values:
         validate_gpu_target(values["gpu_temp_target"])
+    if "gpu_dynamic_boost" in values:
+        validate_boost(values["gpu_dynamic_boost"])
     if "lact_profile" in values:
         key = values["lact_profile"]
         if (

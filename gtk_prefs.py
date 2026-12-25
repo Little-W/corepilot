@@ -48,9 +48,13 @@ def _autostart_enabled():
     entry = GLib.KeyFile()
     try:
         entry.load_from_file(str(path), GLib.KeyFileFlags.NONE)
-        return entry.get_boolean("Desktop Entry", "Hidden") is False
+        if not entry.get_string("Desktop Entry", "Exec").strip():
+            return False
+        if "Hidden" in entry.get_keys("Desktop Entry")[0]:
+            return not entry.get_boolean("Desktop Entry", "Hidden")
+        return True
     except GLib.Error:
-        return entry.has_group("Desktop Entry")
+        return False
 
 
 def _autostart(enabled):
@@ -70,8 +74,10 @@ def _autostart(enabled):
         "Type": "Application",
         "Name": "CorePilot",
         "Exec": f'"{escaped}" --tray',
+        "TryExec": str(binary),
         "Icon": "io.corepilot.CorePilot",
         "Terminal": "false",
+        "StartupNotify": "false",
     }.items():
         entry.set_string("Desktop Entry", key, value)
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -120,6 +126,15 @@ class Prefs(Gtk.ScrolledWindow):
             THEMES,
             "system",
             "applications-graphics-symbolic",
+        )
+        self.sidebar_pinned = self._switch(
+            group,
+            "sidebar_pinned",
+            tr("固定显示侧边栏", "Pin the sidebar"),
+            tr(
+                "缩小窗口时，侧边栏仍与页面并排显示。",
+                "Keep the sidebar beside the page when you narrow the window.",
+            ),
         )
         self.animations = self._switch(
             group,

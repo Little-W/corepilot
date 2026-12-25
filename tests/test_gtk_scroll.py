@@ -33,7 +33,7 @@ class WheelTests(unittest.TestCase):
     def move(self, delta, at=None):
         if at is not None:
             self.clock.get_frame_time.return_value = at
-        self.wheel.move(self.win, self.area, self.adj, delta)
+        return self.wheel.move(self.win, self.area, self.adj, delta)
 
     def frame(self, at):
         self.clock.get_frame_time.return_value = at
@@ -50,16 +50,11 @@ class WheelTests(unittest.TestCase):
                 return
         self.fail("Wheel motion did not settle")
 
-    def wheel_input(self, delta, at_ms):
-        self.clock.get_frame_time.return_value = at_ms * 1_000
-        return self.wheel.wheel_input(self.win, self.area, self.adj, delta, at_ms)
-
     def scroll_controller(self, unit=Gdk.ScrollUnit.WHEEL):
         controller = Mock()
         controller.get_widget.return_value = self.win
         controller.get_unit.return_value = unit
         controller.get_current_event_state.return_value = 0
-        controller.get_current_event_time.return_value = 0
         return controller
 
     def test_list_updates_resume_on_every_exit(self):
@@ -203,7 +198,7 @@ class WheelTests(unittest.TestCase):
         for t in range(6_060, 500_000, 6_060):
             while events and events[0][0] * 1000 <= t:
                 ms, delta = events.pop(0)
-                self.wheel_input(delta, ms)
+                self.move(delta, ms * 1_000)
             active = self.frame(t)
             positions.append(self.adj.get_value())
             if not active:
@@ -231,36 +226,75 @@ class WheelTests(unittest.TestCase):
         self.assertAlmostEqual(self.adj.get_value(), current + 32)
         self.win.add_tick_callback.assert_called_once()
 
-    def test_short_counter_step_preserves_net_wheel_distance(self):
+    def test_same_frame_reversal_and_quick_return_use_the_visible_position(self):
         self.adj.set_value(256)
-        for at_ms, delta in zip((0, 8, 16, 24, 32), (1, 1, 1, -1, 1)):
-            self.assertTrue(self.wheel_input(delta, at_ms))
-            self.frame(at_ms * 1_000)
+        for at in (0, 8_000, 16_000):
+            self.assertTrue(self.move(1, at))
+            self.frame(at)
+        before = self.adj.get_value()
+        self.assertTrue(self.move(-1, 16_000))
+        self.assertEqual(self.adj.get_value(), before)
+        self.assertTrue(self.frame(24_000))
+        after = self.adj.get_value()
+        self.assertLess(after, before)
+        self.assertTrue(self.move(1, 24_000))
+        self.assertTrue(self.frame(30_000))
+        self.assertGreater(self.adj.get_value(), after)
         self.settle()
-        self.assertAlmostEqual(self.adj.get_value() - 256, 3 * 64)
+        self.assertAlmostEqual(self.adj.get_value(), after + 64)
+        self.win.add_tick_callback.assert_called_once()
 
-    def test_two_opposite_ticks_cancel_even_after_partial_motion(self):
+    def test_reversal_after_partial_motion_moves_one_notch_from_the_visible_position(self):
         self.adj.set_value(256)
-        self.wheel_input(1, 0)
+        self.move(1, 0)
         self.frame(16_000)
-        self.wheel_input(-1, 21)
+        before = self.adj.get_value()
+        self.assertGreater(before, 256)
+        self.move(-1, 21_000)
+        self.assertEqual(self.adj.get_value(), before)
+        self.assertTrue(self.frame(27_000))
+        self.assertLess(self.adj.get_value(), before)
         self.settle()
-        self.assertAlmostEqual(self.adj.get_value(), 256)
+        self.assertAlmostEqual(self.adj.get_value(), before - 64)
 
     def test_sustained_reversal_takes_over_at_current_position(self):
         self.adj.set_value(256)
-        self.wheel_input(4, 0)
+        self.move(4, 0)
         self.frame(14_000)
-        self.wheel_input(-1, 14)
-        self.frame(22_000)
         current = self.adj.get_value()
-        self.wheel_input(-1, 22)
+        self.move(-1, 14_000)
+        self.frame(22_000)
+        self.assertLess(self.adj.get_value(), current)
+        self.move(-1, 22_000)
         self.settle()
-        self.assertAlmostEqual(self.adj.get_value(), current - 64)
+        self.assertAlmostEqual(self.adj.get_value(), current - 128)
+
+    def test_high_precision_wheel_reverses_within_a_frame(self):
+        area = Gtk.ScrolledWindow(child=Gtk.Label(), vadjustment=self.adj)
+        controller = self.scroll_controller()
+        with (
+            patch("gtk_scroll._target", return_value=area),
+            patch.object(area, "get_mapped", return_value=True),
+        ):
+            for delay in (0, 1_000):
+                with self.subTest(delay=delay):
+                    self.adj.set_value(256)
+                    self.clock.get_frame_time.return_value = 0
+                    self.assertTrue(self.wheel._scroll(controller, 0, 5 / 120))
+                    self.assertTrue(self.frame(18_000))
+                    before = self.adj.get_value()
+                    self.assertGreater(before, 256)
+                    self.clock.get_frame_time.return_value = 18_000 + delay
+                    self.assertTrue(self.wheel._scroll(controller, 0, -1 / 120))
+                    self.assertEqual(self.adj.get_value(), before)
+                    self.assertTrue(self.frame(24_000 + delay))
+                    self.assertLess(self.adj.get_value(), before)
+                    self.settle()
+                    self.assertAlmostEqual(self.adj.get_value(), before - 64 / 120)
 
     def test_zero_sized_area_does_not_consume_wheel_input(self):
         self.adj.set_page_size(0)
-        self.assertFalse(self.wheel_input(1, 0))
+        self.assertFalse(self.move(1, 0))
         self.assertFalse(self.wheel.tick)
 
     def test_wheel_burst_keeps_distance_during_column_view_row_reestimation(self):
@@ -275,7 +309,7 @@ class WheelTests(unittest.TestCase):
                 self.adj.set_upper(2_080)
                 self.adj.set_value(self.adj.get_value() + 14)
                 layout_shift += 14
-            self.assertTrue(self.wheel_input(1, at_ms))
+            self.assertTrue(self.move(1, at_ms * 1_000))
             if at_ms == 44:
                 self.adj.set_upper(1_984)
                 self.adj.set_value(self.adj.get_value() - 17)
@@ -316,6 +350,19 @@ class WheelTests(unittest.TestCase):
         self.assertLessEqual(self.adj.get_value(), 88.75)
         self.settle()
         self.assertEqual(self.adj.get_value(), 0.25)
+
+    def test_virtual_row_reversal_discards_the_fraction_behind_the_visible_pixel(self):
+        self.area.get_child.return_value = Gtk.ColumnView()
+        self.adj.set_value(256)
+        self.move(0.75 / 64, 0)
+        self.settle()
+        self.assertEqual(self.adj.get_value(), 257)
+        # The previous forward goal rounds up. Another forward report is still
+        # below the painted value when the opposite report arrives in the same frame.
+        self.move(0.125 / 64, SETTLE_US)
+        self.move(-0.4375 / 64, SETTLE_US)
+        self.settle()
+        self.assertEqual(self.adj.get_value(), 257)
 
     def test_virtual_row_allocation_and_drag_takeover(self):
         self.area.get_child.return_value = Gtk.ColumnView()
@@ -487,7 +534,7 @@ class WheelTests(unittest.TestCase):
             with self.subTest(takeover=takeover):
                 self.adj.set_upper(2_000)
                 self.adj.set_value(256)
-                self.assertTrue(self.wheel_input(2, 0))
+                self.assertTrue(self.move(2, 0))
                 self.assertTrue(self.frame(24_000))
                 self.adj.set_upper(2_080)
                 self.adj.set_value(self.adj.get_value() + 15)
@@ -574,7 +621,7 @@ class WheelTests(unittest.TestCase):
             adj.configure(256, 0, 2_000, 1, 64, 512)
         for dx, dy in ((1, 0.25), (0.25, -1)):
             with self.subTest(dx=dx, dy=dy):
-                self.assertTrue(self.wheel_input(1, 0))
+                self.assertTrue(self.move(1, 0))
                 self.assertTrue(self.frame(24_000))
                 current = self.adj.get_value()
                 with patch("gtk_scroll._target", return_value=area):

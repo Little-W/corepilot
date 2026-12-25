@@ -474,12 +474,13 @@ class MemoryGroup(Adw.PreferencesGroup):
             )
             return
         self.set_visible(True)
-        self.set_description(
-            tr(
-                "当前内存配置只读。草稿仅用于导出 RU 指引，需在 RU.EFI 中手动修改设置。",
-                "Memory settings are read-only. Export a guide from your draft and make changes manually in RU.EFI.",
-            )
+        description = tr(
+            "当前内存配置只读。草稿仅用于导出 RU 指引，需在 RU.EFI 中手动修改设置。",
+            "Memory settings are read-only. Export a guide from your draft and make changes manually in RU.EFI.",
         )
+        if difference := mem.rate_difference(self.values, data["fw_memory"]):
+            description += "\n" + difference
+        self.set_description(description)
         self.set_tooltip_text("SaSetup · " + data["fw_info"]["product"])
 
         v = self.values

@@ -72,8 +72,42 @@ class GuideTests(unittest.TestCase):
         self.assertIn("3200 MT/s", text.split("## ")[0])
         self.assertIn("Gear 1", text.split("## ")[0])
         self.assertIn("133⅓ MHz × 24", text)
+        self.assertNotIn(tr("本次启动", "this boot"), text.split("## ")[0])
         self.assertIn("100 MHz × 32", self.render(ref=1, ratio=32))
         self.assertRaises(ValueError, self.render, ratio=24, rate=2933)
+
+    def test_custom_gear_one_3200_primary_timings(self):
+        self.values.update(ratio=24)
+        for rate in (0, 3200):
+            with self.subTest(rate=rate):
+                text = self.render(rate=rate, tcl=22, trcd_rp=22, tras=52, nmode=2)
+                preview = text.split("## ")[0].split(tr("**草稿预览**", "**Draft preview**"))[1]
+                for item in (tr("自定义", "Custom"), "3200 MT/s", "Gear 1", "22-22-22-52", "2N"):
+                    self.assertIn(item, preview)
+                self.assertNotIn("Gear 2", preview)
+                expected = {"010": "16", "014": "34", "016": "16", "01F": "02"}
+                if rate:
+                    expected.update({"139": "80", "13A": "0C"})
+                self.assertEqual({r[0]: r[-1] for r in rows(text)}, expected)
+
+    def test_boot_difference_precedes_draft_without_changing_the_plan(self):
+        self.values.update(ratio=24)
+        before = deepcopy(self.data)
+        current = self.render()
+        note = mem.rate_difference(self.values, self.data["fw_memory"])
+        self.assertIn("Gear 2", note)
+        self.assertIn(note, current.split("## ")[0])
+        self.assertFalse(rows(current))
+        self.assertNotIn("Ctrl+W", current)
+        text = self.render(gear=2)
+        self.assertEqual(rows(text), [("18A", "100", "180", "A", "01", "02")])
+        header = self.render(ratio=20).split("## ")[0]
+        saved, draft = header.split(tr("**草稿预览**", "**Draft preview**"))
+        self.assertIn(note, saved)
+        self.assertNotIn("2667 MT/s", saved)
+        self.assertIn("2667 MT/s", draft)
+        self.assertNotIn("2933 MT/s", draft)
+        self.assertEqual(self.data, before)
 
     def test_original_bytes_are_not_configured_rate(self):
         self.values.update(rate=2933)

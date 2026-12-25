@@ -565,12 +565,18 @@ def graphics(g, *, peak=None):
             (tr("核心频率", "Core frequency"), _mhz(g.get("mhz"))),
             (tr("负载", "Load"), unit(g.get("load"), "%", 1)),
             (tr("温度", "Temperature"), unit(g.get("temp"), " °C", 0)),
-            (tr("功耗", "Power"), unit(g.get("watts"), " W", 2)),
+            (tr("当前功耗", "Power draw"), unit(g.get("watts"), " W", 2)),
         ),
     )
     page.add(
         tr("运行状态", "Status"),
         (tr("性能状态", "Performance state"), g.get("pstate")),
+        (tr("生效功率上限", "Enforced power limit"), unit(g.get("power_limit_enforced"), " W", 2)),
+        (tr("默认功率上限", "Default power limit"), unit(g.get("power_limit_default"), " W", 2)),
+        (
+            tr("驱动报告的最高功率上限", "Maximum reported power limit"),
+            unit(g.get("power_limit_max"), " W", 2),
+        ),
         (tr("活跃时间占比", "Active time"), unit(g.get("active_pct"), "%", 1)),
         (tr("本次最高温度", "Peak temperature this session"), unit(peak, " °C")),
         (tr("风扇转速", "Fan speed"), unit(g.get("fan_pct"), "%")),

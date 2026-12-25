@@ -230,7 +230,6 @@ class Shell:
         self.split.set_sidebar_width_unit(Adw.LengthUnit.SP)
         window.add_css_class("corepilot")
         window.set_icon_name("corepilot")
-        window.set_size_request(660, 480)
         provider = Gtk.CssProvider()
         provider.load_from_string(BASE_CSS + THEME)
         Gtk.StyleContext.add_provider_for_display(
@@ -251,6 +250,12 @@ class Shell:
         brand.append(label("CorePilot", "title-4"))
         header = self.editor.get_ancestor(Adw.HeaderBar)
         header.set_title_widget(brand)
+        self.pin = Gtk.ToggleButton(
+            icon_name="view-pin-symbolic",
+            css_classes=["flat"],
+            tooltip_text=tr("固定显示侧边栏", "Pin the sidebar"),
+        )
+        header.pack_start(self.pin)
         self.overlay = p["notifications"]
         for i, (title, items) in enumerate(SECTIONS):
             nav = box(True, gap=2, margin_start=10, margin_end=10, css_classes=["nav"])
@@ -346,7 +351,7 @@ class Shell:
         )
         self.store = icon_button(
             "document-save-as-symbolic",
-            tr("将编辑后的参数另存为性能方案", "Save edits as a new profile"),
+            tr("将编辑后的参数保存为方案", "Save edits to a profile"),
             client.save_draft,
         )
         self.apply = action(tr("应用修改", "Apply"), client.apply, "suggested-action", "pill")
@@ -359,10 +364,15 @@ class Shell:
         self.stack.connect("notify::visible-child-name", self.selected)
         self.split.connect("notify::collapsed", self.resize)
         p["sidebar"].connect("row-activated", lambda *_: self.dismiss())
+        self.resource_rows = p["sidebar"].observe_children()
+        self.resource_rows.connect("items-changed", self._fit_resource_rows)
+        self.pin.connect("toggled", self._sidebar_layout)
+        self.win.connect_after("notify::summary-mode", self._sidebar_layout)
+        self.win.connect("notify::current-breakpoint", self._sidebar_breakpoint)
         self.win.connect("notify::summary-mode", lambda *_: self.client.sync())
         self.win.connect("map", self._table_visibility)
         self.win.connect("unmap", self._table_visibility)
-        self.resize()
+        self._sidebar_layout()
         self.go("dashboard")
         self._table_visibility()
 
@@ -370,8 +380,44 @@ class Shell:
         visible = self.win.get_mapped() and self.current in (APPS, SERVICES)
         self.client.scroll.show_tables(self.win, visible)
 
+    def _fit_resource_rows(self, rows, start, _removed, added):
+        for index in range(start, start + added):
+            summary = rows.get_item(index).get_child()
+            if summary is None or summary.__gtype__.name != "SummaryGraph":
+                continue
+            graph = summary.get_template_child(summary.__gtype__, "graph_widget")
+            text = summary.get_template_child(summary.__gtype__, "label_heading").get_parent()
+            if not hasattr(summary, "_original_widths"):
+                summary._original_widths = graph.props.width_request, text.props.width_request
+            widths = (52, -1) if self.pin.get_active() else summary._original_widths
+            graph.props.width_request, text.props.width_request = widths
+            text.set_hexpand(self.pin.get_active())
+
+    def _sidebar_breakpoint(self, *_):
+        # The monitor also uses this breakpoint to simplify tables in narrow windows.
+        if self.pin.get_active() and not self.win.props.summary_mode:
+            self.split.set_collapsed(False)
+            self.split.set_show_sidebar(True)
+
+    def _sidebar_layout(self, *_):
+        pinned = self.pin.get_active()
+        self._fit_resource_rows(self.resource_rows, 0, 0, self.resource_rows.get_n_items())
+        self.pin.set_tooltip_text(
+            tr("取消固定侧边栏", "Unpin the sidebar")
+            if pinned
+            else tr("固定显示侧边栏", "Pin the sidebar")
+        )
+        summary = self.win.props.summary_mode
+        self.win.set_size_request(862 if pinned and not summary else 660, 480)
+        narrow = self.win.get_current_breakpoint() is not None
+        self.split.set_collapsed(summary or (narrow and not pinned))
+        self.resize()
+
     def resize(self, *_):
         if not self.win.props.summary_mode:
+            # The monitor can collapse the sidebar after its first readings arrive.
+            if self.pin.get_active() and self.split.get_collapsed():
+                self.split.set_collapsed(False)
             self.split.set_show_sidebar(not self.split.get_collapsed())
         self.parts["system_about"].set_visible(not self.split.get_collapsed())
 

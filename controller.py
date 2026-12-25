@@ -8,13 +8,16 @@ import subprocess
 from pathlib import Path
 
 import dell
+import gpu_boost
 import gpu_target
 import hardware
-from profiles import COOLING_MODES, FAN_BOOSTS, expected, validate_gpu_target
+from profiles import COOLING_MODES, FAN_BOOSTS, expected, validate_boost, validate_gpu_target
 
 _LACT = frozenset({"lact_profile"})
 _TARGET = frozenset({"gpu_temp_target"})
-FIELDS = frozenset(hardware._FIELDS | set(dell.FIELDS) | _LACT | _TARGET)
+_BOOST = frozenset({"gpu_dynamic_boost"})
+_GRAPHICS = _LACT | _TARGET | _BOOST
+FIELDS = frozenset(hardware._FIELDS | set(dell.FIELDS) | _GRAPHICS)
 
 # 仅在子进程切换身份后加载客户端。通过标准输入传递方案名。
 _LACT_WORKER = """
@@ -117,7 +120,7 @@ def _part(patch, keys):
 
 
 def device_parts(patch):
-    for keys in (dell.FIELDS, hardware._FIELDS, _LACT, _TARGET):
+    for keys in (dell.FIELDS, hardware._FIELDS, _LACT, _TARGET, _BOOST):
         if subset := _part(patch, keys):
             yield subset
 
@@ -161,6 +164,10 @@ def read_settings(*, recovering=None):
             result["locked"].extend(device.get("dell_locked", []))
         except (RuntimeError, ValueError, OSError) as exc:
             result["dell_warnings"] = [str(exc)]
+    if "gpu_dynamic_boost" in keys:
+        boost = gpu_boost.read()
+        if boost is not None:
+            result["gpu_dynamic_boost"] = boost
     if "gpu_temp_target" in keys:
         target = gpu_target.read()
         if target is not None:
@@ -184,6 +191,8 @@ def validate(patch):
         dell.validate(device)
     if "gpu_temp_target" in patch:
         validate_gpu_target(patch["gpu_temp_target"])
+    if "gpu_dynamic_boost" in patch:
+        validate_boost(patch["gpu_dynamic_boost"])
     if "lact_profile" in patch:
         name = patch["lact_profile"]
         if (
@@ -210,6 +219,8 @@ def _write_device(part):
         lact_values(part["lact_profile"])
     elif "gpu_temp_target" in part:
         gpu_target.apply(part["gpu_temp_target"])
+    elif "gpu_dynamic_boost" in part:
+        gpu_boost.apply(part["gpu_dynamic_boost"])
     elif part.keys() & dell.FIELDS:
         dell.apply_settings(part)
     else:
@@ -237,7 +248,7 @@ def apply_settings(patch, *, restoring=False):
     validate(patch)
     groups = list(device_parts(patch))
     # CPU 和 Dell 设备各自在驱动锁内恢复参数。
-    if len(groups) == 1 and (restoring or not patch.keys() & (_LACT | _TARGET | COOLING_MODES)):
+    if len(groups) == 1 and (restoring or not patch.keys() & (_GRAPHICS | COOLING_MODES)):
         return _write_device(patch)
     if len(groups) > 1 or patch.keys() & COOLING_MODES:
         values = read_settings()
@@ -260,7 +271,7 @@ def apply_settings(patch, *, restoring=False):
         for part in groups:
             old = expected(before, part)
             # 显卡已接受更改后，通信或回读仍可能失败。
-            needs_backup = bool(part.keys() & (_LACT | _TARGET))
+            needs_backup = bool(part.keys() & _GRAPHICS)
             if needs_backup:
                 backups.append(old)
             _write_device(part)

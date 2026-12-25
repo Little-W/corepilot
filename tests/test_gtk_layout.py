@@ -7,7 +7,7 @@ try:
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gdk, GLib, Gtk
+    from gi.repository import Adw, Gdk, GLib, Graphene, Gtk
 except (ImportError, ValueError) as exc:
     raise unittest.SkipTest(str(exc)) from exc
 
@@ -16,7 +16,7 @@ from gtk_dell import DellPage, _default_rgb
 from gtk_firmware import FirmwarePage
 from gtk_modes import Modes
 from gtk_prefs import Prefs
-from gtk_style import BASE_CSS, choice_factory
+from gtk_style import BASE_CSS, Fields, choice_factory
 
 
 def ignore(*_):
@@ -157,6 +157,40 @@ class SettingsLayoutTests(unittest.TestCase):
             else:
                 self.assertAlmostEqual(bounds.get_x(), x, delta=1)
         popover.popdown()
+
+    def test_readings_hide_caret_but_preserve_selection_and_entry_caret(self):
+        settings = Gtk.Settings.get_default()
+        self.addCleanup(settings.set_property, "gtk-cursor-blink", settings.props.gtk_cursor_blink)
+        settings.props.gtk_cursor_blink = False
+        fields = Fields("Fans")
+        fields.set_values([("GPU", "2260 RPM")])
+        value = fields.rows[0][2]
+        entry = Gtk.Entry(text="2260 RPM")
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        body.append(fields)
+        body.append(entry)
+        win = Adw.Window(content=body, default_width=440, default_height=220)
+        self.addCleanup(win.destroy)
+        win.present()
+        self.wait_for_layout()
+
+        def pixels(widget, start, end):
+            widget.select_region(start, end)
+            self.wait_for_layout()
+            width, height = widget.get_width(), widget.get_height()
+            frame = Gtk.Snapshot.new()
+            Gtk.WidgetPaintable.new(widget).snapshot(frame, width, height)
+            bounds = Graphene.Rect().init(0, 0, width, height)
+            texture = win.get_renderer().render_texture(frame.to_node(), bounds)
+            return texture.save_to_png_bytes().get_data()
+
+        value.grab_focus()
+        plain = pixels(value, 0, 0)
+        self.assertEqual(plain, pixels(value, 4, 4))
+        self.assertNotEqual(plain, pixels(value, 0, 4))
+        self.assertEqual(tuple(value.get_selection_bounds()), (True, 0, 4))
+        entry.grab_focus()
+        self.assertNotEqual(pixels(entry, 0, 0), pixels(entry, 4, 4))
 
     def test_charging_popup_keeps_width_and_position_across_selections(self):
         page = self.pages["firmware"]

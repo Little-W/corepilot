@@ -72,13 +72,31 @@ class EnglishTuningTests(unittest.TestCase):
         self.page.capture_settings(self.settings)
         wait()
         dialog = window.get_visible_dialog()
-        dialog.get_extra_child().set_text("Balanced")
+        dialog.get_extra_child().entry.set_text("Balanced")
         self.assertFalse(dialog.get_response_enabled("save"))
-        dialog.get_extra_child().set_text("工作室")
+        dialog.get_extra_child().entry.set_text("工作室")
         self.assertTrue(dialog.get_response_enabled("save"))
         dialog.emit("response", "save")
         self.assertIn("工作室", self.saved)
         self.assertNotIn("Balanced", self.saved)
+
+    def test_replace_builtin_by_key_with_duplicate_translation(self):
+        self.saved["Balanced"] = {"pl1": 25}
+        self.page.refresh()
+        window = self.show(self.page.profiles)
+        self.page.capture_settings(self.settings)
+        dialog = window.get_visible_dialog()
+        picker = dialog.get_extra_child()
+        picker.mode.set_active_name("replace")
+        picker.target.set_selected(picker.target.keys.index("日常均衡"))
+        self.assertEqual(picker.target.get_selected_item().get_string(), "Balanced (built-in)")
+        with patch.object(modes, "_confirm") as confirmation:
+            dialog.emit("response", "save")
+            self.assertIn("Balanced (built-in)", confirmation.call_args.args[2])
+            confirmation.call_args.args[4]()
+        self.assertEqual(self.saved["Balanced"], {"pl1": 25})
+        self.assertEqual(self.config["selected_profile"], "日常均衡")
+        self.assertIn("pl1", self.saved["日常均衡"])
 
     def test_imported_names_and_profile_edits(self):
         key, custom = "电池续航", "Battery saver"

@@ -144,8 +144,9 @@ class PeripheralTests(unittest.TestCase):
     def test_nvidia_csv_by_bus_id(self):
         self.device("0x10de", "nvidia")
         self.run_command.return_value.stdout = (
-            "00000000:03:00.0, another, 87, 95, 900, 80, 1, 2, 22, 10, 3, P1\n"
-            '00000000:01:00.0, "NVIDIA, test", 51, 0, 320, 405, 128, 6144, 12.5, [N/A], 7, P8\n'
+            "00000000:03:00.0, another, 87, 95, 900, 80, 1, 2, 22, 10, 3, P1, 80, 90, 100\n"
+            '00000000:01:00.0, "NVIDIA, test", 51, 0, 320, 405, 128, 6144, 12.5, [N/A], 7, P8, '
+            "105.25, 115, 130\n"
         )
         gpu = self.sampler.sample()["gpus"][0]
         self.assertEqual(gpu["name"], "NVIDIA, test")
@@ -157,13 +158,80 @@ class PeripheralTests(unittest.TestCase):
             memory_used=128,
             memory_total=6144,
             watts=12.5,
+            power_limit_enforced=105.25,
+            power_limit_default=115,
+            power_limit_max=130,
             fan_pct=None,
             memory_load=7,
             pstate="P8",
         ).items():
             self.assertEqual(gpu[key], expected)
+        self.run_command.assert_called_once()
+        query = self.run_command.call_args.args[0][1]
+        self.assertTrue(
+            query.endswith("pstate,enforced.power.limit,power.default_limit,power.max_limit")
+        )
         self.assertLessEqual(self.run_command.call_args.kwargs["timeout"], 1)
         self.assertNotIn("shell", self.run_command.call_args.kwargs)
+
+    def test_smi_partial_limits_are_per_device_and_not_cached(self):
+        self.device("0x10de", "nvidia")
+        other = self.device("0x10de", "nvidia", pci="0000:02:00.0")
+        self.run_command.return_value.stdout = (
+            "00000000:02:00.0, B, 40, 5, 800, 100, 0, 1024, 0, 0, 0, P5, 0, [N/A], 120\n"
+            "00000000:01:00.0, A, 60, 3, 400, 200, 0, 2048, 17, 0, 0, P2, nan, 90, -1\n"
+        )
+        first, second = self.sampler.sample()["gpus"]
+        self.assertIsNone(first["power_limit_enforced"])
+        self.assertEqual(first["power_limit_default"], 90)
+        self.assertIsNone(first["power_limit_max"])
+        self.assertEqual(second["power_limit_enforced"], 0)
+        self.assertIsNone(second["power_limit_default"])
+        self.assertEqual(second["power_limit_max"], 120)
+        self.add(other / "power", runtime_status="suspended")
+        first, second = self.sampler.sample()["gpus"]
+        self.assertIsNone(first["power_limit_default"])
+        self.assertIsNone(second["power_limit_max"])
+        self.run_command.assert_called_once()
+
+    def test_smi_legacy_fallback_and_later_recheck(self):
+        self.device("0x10de", "nvidia")
+        row = "00000000:01:00.0, GPU, 46, 5, 800, 100, 0, 1024, 8.2, 0, 7, P5"
+        legacy = subprocess.CompletedProcess([], 0, row)
+        self.run_command.side_effect = [
+            subprocess.CalledProcessError(2, "nvidia-smi"),
+            legacy,
+            legacy,
+            subprocess.CompletedProcess([], 0, row + ", 100, 115, 130"),
+        ]
+        for _ in range(2):
+            gpu = self.sampler.sample()["gpus"][0]
+            self.assertEqual(gpu["pstate"], "P5")
+            self.assertEqual(gpu["watts"], 8.2)
+            self.assertEqual(gpu["memory_load"], 7)
+            self.assertIsNone(gpu["power_limit_enforced"])
+        self.now += 301
+        self.assertEqual(self.sampler.sample()["gpus"][0]["power_limit_enforced"], 100)
+        extended, fallback, repeated, retried = [c.args[0][1] for c in self.run_command.call_args_list]
+        self.assertEqual(extended, retried)
+        self.assertEqual(fallback, repeated)
+        self.assertEqual(fallback, extended.split(",enforced.power.limit")[0])
+        self.assertTrue(fallback.endswith("utilization.memory,pstate"))
+
+    def test_smi_rechecks_all_devices_before_legacy_fallback(self):
+        dev = self.device("0x10de", "nvidia")
+        self.hwmon(dev, temp1_input=55000)
+        other = self.device("0x10de", "nvidia", pci="0000:02:00.0")
+
+        def reject(*args, **kwargs):
+            self.add(other / "power", runtime_status="suspending")
+            raise subprocess.CalledProcessError(2, "nvidia-smi")
+
+        self.run_command.side_effect = reject
+        first, second = self.sampler.sample()["gpus"]
+        self.assertEqual(first["temp"], 55)
+        self.assertEqual(second["state"], "suspending")
+        self.run_command.assert_called_once()
 
     def test_smi_timeout_and_retry(self):
         dev = self.device("0x10de", "nvidia")

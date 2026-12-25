@@ -133,25 +133,59 @@ def describe_rule(rule):
     return " · ".join(parts)
 
 
+_PROC = Path("/proc")
+_WINE = {"wine", "wine64", "wine-preloader", "wine64-preloader"}
+
+
+def _wine_image(process):
+    """Wine keeps the Windows image in argv even after a game renames its main thread."""
+    with (process / "cmdline").open("rb") as stream:
+        command = stream.read(8192)
+    image, end, rest = command.partition(b"\0")
+    if os.path.basename(image).decode(errors="replace") in _WINE:
+        image, end, _ = rest.partition(b"\0")
+    if not end:
+        return ""
+    name = image.decode(errors="replace").strip('"').replace("\\", "/").rsplit("/", 1)[-1]
+    return name if name.casefold().endswith(".exe") else ""
+
+
+def process_names(uid):
+    """Yield task, native executable and Wine image names for this user's processes."""
+    with os.scandir(_PROC) as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_uid != uid:
+                    continue
+                process = Path(entry.path)
+                yield (process / "comm").read_text(errors="replace").rstrip("\n")
+                name = (process / "exe").readlink().name.removesuffix(" (deleted)")
+                yield name
+                if name in _WINE and (image := _wine_image(process)):
+                    yield image
+            except OSError:
+                continue
+
+
 def running(uid, targets):
-    """Only compare the owner's executable basename and Linux task name."""
     found = set()
     if not targets:
         return found
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdecimal():
-            continue
-        try:
-            if entry.stat(follow_symlinks=False).st_uid != uid:
-                continue
-            name = (Path(entry.path) / "comm").read_text(errors="replace").rstrip("\n")
-            if name in targets:
-                found.add(name)
-            name = os.path.basename(os.readlink(entry.path + "/exe"))
-            if name in targets:
-                found.add(name)
-        except (OSError, ValueError):
-            continue
+    windows = {}
+    for target in targets:
+        if target.casefold().endswith(".exe"):
+            windows.setdefault(target.casefold(), set()).add(target)
+    for name in process_names(uid):
+        if name in targets:
+            found.add(name)
+        if name.casefold().endswith(".exe"):
+            found.update(windows.get(name.casefold(), ()))
+            # Older rules may contain only the first 15 bytes of a Linux task name.
+            prefix = name.encode()[:15].decode(errors="ignore")
+            if prefix in targets and len(prefix.encode()) == 15:
+                found.add(prefix)
         if found == targets:
             break
     return found
@@ -179,8 +213,9 @@ def matches(rule, values, programs, minute, latched=False):
 
 
 class Engine:
-    def __init__(self, policy):
+    def __init__(self, policy, *, resuming=False):
         self.policy = policy
+        self.resuming = resuming
         self.since = {}
         self.latched = set()
         self.active = None
@@ -198,6 +233,14 @@ class Engine:
                 self.latched.add(i)
                 if chosen is None:
                     chosen = (i, rule["profile"])
+        # A service restart during a game should not briefly apply the fallback.
+        if (
+            self.resuming
+            and chosen is None
+            and self.active is None
+            and any(self.policy["rules"][i].get("program") for i in self.since)
+        ):
+            return None
         selected = chosen or (-1, self.policy["fallback"])
         if selected == self.active:
             return None

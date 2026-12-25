@@ -244,6 +244,8 @@ def describe(key, value):
         )
     if key in _CHARGE[1:]:
         return f"{value}%"
+    if value == "1m":
+        return tr("1 分钟", "1 minute")
     if value in _TIMEOUTS[:-1]:
         return value[:-1] + (tr(" 秒", " seconds") if value.endswith("s") else tr(" 分钟", " minutes"))
     return _LABELS.get(value, str(value))

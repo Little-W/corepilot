@@ -167,6 +167,35 @@ class MemoryTests(MemoryTestCase):
         self.select(d, "rate", 0)
         self.save(d)
         self.assertEqual(gtk_memory.load_draft(data), {"ratio": 24})
+        self.assertNotIn("3200 MT/s", self.group.get_description())
+
+    def test_boot_speed_note_uses_firmware_even_with_a_gear_draft(self):
+        data = settings(profile=1)
+        data["fw_ifr"]["values"].update(gear=1, rate=0, ratio=24)
+        before = deepcopy(data)
+        self.page.load(data)
+        render()
+        description = self.group.get_description()
+        adjustment = self.page.get_hadjustment()
+        self.assertLessEqual(adjustment.get_upper(), adjustment.get_page_size())
+        for label in ("3200 MT/s", "2933 MT/s", "Gear 2", tr("本次启动", "this boot")):
+            self.assertIn(label, description)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.group.draft)
+        dialog = self.edit()
+        self.select(dialog, "gear", 2)
+        self.save(dialog)
+        self.assertEqual(self.group.draft, {"gear": 2})
+        self.assertEqual(self.group.get_description(), description)
+        self.assertEqual(data, before)
+        refreshed = deepcopy(data)
+        for module in refreshed["fw_memory"]:
+            module["mt"] = 3200
+        self.page.load(refreshed)
+        self.assertNotIn("2933 MT/s", self.group.get_description())
+        self.assertNotIn("Gear 2", self.group.get_description())
+        self.assertEqual(self.group.draft, {"gear": 2})
+        self.apply.assert_not_called()
 
     def test_expansion_survives_refresh_and_draft_respects_sagv_and_xmp(self):
         data = settings(xmp=False, sagv=2)
@@ -414,6 +443,20 @@ class GuideTests(MemoryTestCase):
         thread.join(timeout=3)
         self.assertFalse(thread.is_alive())
 
+    def wait_for_export_notification(self):
+        # 后台线程结束后，GTK 主循环仍需执行导出回调才能发出通知。
+        previous = self.notify.call_count
+        context = GLib.MainContext.default()
+        timeout = GLib.timeout_source_new(3000)
+        timeout.set_callback(lambda *_: GLib.SOURCE_REMOVE)
+        timeout.attach(context)
+        try:
+            while self.notify.call_count == previous and not timeout.is_destroyed():
+                context.iteration(True)
+        finally:
+            timeout.destroy()
+        self.assertGreater(self.notify.call_count, previous, "等待本次导出通知超时")
+
     def test_monitor_only_without_draft_and_matching_refresh(self):
         self.page.set_monitor_only(True)
         self.assertFalse(self.group.edit.is_sensitive())
@@ -424,7 +467,7 @@ class GuideTests(MemoryTestCase):
         self.assertFalse(cancel.is_cancelled())
         self.select_file(selected)
         self.wait_worker()
-        render()
+        self.wait_for_export_notification()
         self.guide.assert_called_once_with(self.data, {})
         self.assertEqual(self.target.read_text(), "# 内存读数\n")
         self.assertFalse(self.path.exists())
@@ -442,7 +485,7 @@ class GuideTests(MemoryTestCase):
         with patch.object(ru_guide, "_request", return_value=reply) as request:
             self.select_file(self.choose()[1])
             self.wait_worker()
-            render()
+            self.wait_for_export_notification()
         request.assert_called_once_with()
         text = self.target.read_text()
         self.assertIn(tr("草稿修改表", "Draft changes"), text)
@@ -468,7 +511,7 @@ class GuideTests(MemoryTestCase):
         self.select_file(self.choose()[1])
         self.wait_worker()
         self.assertEqual(self.target.read_text(), "previous")
-        render()
+        self.wait_for_export_notification()
         self.guide.assert_called_once_with(self.data, changes)
         self.assertIsNot(self.guide.call_args.args[0]["fw_ifr"], self.data["fw_ifr"])
         self.assertEqual(calls, self.workers)
@@ -513,14 +556,14 @@ class GuideTests(MemoryTestCase):
         self.path.unlink()
         self.select_file(selected)
         self.wait_worker()
-        render()
+        self.wait_for_export_notification()
         self.guide.assert_not_called()
         self.assertIn(tr("草稿", "draft"), self.notify.call_args.args[0])
         self.page.load(self.data)
         self.select_file(self.choose()[1])
         self.wait_worker()
         gtk_memory.save_draft(self.data, {"tcl": 23})
-        render()
+        self.wait_for_export_notification()
         self.assertIn(tr("草稿", "draft"), self.notify.call_args.args[0])
         self.assertFalse(self.target.exists())
 
@@ -573,7 +616,7 @@ class GuideTests(MemoryTestCase):
             self.select_file(self.choose()[1])
             self.wait_worker()
             with patch("gtk_memory.os.replace", side_effect=PermissionError("拒绝访问")):
-                render()
+                self.wait_for_export_notification()
             self.assertIn(message, self.notify.call_args.args[0])
             self.assertTrue(self.group.export.is_sensitive())
             self.assertEqual(self.target.read_text(), "previous")

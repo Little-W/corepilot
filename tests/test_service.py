@@ -20,6 +20,7 @@ import hardware
 import helper
 import lact_client
 import service
+from automation import running
 
 FAN_CPU = "dell_fan_cpu"
 FAN_GPU = "dell_fan_gpu"
@@ -170,6 +171,10 @@ class AutomationTests(unittest.TestCase):
 
 class SimulatedDevices(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(controller.gpu_target, "read", return_value=None))
+        self.restore_gpu_temp = self.enterContext(patch.object(service.gpu_target, "restore"))
+        self.restore_boost = self.enterContext(patch.object(service.gpu_boost, "restore"))
+        self.enterContext(patch.object(service.gpu_boost, "read", return_value=None))
         self.identity = self.enterContext(
             patch.object(controller, "os", environ={"COREPILOT_UID": "1001"})
         )
@@ -578,6 +583,55 @@ class ServiceTests(SimulatedDevices):
         self.assertEqual(self.app.status()["active"], "节能")
         self.assertEqual(self.app.revision, 2)
         self.cpu_write.assert_called_with({"pl1": 25})
+
+    def test_wine_htgame_takes_priority_over_ac_after_three_seconds(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        self.enterContext(patch.object(automation, "_PROC", proc))
+        self.running.side_effect = running
+        self.app.uid = service.os.getuid()
+
+        def wine_process(pid, comm, image):
+            process = proc / str(pid)
+            process.mkdir()
+            (process / "comm").write_text(comm + "\n")
+            (process / "exe").symlink_to("/opt/wine/bin/wine-preloader")
+            (process / "cmdline").write_bytes(image + b"\0")
+            return process
+
+        self.app.configure(
+            policy(
+                dict(name="异环", profile="性能", program="HTGame.exe", delay=3),
+                dict(name="接通电源", profile="节能", power="ac"),
+            )
+        )
+        self.cpu["pl1"] = 25
+        launcher = rb"Z:\Games\NTE\NTEGame.exe"
+        image = rb"Z:\Games\NTE\HTGame\Binaries\Win64\HTGame.exe"
+        nte = wine_process(123, "NTEGame.exe", launcher)
+        self.app.tick(100)
+        self.app.tick(103)
+        self.assertEqual(self.app.rule, "接通电源")
+        (nte / "cmdline").write_bytes(launcher + b"\0HTGame.exe\0" + image + b"\0")
+        self.app.tick(104)
+        self.app.tick(107)
+        self.assertEqual(self.app.rule, "接通电源")
+        self.cpu_write.assert_not_called()
+
+        game = wine_process(456, "GameThread", image)
+        self.app.tick(108)
+        self.app.tick(110.99)
+        self.assertEqual(self.app.rule, "接通电源")
+        self.cpu_write.assert_not_called()
+        self.app.tick(111)
+        self.assertEqual((self.app.active, self.app.rule), ("性能", "异环"))
+        self.cpu_write.assert_called_once_with({"pl1": 60})
+
+        game.rename(self.root / "exited")
+        self.app.tick(112)
+        self.assertEqual((self.app.active, self.app.rule), ("节能", "接通电源"))
+        self.assertEqual(self.cpu_write.call_args_list, [call({"pl1": 60}), call({"pl1": 25})])
+        self.assertEqual(self.cpu["pl1"], 25)
 
     def test_holds_expire_independently_and_suspend_auto_switching(self):
         self.app.configure(policy(fallback="性能"))
@@ -997,6 +1051,8 @@ class ServiceTests(SimulatedDevices):
         self.assertEqual(self.app.active, "性能")
         self.app.power._status = (False, "")
         self.app.tick(100)
+        self.restore_gpu_temp.assert_called_once_with()
+        self.restore_boost.assert_called_once_with()
         self.assertFalse(self.app.active)
         self.cpu["pl1"] = 45
         self.app.power._status = (True, "")

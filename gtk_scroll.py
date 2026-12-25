@@ -14,7 +14,6 @@ MAX_FRAME = 0.025
 FIRST_STEP_US = 20_000
 BURST_STEP_US = 52_000
 BURST_GAP_US = 110_000
-COUNTER_STEP_MS = 32
 
 
 def _target(controller):
@@ -70,8 +69,7 @@ class WheelScroll:
         self.tables_visible = True
         self.area = self.adjustment = None
         self.velocity = self.rate = 0.0
-        self.event_time = 0
-        self.event_delta = 0
+        self.input_direction = 0
         controller = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
         controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         controller.set_propagation_limit(Gtk.PropagationLimit.NONE)
@@ -109,7 +107,6 @@ class WheelScroll:
             window.remove_tick_callback(self.tick)
         self._finish(window)
         self.area = self.adjustment = None
-        self.event_delta = 0
 
     def _finish(self, window):
         if self.tick and self.defer_lists:
@@ -143,13 +140,7 @@ class WheelScroll:
             self.stop(window)
             return False
         area, adj = target
-        return self.wheel_input(window, area, adj, delta, controller.get_current_event_time())
-
-    def wheel_input(self, window, area, adj, delta, timestamp):
-        elapsed = (timestamp - self.event_time) & 0xFFFFFFFF
-        counter = elapsed <= COUNTER_STEP_MS and self.event_delta * delta < 0
-        self.event_time, self.event_delta = timestamp, delta
-        return self.move(window, area, adj, delta, counter=counter)
+        return self.move(window, area, adj, delta)
 
     def _integrate(self, dt, rate):
         # Critically damped tracking, adapted from Waywallen's WheelScrollAnimator
@@ -178,7 +169,7 @@ class WheelScroll:
         if dt > 0:
             self._integrate(dt, 0.0)
 
-    def move(self, window, area, adj, delta, *, counter=False):
+    def move(self, window, area, adj, delta):
         page = adj.get_page_size()
         if page <= 0 or not delta or not isfinite(delta):
             return False
@@ -188,10 +179,12 @@ class WheelScroll:
         if upper <= lower:
             return False
         same = self.adjustment == adj and not self._displaced(current)
+        # A rounded list position can sit on either side of the previous fractional goal.
+        reversal = same and delta * self.input_direction < 0
         interval = 0
-        if not self.tick or not same:
+        if not self.tick or not same or reversal:
             self.position = self.last = current
-            if not same:
+            if not same or reversal:
                 self.goal = current
             self.target = current
             self.time = now
@@ -199,18 +192,13 @@ class WheelScroll:
         else:
             self._evolve(now)
             interval = now - self.last_input
-            # Brief opposing reports from a wheel cancel pending distance.
-            # A deliberate reversal takes over at the visible position.
-            if not counter and delta * self.direction < 0:
-                self.goal = self.target = self.position = current
-                self.velocity = self.rate = 0.0
-                interval = 0
 
         if area != self.area:
             self.pixel_rows = isinstance(area.get_child(), (Gtk.ColumnView, Gtk.ListView, Gtk.GridView))
         self.area, self.adjustment = area, adj
         self.upper = adj.get_upper()
         self.last_input = now
+        self.input_direction = 1 if delta > 0 else -1
         self.goal = max(lower, min(upper, self.goal + delta * page ** (2 / 3)))
         self.direction = self.goal - current
         if not self.direction:

@@ -3,6 +3,7 @@
 
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 import gtk_specs as specs
 
@@ -451,6 +452,37 @@ class SpecsTests(unittest.TestCase):
             "OpenCL 3.0",
         )
         self.assertNotIn("False", text)
+
+    def test_graphics_power_draw_and_reported_limits(self):
+        gpu = dict(
+            name="NVIDIA",
+            watts=18.5,
+            power_limit_enforced=105.25,
+            power_limit_default=115,
+            power_limit_max=130,
+        )
+        for language, draw, enforced, default, maximum in (
+            ("zh", "当前功耗", "生效功率上限", "默认功率上限", "驱动报告的最高功率上限"),
+            (
+                "en",
+                "Power draw",
+                "Enforced power limit",
+                "Default power limit",
+                "Maximum reported power limit",
+            ),
+        ):
+            with self.subTest(language=language), patch("i18n._language", language):
+                page = specs.graphics(gpu)
+                self.assertIn((draw, "18.50 W"), page.metrics)
+                self.check_page(
+                    page, f"{enforced}\t105.25 W", f"{default}\t115.00 W", f"{maximum}\t130.00 W"
+                )
+                partial = specs.graphics(
+                    dict(name="NVIDIA", power_limit_enforced=0, power_limit_max=None)
+                )
+                text = self.check_page(partial, f"{enforced}\t0.00 W")
+                for label in (draw, default, maximum):
+                    self.assertNotIn(label, text)
 
     def test_integrated_and_suspended_graphics_without_live_metrics(self):
         intel = specs.graphics(

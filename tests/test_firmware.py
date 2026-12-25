@@ -182,6 +182,16 @@ class FirmwareTests(unittest.TestCase):
         )
         return rules
 
+    def test_backlight_timeout_labels(self):
+        for lang, minute, minutes, seconds in (
+            ("en", "1 minute", "5 minutes", "30 seconds"),
+            ("zh", "1 分钟", "5 分钟", "30 秒"),
+        ):
+            with self.subTest(lang=lang), patch("i18n._language", lang):
+                self.assertEqual(fw.describe("fw_timeout_ac", "1m"), minute)
+                self.assertEqual(fw.describe("fw_timeout_ac", "5m"), minutes)
+                self.assertEqual(fw.describe("fw_timeout_battery", "30s"), seconds)
+
     def test_read_and_serialize(self):
         data = fw.read_settings()
         self.assertEqual(set(data["fw_options"]), fw.FIELDS)

@@ -20,6 +20,7 @@ import board_inventory
 import controller
 import dell
 import firmware
+import gpu_boost
 import gpu_target
 import helper
 import memory_rom
@@ -112,7 +113,7 @@ class Service:
         if self.sentinel.exists():
             self.policy["enabled"] = False
             self.issue = "上次自动切换未完成，已暂停规则"
-        self.engine = automation.Engine(self.policy)
+        self.engine = automation.Engine(self.policy, resuming=True)
         self.retry_time = 0
         self.failed = None
         self.stopping = False
@@ -319,12 +320,13 @@ class Service:
     def transition(self, index, name):
         self.rule = "" if index < 0 else self.policy["rules"][index].get("name") or f"规则 {index + 1}"
         if not name:
+            gpu_boost.restore()
             return True
         self.sentinel.touch(mode=0o600)
         try:
             old = controller.read_settings()
             desired = self.policy["profiles"][name]
-            patch = profiles.mode_patch(old, desired, profiles.diff(old, desired))
+            patch = profiles.mode_patch(old, desired, profiles.mode_diff(old, desired))
             settings = old
             if patch:
                 reply = self.session.handle(
@@ -364,10 +366,11 @@ class Service:
                 self.holds.pop(c, None)
         if not self.power.status()["active"]:
             if self._owned:
+                gpu_boost.restore()
                 gpu_target.restore()
                 self._owned = False
                 self._track({})
-                self.engine = automation.Engine(self.policy)
+                self.engine = automation.Engine(self.policy, resuming=True)
                 self.active = self.rule = self.reason = ""
                 self.failed = None
             return

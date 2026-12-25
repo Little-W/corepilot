@@ -233,9 +233,7 @@ def measure(selected=PAGES, compare=False):
                 direction = 1
             if direction != previous:
                 started = clock.get_frame_time()
-            c.scroll.wheel_input(
-                win, area, adj, direction, (GLib.get_monotonic_time() // 1000) & 0xFFFFFFFF
-            )
+            c.scroll.move(win, area, adj, direction)
             return True
 
         if mode == "scrollbar":

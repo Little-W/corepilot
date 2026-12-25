@@ -252,15 +252,31 @@ def render(data, changes, proof):
                 "- Module {} · DDR4 · {} · Rated speed {} MT/s · Configured speed {}",
             ).format(n, capacity, mod["rated_mt"], configured)
         )
+    if difference := mem.rate_difference(now, modules):
+        lines.extend(["", difference])
     target = now | patch
-    if patch.keys() & {"ratio", "ref", "rate", "gear", "profile"}:
-        lines.extend(["", mem.rate_summary(target)])
+    if patch.keys() & {"ratio", "ref", "rate", "gear", "profile", *mem.PRIMARY}:
+        lines.extend(["", tr("**草稿预览**  ", "**Draft preview**  ") + mem.rate_summary(target)])
+        lines.append(
+            tr("内存配置为{}。", "Memory profile is {}.").format(
+                mem.describe("profile", target["profile"])
+            )
+        )
         if "gear" in target:
             lines.append(
-                tr("控制器比例设置为 {}。", "The controller is set to {}.").format(
+                tr("草稿中的控制器比例为 {}。", "The draft uses {} for the controller.").format(
                     mem.describe("gear", target["gear"])
                 )
             )
+        if target["profile"] == 1:
+            cl, delay, active, command = (target[key] for key in mem.PRIMARY)
+            if cl and delay and active:
+                lines.append(
+                    tr(
+                        "主时序（tCL、tRCD、tRP、tRAS）为 `{}`，命令速率为 {}。",
+                        "Primary timings (tCL, tRCD, tRP, tRAS) are `{}`. Command rate is {}.",
+                    ).format(f"{cl}-{delay}-{delay}-{active}", mem.describe("nmode", command))
+                )
     lines.extend(
         [
             "",

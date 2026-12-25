@@ -65,7 +65,7 @@ if systemctl is-enabled --quiet lactd.service 2>/dev/null; then
     sudo systemctl disable lactd.service
 fi
 sudo systemctl enable corepilot-gpu.service
-sudo install -m 644 -o root -g root i18n.py service.py power_owner.py helper.py controller.py gpu_target.py hardware.py \
+sudo install -m 644 -o root -g root i18n.py service.py power_owner.py helper.py controller.py gpu_target.py gpu_boost.py hardware.py \
     telemetry.py peripherals.py profiles.py automation.py dell.py firmware.py memory_ifr.py memory_rom.py board_inventory.py pci_names.py lact_client.py "$lib/"
 sed "s/@uid@/$owner/g" corepilot.service > "$unit"
 sudo install -m 644 -o root -g root "$unit" /etc/systemd/system/corepilot.service

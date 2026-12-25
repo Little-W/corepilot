@@ -30,12 +30,14 @@ class PreferencesTests(unittest.TestCase):
         self.p = Prefs(self.config, self.changed, self.notify)
 
     def test_defaults_and_refresh(self):
+        self.assertFalse(self.p.sidebar_pinned.get_active())
         self.assertTrue(self.p.safe.get_active())
         self.assertTrue(self.p.notifications.get_active())
         self.assertFalse(self.p.monitor.get_active())
         self.assertFalse(self.p.top.get_sensitive())
         self.assertEqual(self.p.interval.get_selected(), 2)
         self.config.update(
+            sidebar_pinned=True,
             period=2000,
             monitor=True,
             safe=False,
@@ -47,6 +49,7 @@ class PreferencesTests(unittest.TestCase):
             theme="dark",
         )
         self.p.refresh()
+        self.assertTrue(self.p.sidebar_pinned.get_active())
         self.assertEqual(self.p.interval.get_selected(), 3)
         self.assertEqual(self.p.icon.get_selected(), 4)
         self.assertFalse(self.p.safe.get_active())
@@ -125,6 +128,8 @@ class PreferencesTests(unittest.TestCase):
         key = GLib.KeyFile()
         key.load_from_file(str(self.entry), GLib.KeyFileFlags.NONE)
         self.assertEqual(key.get_string("Desktop Entry", "Exec"), f'"{self.binary}" --tray')
+        self.assertEqual(key.get_string("Desktop Entry", "TryExec"), self.binary)
+        self.assertFalse(key.get_boolean("Desktop Entry", "StartupNotify"))
         self.assertEqual(key.get_string("Desktop Entry", "Icon"), "io.corepilot.CorePilot")
         self.p.refresh()
         self.assertTrue(self.p.launch.get_active())
@@ -132,6 +137,18 @@ class PreferencesTests(unittest.TestCase):
         self.assertFalse(self.entry.exists())
         self.notify.assert_not_called()
         self.assertEqual(self.changed.call_count, 2)
+
+    def test_incomplete_and_disabled_login_entries(self):
+        self.entry.parent.mkdir()
+        for fields, enabled in (
+            ("Name=CorePilot", False),
+            ("Exec=corepilot --tray\nHidden=true", False),
+            ("Exec=corepilot --tray\nHidden=false", True),
+        ):
+            self.entry.write_text(f"[Desktop Entry]\nType=Application\n{fields}\n")
+            self.p.refresh()
+            self.assertEqual(self.p.launch.get_active(), enabled)
+        self.changed.assert_not_called()
 
     def test_autostart_write_failure(self):
         with patch.object(gtk_prefs, "_autostart", side_effect=OSError("无写入权限")):

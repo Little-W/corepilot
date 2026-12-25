@@ -59,6 +59,7 @@ def exercise():
     from gi.repository import GLib
 
     import app
+    from i18n import tr
 
     failed = True
     client_bus = Mock(ready=True)
@@ -114,7 +115,7 @@ def exercise():
                 tuning.assert_not_called()
             c.command("page:preferences")
             checks.assertIsNot(c.pages["cooling"], c.pages["dell"])
-            checks.assertEqual(ui.mode.get_label(), "性能优先")
+            checks.assertEqual(ui.mode.get_label(), tr("性能优先", "Performance"))
             ui.mode_button.popup()
             menu = ui.mode_popover.get_child().get_child()
             while not isinstance(menu, app.Gtk.Box):
@@ -128,13 +129,13 @@ def exercise():
                         yield from actions(child)
 
             choices = {w.get_tooltip_text(): w for w in actions(menu)}
-            checks.assertTrue(choices["性能优先"].has_css_class("selected"))
+            checks.assertTrue(choices[tr("性能优先", "Performance")].has_css_class("selected"))
             with patch.object(c, "profile") as choose:
-                choices["日常均衡"].emit("clicked")
+                choices[tr("日常均衡", "Balanced")].emit("clicked")
                 choose.assert_called_once_with("日常均衡")
             custom = c.settings | {"pl1": 49}
             c.receive(dict(op="read", settings=custom))
-            checks.assertEqual(ui.mode.get_label(), "自定义")
+            checks.assertEqual(ui.mode.get_label(), tr("自定义", "Custom"))
             ui.mode_button.popup()
             menu = ui.mode_popover.get_child().get_child()
             while not isinstance(menu, app.Gtk.Box):
@@ -142,19 +143,21 @@ def exercise():
             save = next(
                 w
                 for w in menu
-                if isinstance(w, app.Gtk.Button) and w.get_tooltip_text() == "保存当前配置为方案"
+                if isinstance(w, app.Gtk.Button)
+                and w.get_tooltip_text()
+                == tr("保存当前配置为方案", "Save current settings as a profile")
             )
             save.emit("clicked")
             checks.assertEqual(client_bus.send.call_args.args, ("read",))
             c.receive(dict(op="read", settings=custom))
             naming = c.win.get_visible_dialog()
-            naming.get_extra_child().set_text("我的配置")
+            naming.get_extra_child().entry.set_text("我的配置")
             naming.emit("response", "save")
             naming.force_close()
             checks.assertEqual(ui.mode.get_label(), "我的配置")
-            checks.assertIn("已应用", c.modes.profile_rows["我的配置"].get_subtitle())
+            checks.assertIn(tr("已应用", "Active"), c.modes.profile_rows["我的配置"].get_subtitle())
             c.receive(dict(op="read", settings=custom | {"pl1": 45}))
-            checks.assertEqual(ui.mode.get_label(), "性能优先")
+            checks.assertEqual(ui.mode.get_label(), tr("性能优先", "Performance"))
             checks.assertIsNotNone(c.power_tray)
             checks.assertNotEqual(c.tray._service, c.power_tray._service)
             checks.assertNotEqual(c.tray._bus.get_unique_name(), c.power_tray._bus.get_unique_name())
@@ -180,7 +183,7 @@ def exercise():
             )
             checks.assertFalse(ui.keep.get_visible())
             checks.assertFalse(c.quick.keep.get_visible())
-            checks.assertIn("不限时", c.status_text())
+            checks.assertIn(tr("不限时", "until you restore"), c.status_text())
             c.quick.restore.emit("clicked")
             checks.assertEqual(client_bus.send.call_args.args, ("revert",))
             c.receive(dict(op="revert", restored=True, settings=original))

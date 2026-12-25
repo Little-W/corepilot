@@ -207,6 +207,37 @@ def _value(row):
     return row.keys[row.get_selected()]
 
 
+class _SaveDestination(Gtk.Box):
+    """Keep profile keys separate from their translated labels."""
+
+    def __init__(self, saved, selected, entry):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.mode = Adw.ToggleGroup(homogeneous=True)
+        self.mode.add(Adw.Toggle(name="new", label=tr("新建方案", "New profile")))
+        self.mode.add(Adw.Toggle(name="replace", label=tr("覆盖已有方案", "Replace existing")))
+        self.append(self.mode)
+        self.pages = Gtk.Stack()
+        self.append(self.pages)
+        self.entry = entry
+        entry.set_valign(Gtk.Align.CENTER)
+        self.pages.add_named(entry, "new")
+        options = {"": tr("请选择方案", "Choose a profile")}
+        options.update({name: profile_name(name, saved) for name in saved})
+        self.target = _combo(tr("要覆盖的方案", "Profile to replace"), options, selected)
+        group = Adw.PreferencesGroup()
+        group.add(self.target)
+        self.pages.add_named(group, "replace")
+        self.mode.connect("notify::active-name", self._switch)
+
+    def _switch(self, *_):
+        self.pages.set_visible_child_name(self.mode.get_active_name())
+
+    def destination(self):
+        if self.mode.get_active_name() == "replace":
+            return _value(self.target)
+        return None
+
+
 def _confirm(widget, title, body, label, action, destructive=False):
     dialog = Adw.AlertDialog(heading=title, body=body, body_use_markup=False)
     dialog.add_response("cancel", tr("取消", "Cancel"))
@@ -341,6 +372,23 @@ class ProfileDialog(_Editor):
         self.gpu_temp_target = _combo(profiles.NAMES["gpu_temp_target"], targets, target)
         self.gpu_temp_target.set_visible(target_available or target is not None)
         group.add(self.gpu_temp_target)
+        available = type(self.settings.get("gpu_dynamic_boost")) is bool
+        self.gpu_boost = Adw.SwitchRow(
+            title=profiles.NAMES["gpu_dynamic_boost"],
+            subtitle=tr(
+                "使用此方案时，NVIDIA 会按负载在处理器和显卡之间分配功率。可在设备信息中查看生效的功率上限。",
+                "NVIDIA shares power between the processor and graphics card based on load. Check the current limit in Device information.",
+            )
+            if available
+            else tr(
+                "当前设备不可用，保留原设置。",
+                "Unavailable on this device. Your saved setting is kept.",
+            ),
+            active=self.source.get("gpu_dynamic_boost") is True,
+            visible=available or "gpu_dynamic_boost" in self.source,
+            sensitive=available,
+        )
+        group.add(self.gpu_boost)
         box.append(group)
         group = Adw.PreferencesGroup(
             title=tr("保存项目", "Settings to save"),
@@ -435,6 +483,8 @@ class ProfileDialog(_Editor):
         target = _value(self.gpu_temp_target)
         if target is not None:
             value["gpu_temp_target"] = target
+        if self.gpu_boost.get_active() or "gpu_dynamic_boost" in self.source:
+            value["gpu_dynamic_boost"] = self.gpu_boost.get_active()
         if not value:
             raise ValueError(tr("请选择要保存的项目", "Select settings to save"))
         check_limits(value, self.settings)
@@ -450,16 +500,7 @@ class ProfileDialog(_Editor):
 
 
 def programs():
-    names = set()
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            if entry.stat().st_uid == os.getuid():
-                names.add((entry / "comm").read_text(errors="replace").rstrip("\n"))
-                names.add((entry / "exe").readlink().name)
-        except OSError:
-            continue
+    names = set(automation.process_names(os.getuid()))
     return sorted(
         (s for s in names if s and s.isprintable() and "/" not in s and len(s) <= 128), key=str.casefold
     )
@@ -545,8 +586,8 @@ class RuleDialog(_Editor):
         group = Adw.PreferencesGroup(
             title=tr("触发条件", "Conditions"),
             description=tr(
-                "所有条件都满足时才会切换。程序名称区分大小写，仅匹配当前用户的进程。",
-                "All conditions must match. Program names are case-sensitive. Only your processes count.",
+                "仅检查当前用户的程序。所有条件都满足时才会切换。Windows 游戏请填写游戏本体的 .exe 文件名。",
+                "All conditions must match. Only your processes count. For Windows games, enter the game's .exe file name.",
             ),
         )
         self.power = _combo(tr("供电方式", "Power source"), automation.POWER, rule.get("power", "any"))
@@ -732,13 +773,17 @@ class Modes:
         self.profile_rows = {}
         self.apply_buttons = {}
         self.on_capture = None
+        self.on_save = on_change
         group = Adw.PreferencesGroup(title=tr("管理", "Manage"))
         self.capture = self._action(
             group,
             tr("保存当前配置为方案", "Save current settings as a profile"),
             "document-save-as-symbolic",
             lambda: self.on_capture() if self.on_capture else self.capture_settings(self.settings),
-            tr("记录当前已生效且未锁定的参数。", "Save active settings you can change."),
+            tr(
+                "用当前生效的参数新建方案或覆盖已有方案。",
+                "Save active settings to a new or existing profile.",
+            ),
         )
         self._action(
             group,
@@ -1028,6 +1073,8 @@ class Modes:
         if "gpu_temp_target" in values:
             target = profiles.describe("gpu_temp_target", values["gpu_temp_target"])
             parts.append(f"{profiles.NAMES['gpu_temp_target']} {target}")
+        if values.get("gpu_dynamic_boost"):
+            parts.append(profiles.NAMES["gpu_dynamic_boost"])
         count = len(profiles.visible_settings(values))
         return " · ".join(parts) + tr(
             "　共 {} 项参数", " · {} setting" if count == 1 else " · {} settings"
@@ -1109,7 +1156,7 @@ class Modes:
             else tr("保存当前配置为方案", "Save current settings as a profile")
         )
         if draft is not None:
-            dialog.set_heading(tr("将编辑后的参数另存为方案", "Save edits as a new profile"))
+            dialog.set_heading(tr("将编辑后的参数保存为方案", "Save edits to a profile"))
         original_label = profile_name(original, self.saved)
         entry = Gtk.Entry(
             text=original_label,
@@ -1117,7 +1164,10 @@ class Modes:
             max_length=24,
             activates_default=True,
         )
-        dialog.set_extra_child(entry)
+        picker = None
+        if not original and self.saved:
+            picker = _SaveDestination(self.saved, self._selection[0], entry)
+        dialog.set_extra_child(picker or entry)
         dialog.add_response("cancel", tr("取消", "Cancel"))
         dialog.add_response("save", tr("保存", "Save"))
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
@@ -1134,6 +1184,14 @@ class Modes:
         )
 
         def validate(*_):
+            target = picker.destination() if picker else None
+            dialog.set_response_label(
+                "save", tr("继续", "Continue") if target is not None else tr("保存", "Save")
+            )
+            if target is not None:
+                dialog.set_body(hint)
+                dialog.set_response_enabled("save", target in self.saved)
+                return target if target in self.saved else None
             text = entry.get_text()
             try:
                 name = _name(text)
@@ -1165,33 +1223,72 @@ class Modes:
                 self.notify(str(exc))
                 return
 
-            def store():
-                if current is not None:
-                    self.config["selected_profile"] = name
-                    self.config["selected_context"] = deepcopy(current)
-                self._store(name, values)
-
-            if name in self.saved:
-                _confirm(
-                    self.profiles,
-                    tr("覆盖已有方案？", "Replace profile?"),
-                    (
-                        f"Replace the settings in “{profile_name(name, self.saved)}” with your selection."
-                        if is_english()
-                        else f"已保存的「{name}」将替换为所选参数。"
-                    ),
-                    tr("覆盖", "Replace"),
-                    store,
-                    True,
-                )
-            else:
-                store()
+            self._save_snapshot(name, values, active=current is not None)
 
         entry.connect("changed", validate)
+        if picker:
+            picker.mode.connect("notify::active-name", validate)
+            picker.target.connect("notify::selected", validate)
         validate()
         dialog.connect("response", save)
         dialog.present(self.profiles.get_root())
         entry.grab_focus()
+
+    def _save_snapshot(self, name, values, *, active):
+        previous = deepcopy(self.saved.get(name))
+
+        def store():
+            if self.saved.get(name) != previous:
+                self.notify(tr("方案已变化，请重新选择。", "The profile changed. Select it again."))
+                return
+            before = self.config.copy()
+            paused = previous != values and self._pause_affected({name})
+            self.saved[name] = values
+            self.config["profiles"] = self.saved
+            if active:
+                self.config["selected_profile"] = name
+                self.config["selected_context"] = deepcopy(values)
+            self.refresh()
+            if self.on_save() is False:
+                if previous is None:
+                    del self.saved[name]
+                else:
+                    self.saved[name] = previous
+                self.config.clear()
+                self.config.update(before)
+                self.refresh()
+                return
+            self.notify(self._saved_message(paused))
+
+        if previous is None:
+            store()
+            return
+        title = profile_name(name, self.saved)
+        body = (
+            tr(
+                "当前生效的参数将替换「{}」中的全部设置。",
+                "Active settings will replace all settings in “{}”.",
+            )
+            if active
+            else tr(
+                "编辑后的参数将替换「{}」中的全部设置。",
+                "Your edits will replace all settings in “{}”.",
+            )
+        ).format(title)
+        policy = automation.compile_policy(self.config, self.saved)
+        if previous != values and name in policy["profiles"] and policy["enabled"]:
+            body += tr(
+                "引用该方案的规则会保留，自动切换将暂停。请在检查后恢复自动切换。",
+                " Rules using this profile will be kept. Automatic switching will pause until you resume it.",
+            )
+        _confirm(
+            self.profiles,
+            tr("覆盖已有方案？", "Replace profile?"),
+            body,
+            tr("覆盖", "Replace"),
+            store,
+            True,
+        )
 
     def _rename(self, original, name):
         if original == name:
@@ -1224,11 +1321,16 @@ class Modes:
         return False
 
     def _store(self, name, values, original=""):
-        paused = self._pause_affected({original or name})
+        changed = (original or name) != name or self.saved.get(name) != values
+        paused = changed and self._pause_affected({original or name})
         if original:
             self._rename(original, name)
         self.saved[name] = values
-        self._changed(
+        self._changed(self._saved_message(paused))
+
+    @staticmethod
+    def _saved_message(paused):
+        return (
             tr(
                 "方案已保存，请检查后恢复自动切换。",
                 "Profile saved. Check your rules before resuming automatic switching.",

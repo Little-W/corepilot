@@ -83,7 +83,7 @@ class Session:
         settings = self.committed_settings()
         desired = self.saved[name]
         try:
-            if profiles.diff(settings, desired):
+            if profiles.mode_diff(settings, desired):
                 return False
             if explicit:
                 return True
@@ -159,16 +159,24 @@ class Session:
         except (OSError, ValueError) as exc:
             self.notify((f"Could not save settings. {exc}" if is_english() else f"保存设置失败，{exc}"))
 
-    def changed(self):
+    def changed(self, *, require_save=False):
         if self.closing:
-            return
+            return False
+        if require_save and self.save_error:
+            self.notify(self.save_error)
+            return False
         policy = automation.compile_policy(self.config, self.saved)
-        if policy != self.last_policy:
+        policy_changed = policy != self.last_policy
+        if policy_changed:
             self.config["sync_policy"] = True
+        saved = self.save()
+        if require_save and not saved:
+            return False
+        if policy_changed:
             self.last_policy = deepcopy(policy)
-        self.save()
         self.publish()
         self.sync()
+        return True
 
     def publish(self):
         if self.closing:
@@ -346,7 +354,7 @@ class Session:
                 pass
         if preserve_hw:
             for key in set(old).intersection(profiles.FIELDS):
-                if key not in ("dell_rgb", "lact_profile", "gpu_temp_target"):
+                if key not in ("dell_rgb", "lact_profile", "gpu_temp_target", "gpu_dynamic_boost"):
                     self.settings[key] = old[key]
         else:
             self.controls.load(self.settings)
@@ -624,7 +632,11 @@ class Session:
         if not self.available:
             return
         try:
-            patch = profiles.diff(self.settings, desired)
+            patch = (
+                profiles.mode_diff(self.settings, desired)
+                if name
+                else profiles.diff(self.settings, desired)
+            )
             if not patch:
                 if name and self.saved.get(name) == desired:
                     self.remember_profile(name)

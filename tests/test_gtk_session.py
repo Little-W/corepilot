@@ -31,6 +31,7 @@ from gtk_dell import DellPage, _default_rgb
 from gtk_firmware import FirmwarePage
 from gtk_modes import Modes
 from gtk_quick import QuickPanel
+from i18n import tr
 
 
 @unittest.skipUnless(Gdk.Display.get_default(), "需要图形显示环境")
@@ -115,6 +116,7 @@ class SessionTests(unittest.TestCase):
         s.dell = DellPage(s.rgb)
         s.firmware = FirmwarePage(s.write_fw, s.reload, s.notify)
         s.modes = Modes(s.config, s.saved, s.changed, s.profile, s.notify)
+        s.modes.on_save = lambda: s.changed(require_save=True)
         s.bridge = Mock(ready=True)
         s.bridge.send.side_effect = self.enqueue
         self.hello()
@@ -408,7 +410,7 @@ class SessionTests(unittest.TestCase):
         s = self.s
         self.assertEqual(tuple(q.duration_buttons), (0, 300, 900, 1800))
         self.assertTrue(q.duration_buttons[0].get_active())
-        self.assertEqual(q.duration_buttons[0].get_label(), "不限时")
+        self.assertEqual(q.duration_buttons[0].get_label(), tr("不限时", "No limit"))
         q.duration_buttons[300].set_active(True)
         self.assertFalse(q.apply.get_sensitive())
         self.assertFalse(s.quick_editing)
@@ -418,14 +420,14 @@ class SessionTests(unittest.TestCase):
         q.scales["dell_fan_gpu"].set_value(42)
         q.apply.emit("clicked")
         self.assertEqual(self.reply("fan_override")["seconds"], 0)
-        self.assertIn("不限时", q.hint.get_label())
+        self.assertIn(tr("不限时", "until you restore"), q.hint.get_label())
         self.assertFalse(q.apply.get_sensitive())
         self.dell_write.reset_mock()
         q.duration_buttons[900].set_active(True)
         q.refresh()
         self.assertTrue(s.quick_editing)
         self.assertTrue(q.apply.get_sensitive())
-        self.assertEqual(q.apply.get_label(), "更新时长")
+        self.assertEqual(q.apply.get_label(), tr("更新时长", "Update duration"))
         with patch.object(s, "adjust_fans", wraps=s.adjust_fans) as adjust:
             q.apply.emit("clicked")
             adjust.assert_called_once_with({"dell_fan_cpu": 7, "dell_fan_gpu": 42}, 900)
@@ -553,7 +555,7 @@ class SessionTests(unittest.TestCase):
         self.cpu.update(epp="default")
         s.read()
         self.reply("read")
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
         self.assertFalse(s.selected_profile)
         self.assertFalse(s.profile_applied)
         self.assertFalse(self.requests)
@@ -598,42 +600,99 @@ class SessionTests(unittest.TestCase):
             self.reply("read")
             self.assertEqual(capture.call_args.args[0]["pl1"], 48)
             self.assertEqual(s.cpu_changes(), {"pl1": 36})
-            self.assertEqual(s.profile_title, "自定义")
+            self.assertEqual(s.profile_title, tr("自定义", "Custom"))
             s.saved["办公"] = profiles.snapshot(capture.call_args.args[0])
             self.assertEqual(s.profile_title, "办公")
         self.cpu_write.assert_not_called()
         self.dell_write.assert_not_called()
+
+    def test_overwrite_preserves_rule_target_and_survives_restart(self):
+        s = self.s
+        name = "性能优先"
+        s.config.update(switch=True, ac=name)
+        s.changed()
+        self.reply("configure")
+        s.controls.fields["pl1"].set_value(36)
+        self.cpu["pl1"] = 48
+        with patch.object(s.modes, "_name_dialog") as dialog:
+            s.capture_profile()
+            self.reply("read")
+        current = dialog.call_args.kwargs["current"]
+        self.assertEqual(current["pl1"], 48)
+        self.assertNotIn("mmio_tau2", current)
+        with patch("gtk_modes._confirm") as confirm:
+            s.modes._save_snapshot(name, current, active=True)
+            confirm.call_args.args[4]()
+        self.assertEqual(s.cpu_changes(), {"pl1": 36})
+        self.assertEqual(self.reply("configure")["policy"], automation.IDLE)
+        self.assertEqual(s.selected_profile, name)
+        self.assertEqual(self.saved_config()["profiles"][name], current)
+        s.config["auto_paused"] = False
+        s.changed()
+        policy = self.reply("configure")["policy"]
+        self.assertEqual(policy["rules"][0]["profile"], name)
+        self.assertEqual(policy["profiles"][name], current)
+        restored = gtk_session.Session()
+        restored.init_session(s.filename)
+        self.assertEqual(restored.saved[name], current)
+        self.assertEqual(restored.config["selected_profile"], name)
+        self.assertEqual(restored.config["ac"], name)
+        self.assertEqual(restored.config["selected_context"], current)
+        self.cpu_write.assert_not_called()
+        self.dell_write.assert_not_called()
+
+    def test_failed_overwrite_keeps_selection_and_published_policy(self):
+        s = self.s
+        name = "性能优先"
+        s.config.update(switch=True, ac=name)
+        s.changed()
+        self.reply("configure")
+        before = deepcopy(s.config)
+        policy = deepcopy(s.last_policy)
+        s.notify.reset_mock()
+        s.bridge.send.reset_mock()
+        with patch("gtk_modes._confirm") as confirm:
+            s.modes._save_snapshot(name, {"pl1": 48}, active=True)
+            with patch.object(profiles, "store", side_effect=OSError("disk full")):
+                confirm.call_args.args[4]()
+        self.assertEqual(s.config, before)
+        self.assertEqual(s.saved, before["profiles"])
+        self.assertEqual(s.last_policy, policy)
+        self.assertEqual(self.saved_config(), before)
+        s.bridge.send.assert_not_called()
+        s.notify.assert_called_once()
+        self.assertIn("disk full", s.notify.call_args.args[0])
 
     def test_partial_profile_detects_unrelated_changes_across_restart(self):
         s = self.s
         self.cpu["pl1"] = 65
         s.read()
         self.reply("read")
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
         bridge = s.bridge
         s.init_session(s.filename)
         s.bridge = bridge
         self.hello()
         self.reply("take_power")
         self.reply("read")
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
         s.profile("日常均衡")
         self.reply("read")
-        self.assertEqual(s.profile_title, "日常均衡")
+        self.assertEqual(s.profile_title, tr("日常均衡", "Balanced"))
         self.cpu_write.assert_not_called()
         self.cpu["offsets"]["cache"] = -10
         s.read()
         self.reply("read")
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
 
     def test_trial_keeps_name_and_manual_change_becomes_custom(self):
         s = self.s
         self.trial(63)
-        self.assertEqual(s.profile_title, "日常均衡")
+        self.assertEqual(s.profile_title, tr("日常均衡", "Balanced"))
         self.assertFalse(s.can_capture)
         s.finish(True)
         self.reply("keep")
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
         self.assertTrue(s.can_capture)
 
     def test_capture_error_does_not_open_dialog_on_next_read(self):
@@ -659,7 +718,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(s.selected_profile, "")
         self.assertFalse(s.profile_applied)
         s.saved["高效"] = {"pl1": 36}
-        self.assertEqual(s.profile_title, "自定义")
+        self.assertEqual(s.profile_title, tr("自定义", "Custom"))
         self.assertFalse(s.profile_applied)
 
     def test_g_mode_and_gpu_profile_updates(self):

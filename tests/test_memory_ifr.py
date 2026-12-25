@@ -313,6 +313,77 @@ class DecodeTests(unittest.TestCase):
                 mem.decode(payload(ref=ref, rate=rate))
 
 
+class RateDifferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.values = dict(profile=1, ref=0, ratio=24, rate=0, sagv=0, gear=1)
+        self.module = dict(type="DDR4", mt=2933, rated_mt=3200)
+        self.modules = [self.module.copy(), self.module.copy()]
+
+    def test_saved_multiplier_and_consistent_boot_speed_required(self):
+        for changes in (
+            dict(profile=0),
+            dict(profile=2),
+            dict(profile=3),
+            dict(ratio=0),
+            dict(ratio=22),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(mem.rate_difference(self.values | changes, self.modules), "")
+        for speeds in (
+            (),
+            (2933,),
+            (0, 0),
+            (None, None),
+            (2933, 0),
+            (2933, None),
+            (2933, 2933.0),
+            (2933, 2933, 3200),
+            (3200, 3200),
+        ):
+            with self.subTest(speeds=speeds):
+                modules = [dict(mt=speed) if speed is not None else {} for speed in speeds]
+                self.assertEqual(mem.rate_difference(self.values, modules), "")
+
+    def test_gear_comparison_for_both_clocks_and_limits(self):
+        modules = [*self.modules, self.module | dict(rated_mt=3600)]
+        for ref, ratio in ((0, 24), (1, 32)):
+            for rate in (0, 3200):
+                with self.subTest(ref=ref, rate=rate):
+                    values = self.values | dict(ref=ref, ratio=ratio, rate=rate)
+                    text = mem.rate_difference(values, modules)
+                    self.assertIn(tr("目标速率为 3200 MT/s", "target of 3200 MT/s"), text)
+                    self.assertIn(tr("本次启动报告的配置速率为 2933 MT/s", "reported 2933 MT/s"), text)
+                    for label in ("Intel", "Gear 1", "Gear 2"):
+                        self.assertIn(label, text)
+                    if is_english():
+                        self.assertNotRegex(text, r"[一-鿿]")
+
+    def test_other_differences_do_not_suggest_gear_changes(self):
+        for changes in (dict(gear=0), dict(gear=2), dict(rate=2933), dict(sagv=5), dict(ratio=20)):
+            with self.subTest(changes=changes):
+                values = self.values | changes
+                if values["sagv"]:
+                    del values["gear"]
+                text = mem.rate_difference(values, self.modules)
+                self.assertIn("2933 MT/s", text)
+                self.assertNotIn("Gear", text)
+                if values["ratio"] == 20:
+                    self.assertIn("2667 MT/s", text)
+        for change in (
+            dict(type="DDR5"),
+            dict(rated_mt=2933),
+            dict(rated_mt=None),
+            dict(rated_mt="3200"),
+        ):
+            with self.subTest(change=change):
+                text = mem.rate_difference(self.values, [self.module, self.module | change])
+                self.assertIn("3200 MT/s", text)
+                self.assertNotIn("Gear", text)
+        text = mem.rate_difference(self.values, [dict(self.module, mt=2667)] * 2)
+        self.assertIn("2667 MT/s", text)
+        self.assertNotIn("Gear", text)
+
+
 class DraftTests(unittest.TestCase):
     def setUp(self):
         self.snapshot = mem.decode(payload())
