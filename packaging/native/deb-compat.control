@@ -1,0 +1,13 @@
+Package: corepilot
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: CorePilot contributors <Little-W@users.noreply.github.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: systemd, polkitd | policykit-1, hicolor-icon-theme, libc6 (>= 2.35), libgcc-s1, libgbm1, libdrm2, libegl1, libgl1, libudev1, libx11-6, libfontconfig1, shared-mime-info, gsettings-desktop-schemas
+Homepage: https://github.com/Little-W/corepilot
+Description: Desktop hardware monitoring and performance controls with GTK runtime
+ CorePilot includes the desktop client, a private GTK runtime, and two native
+ system services. Run corepilot-setup as root to grant the desktop account
+ access and enable the services.

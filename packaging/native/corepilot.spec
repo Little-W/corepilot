@@ -2,8 +2,14 @@
 %global _build_id_links none
 %global __os_install_post %{nil}
 %global __provides_exclude_from ^/opt/corepilot/
+%if %{corepilot_compat}
+%global __requires_exclude_from ^/opt/corepilot/desktop/
+%global __requires_exclude ^libdisplay-info\\.so\\..*$
+%global __supplements_exclude_from ^/opt/corepilot/desktop/
+%else
 %global __requires_exclude_from ^/opt/corepilot/(plasma|monitor/tables)/
 %global __supplements_exclude_from ^/opt/corepilot/plasma/
+%endif
 
 Name: corepilot
 Version: @VERSION@
@@ -16,10 +22,20 @@ ExclusiveArch: x86_64
 Requires: systemd
 Requires: polkit
 Requires: hicolor-icon-theme
+%if %{corepilot_compat}
+Requires: libc.so.6(GLIBC_2.35)(64bit)
+Requires: libgbm.so.1()(64bit)
+Requires: libudev.so.1()(64bit)
+Requires: libGL.so.1()(64bit)
+Requires: fontconfig
+Requires: shared-mime-info
+Requires: gsettings-desktop-schemas
+%else
 Requires: (libgtk-4-1 >= 4.22 or gtk4 >= 4.22)
 Requires: (libadwaita-1-0 >= 1.9 or libadwaita >= 1.9)
 Requires: (libglib-2_0-0 >= 2.88 or glib2 >= 2.88)
 Requires: libdisplay-info.so.@DISPLAY_INFO_ABI@()(64bit)
+%endif
 Requires: libdrm.so.2()(64bit)
 Requires: libEGL.so.1()(64bit)
 Requires: libX11.so.6()(64bit)

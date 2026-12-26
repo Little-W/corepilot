@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 022
 
 usage() {
-    echo "Usage: packaging/native.sh deb|rpm STAGE OUTPUT VERSION" >&2
+    echo "Usage: packaging/native.sh deb|rpm|deb-compat|rpm-compat STAGE OUTPUT VERSION" >&2
     exit 2
 }
 
@@ -15,7 +15,8 @@ fail() {
 }
 
 [ "$#" -eq 4 ] || usage
-format=$1
+format=${1%-compat}
+variant=${1#"$format"}
 case "$format" in
     deb) builder=dpkg-deb ;;
     rpm) builder=rpmbuild ;;
@@ -58,8 +59,16 @@ do
     install -d -m 0755 "$payload/$dir"
 done
 cp -a --no-preserve=ownership,xattr,context -- "$stage/opt/corepilot/." "$payload/opt/corepilot/"
-[ -d "$payload/opt/corepilot/monitor" ] && [ ! -L "$payload/opt/corepilot/monitor" ] ||
-    fail 'Expected a staged directory: /opt/corepilot/monitor'
+case "$variant" in
+    -compat)
+        client=desktop/opt/corepilot
+        [ -x "$payload/opt/corepilot/desktop/AppRun" ] && [ -x "$payload/opt/corepilot/corepilot" ] ||
+            fail 'Missing desktop launcher.'
+        ;;
+    '') client=. ;;
+esac
+[ -d "$payload/opt/corepilot/$client/monitor" ] && [ ! -L "$payload/opt/corepilot/$client/monitor" ] ||
+    fail 'Missing monitor directory.'
 
 [ -L "$stage/usr/bin/corepilot" ] &&
     [ "$(readlink -- "$stage/usr/bin/corepilot")" = /opt/corepilot/corepilot ] ||
@@ -83,10 +92,15 @@ do
     copy_file 0644 "$file"
 done
 
-# Read the mandatory executables and libraries without loading them.
+# The portable desktop has its own launchers for the private runtime.
+if [ -n "$variant" ]; then
+    set -- lib/libdisplay-info.so.3
+else
+    set -- corepilot monitor/missioncenter-magpie
+fi
 for file in \
-    corepilot corepilot-service corepilot-gpu \
-    monitor/libcorepilot_monitor.so monitor/missioncenter-magpie
+    corepilot-service corepilot-gpu \
+    "$client/monitor/libcorepilot_monitor.so" "$@"
 do
     binary="$payload/opt/corepilot/$file"
     [ -f "$binary" ] && [ ! -L "$binary" ] && [ -x "$binary" ] ||
@@ -135,15 +149,17 @@ case "$format" in
             -e "s|@LIBC@|$libc|g" \
             -e "s|@DISPLAY_INFO_ABI@|$display_info_abi|g" \
             -e "s|@INSTALLED_SIZE@|$installed_size|g" \
-            "$templates/deb.control" > "$payload/DEBIAN/control"
+            "$templates/deb$variant.control" > "$payload/DEBIAN/control"
         write_deb_script postinst 'if [ "${1:-}" = configure ]; then refresh_services; fi'
         write_deb_script prerm 'if [ "${1:-}" = remove ]; then remove_services; fi'
         write_deb_script postrm 'if [ "${1:-}" = remove ]; then reload_services; fi'
-        artifact="corepilot_${version}_amd64.deb"
+        artifact="corepilot${variant}_${version}_amd64.deb"
         dpkg-deb --root-owner-group --build "$payload" "$work/$artifact"
         result="$work/$artifact"
         ;;
     rpm)
+        compat=0
+        if [ -n "$variant" ]; then compat=1; fi
         topdir=$work/rpm
         install -d -m 0755 "$topdir"
         {
@@ -158,9 +174,10 @@ case "$format" in
             printf '\nif [ "$1" -eq 0 ]; then reload_services; fi\n'
         } > "$topdir/corepilot.spec"
         COREPILOT_PACKAGE_PAYLOAD=$payload rpmbuild --target x86_64 --nodeps \
+            --define "corepilot_compat $compat" \
             --define "_topdir $topdir" --define "_tmppath $work" -bb "$topdir/corepilot.spec"
-        artifact="corepilot-$version-1.x86_64.rpm"
-        result="$topdir/RPMS/x86_64/$artifact"
+        artifact="corepilot$variant-$version-1.x86_64.rpm"
+        result="$topdir/RPMS/x86_64/corepilot-$version-1.x86_64.rpm"
         ;;
 esac
 

@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [desktop, gpu, monitor]
+        component: [desktop, gpu, monitor, jammy]
     env:
       CARGO_BUILD_JOBS: 3
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
@@ -34,13 +34,25 @@ jobs:
           persist-credentials: false
       - name: Cache external components
         id: cache
-        if: matrix.component != 'desktop'
+        if: matrix.component == 'gpu' || matrix.component == 'monitor'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/ci/${{ matrix.component }}.tar.gz
           key: ubuntu-26.04-x64-${{ matrix.component }}-${{ hashFiles(format('{0}/**', matrix.component), '.github/scripts/component.sh', '.github/scripts/dependencies.sh') }}
+      - name: Cache Ubuntu 22.04 services
+        if: matrix.component == 'jammy'
+        id: jammy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ci/jammy.tar.gz
+          key: jammy-x86_64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**', 'gpu/**', '.github/scripts/*jammy*.sh') }}
+      - name: Compile services with glibc 2.35
+        if: matrix.component == 'jammy' && steps.jammy.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          RUSTUP_TOOLCHAIN=stable .github/scripts/build-jammy.sh
       - name: Install dependencies and build
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: matrix.component != 'jammy' && steps.cache.outputs.cache-hit != 'true'
         run: |
           .github/scripts/dependencies.sh "${{ matrix.component }}"
           rustup toolchain install stable --profile minimal
@@ -71,17 +83,25 @@ jobs:
       - name: Create DEB, RPM, AppImage and tar.gz packages
         run: |
           .github/scripts/dependencies.sh package
-          for part in desktop gpu monitor; do
+          for part in desktop gpu monitor jammy; do
             tar -xzf "build/ci/$part.tar.gz"
           done
           packaging/export.sh
+          packaging/compat.sh
           cat build/packages/dist/SHA256SUMS
       - name: Check installation dependencies and open packaged windows
         run: |
-          apt-get -s install ./build/packages/dist/*.deb
-          dpkg-deb -x build/packages/dist/*.deb "$RUNNER_TEMP/desktop"
+          apt-get -s install ./build/packages/dist/corepilot_*.deb
+          dpkg-deb -x build/packages/dist/corepilot_*.deb "$RUNNER_TEMP/desktop"
           .github/scripts/check-window.sh "$RUNNER_TEMP/desktop/opt/corepilot/corepilot"
           .github/scripts/check-window.sh "$PWD"/build/packages/dist/*.AppImage --appimage-extract-and-run
+      - name: Install and run on Ubuntu 22.04 and 24.04
+        run: |
+          for version in 22.04 24.04; do
+            docker run --rm -v "$PWD/build/packages/dist:/packages:ro" \
+              -v "$PWD/.github/scripts:/checks:ro" "ubuntu:$version" \
+              bash /checks/test-compat.sh "$version"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CorePilot-linux-x86_64
