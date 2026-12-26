@@ -109,3 +109,41 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+  draft:
+    name: Attach verified packages to an existing release draft
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CorePilot-linux-x86_64
+          path: packages
+      - name: Upload packages for the version tag
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          drafts=$(gh release list --limit 100 --json tagName,isDraft)
+          if ! jq -e --arg tag "$tag" 'any(.[]; .tagName == $tag and .isDraft)' <<< "$drafts" >/dev/null; then
+            echo "No matching release draft for $tag"
+            exit 0
+          fi
+          version=${tag#v}
+          files=(
+            "./corepilot-compat_${version}_amd64.deb" "./corepilot_${version}_amd64.deb"
+            "./corepilot-$version-1.x86_64.rpm" "./corepilot-compat-$version-1.x86_64.rpm"
+            "./CorePilot-$version-linux-x86_64.AppImage"
+            "./CorePilot-$version-linux-x86_64-compat.tar.gz" "./CorePilot-$version-linux-x86_64.tar.gz"
+          )
+          sha256sum "${files[@]}" | sort -k2 > ../checksums
+          sort -k2 SHA256SUMS | diff -u ../checksums -
+          jq -e '.isDraft and (.assets | length == 0)' <<< "$(gh release view "$tag" --json isDraft,assets)"
+          gh release upload "$tag" "${files[@]}" SHA256SUMS
