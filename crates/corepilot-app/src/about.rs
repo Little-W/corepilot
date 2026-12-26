@@ -40,24 +40,27 @@ pub fn show_about(win: &adw::ApplicationWindow) {
         .application_icon(APP_ID)
         .developers(vec!["Yusen https://github.com/Little-W".to_string()])
         .version(VERSION)
-        .website("https://github.com/Little-W/corepilot")
         .issue_url("https://github.com/Little-W/corepilot/issues")
         .copyright("© 2026 Yusen")
         .license_type(gtk::License::Gpl30Only)
         .comments(tr(
-            "面向 Linux 桌面的系统监测、性能调校与电源管理应用。\n\n\
-             集成实时传感器监测、应用与系统服务管理、设备硬件信息、\
-             处理器与显卡性能调校、风扇与键盘灯效控制，以及基于方案与条件的自动切换。",
-            "A Linux desktop application for system monitoring, performance tuning \
-             and power management.\n\n\
-             Brings together live telemetry, process and service management, hardware details, \
-             CPU and GPU tuning, fan and keyboard lighting controls, \
-             and rule-based automatic profile switching.",
+            "CorePilot 是一款面向 Linux 桌面的系统监测、性能调校和电源管理应用。\n\n\
+             您可以查看实时传感器读数和硬件信息，管理应用及系统服务，\
+             调整处理器、显卡、风扇和键盘灯效，并根据设定的条件自动切换性能方案。",
+            "CorePilot is a Linux desktop application for system monitoring, \
+             performance tuning and power management.\n\n\
+             View live sensor readings and hardware information, manage applications and \
+             system services, adjust CPU and GPU settings, fans and keyboard lighting, \
+             and switch performance profiles automatically based on rules.",
         ))
         .debug_info(debug_info)
         .debug_info_filename("corepilot-debug-info.txt")
         .build();
 
+    dlg.add_link(
+        tr("源代码仓库", "Source Code Repository"),
+        "https://github.com/Little-W/corepilot",
+    );
     dlg.add_link(
         tr("使用指南", "User Guide"),
         tr(
