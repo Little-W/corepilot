@@ -79,7 +79,10 @@ Item {
         }
 
         function test_duration() {
+            // Clearing a pending trial puts the duration row back into the layout.
+            verify(waitForRendering(panel))
             const duration = control("fanDuration")
+            verify(duration.enabled)
             compare(duration.currentValue, 0)
             verify(control("duration:0").checked)
             compare(control("duration:0").text, "不限时")
