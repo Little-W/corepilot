@@ -11,6 +11,7 @@ mod devices_page;
 mod firmware_page;
 mod gpu_page;
 mod host;
+mod ifr_view;
 mod inspector_page;
 mod modes_page;
 mod plasma;
@@ -891,6 +892,7 @@ fn main() {
             for ev in events {
                 match ev {
                     BridgeEvent::Disconnected(reason) => {
+                        bios_t.update_settings(&Map::new());
                         let mut st = st_tick.borrow_mut();
                         st.power_owner.clear();
                         st.working = false;
@@ -1002,6 +1004,7 @@ fn main() {
                                     }
                                 }
                                 if let Some(s_obj) = msg.get("settings").and_then(Value::as_object) {
+                                    bios_t.update_settings(s_obj);
                                     ctrl_t.load(s_obj);
                                     dell_t.load(s_obj);
                                     gpu_t.load(s_obj);
