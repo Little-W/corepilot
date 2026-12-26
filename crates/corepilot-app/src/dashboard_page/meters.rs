@@ -201,6 +201,45 @@ impl Meters {
         } else {
             tr("核心负载", "GPU load")
         };
+        if selected["shared_memory"] == true {
+            let max = get("max_mhz").filter(|v| *v > 0.);
+            let actual = values[11];
+            let request = get("requested_mhz");
+            let used = values[10];
+            let ram = reading(data.sources.usage.get("total"), f64::MAX).map(|b| b / 1048576.);
+            let of_ram = used
+                .zip(ram)
+                .filter(|(mib, total)| mib <= total)
+                .and_then(|(mib, total)| percent(Some(mib), Some(total)));
+            self.rows[0].set(title, values[8], "");
+            self.rows[1].set(
+                tr("实际频率", "Actual clock"),
+                percent(actual, max),
+                &clock(actual),
+            );
+            self.rows[2].set(
+                tr("共享显存占系统内存", "Share of system RAM"),
+                of_ram,
+                &used.map_or_else(|| "—".to_owned(), |v| format!("{v:.1} MiB")),
+            );
+            self.rows[3].set(
+                tr("请求频率", "Requested clock"),
+                percent(request, max),
+                &clock(request),
+            );
+            self.context.set_label(&max.map_or_else(String::new, |mhz| {
+                format!("{}  {mhz:.0} MHz", tr("频率上限", "Clock limit"))
+            }));
+            self.note.set_label(if asleep(selected) {
+                tr("显卡已休眠，唤醒后恢复采样。", "Sampling resumes when the GPU wakes up.")
+            } else {
+                tr(
+                    "共享显存按可见 DRM 客户端的驻留内存估算。不同客户端共用的缓冲区可能重复计入。",
+                    "Estimated from resident memory of visible DRM clients. Buffers shared across clients may be counted more than once.",
+                )
+            });
+            return;
+        }
         self.rows[0].set(title, values[8], &clock(values[11]));
         let limit = get("power_limit_enforced").filter(|w| *w > 0.);
         let watts = match (values[9], limit) {
@@ -283,6 +322,15 @@ mod tests {
             assert_eq!(meters.rows[0].detail.text(), "2.00 / 4.00 GiB");
             assert_eq!(meters.rows[1].detail.text(), tr("未启用", "Disabled"));
             assert!(meters.rows[1..].iter().all(|r| !r.bar.is_sensitive()));
+            data.sources.gpus[0] = json!({"pci":"a","vendor":"Intel","shared_memory":true,
+                "memory_used":512, "max_mhz":1450,"mhz":0,"requested_mhz":725});
+            data.push(json!({"monotonic":3}).as_object().unwrap());
+            meters.update(GRAPHICS, &data);
+            assert_eq!(meters.rows[1].detail.text(), "0 MHz");
+            assert_eq!(meters.rows[2].detail.text(), "512.0 MiB");
+            assert_eq!(meters.rows[2].bar.fraction(), 0.125);
+            assert_eq!(meters.rows[3].detail.text(), "725 MHz");
+            assert_eq!(meters.rows[3].bar.fraction(), 0.5);
         });
     }
 }

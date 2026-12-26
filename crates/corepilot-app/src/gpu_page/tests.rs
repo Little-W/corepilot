@@ -25,6 +25,26 @@ fn sample() -> Value {
 }
 
 #[test]
+fn shared_readings_follow_selected_lact_pci() {
+    let gpus = [
+        json!({"pci":"0000:01:00.0","shared_memory":false,"mhz":1700}),
+        json!({"pci":"0001:00:02.0","shared_memory":"true","mhz":1200}),
+        json!({"pci":"0000:00:02.0","shared_memory":true,"mhz":0,"memory_used":28.5}),
+    ];
+    let integrated = json!("8086:9a60-1028:0a65-0000:00:02.0");
+    let discrete = json!("10de:2520-1028:0a65-0000:01:00.0");
+    let other_domain = json!("8086:9a60-1028:0a65-0001:00:02.0");
+    let unlisted = json!("8086:9a60-1028:0a65-0000:00:03.0");
+
+    let readings = shared_gpu_readings(&gpus, &integrated).unwrap();
+    assert_eq!(readings.display(), ["0 MHz", "—", "28.5 MiB"]);
+    assert!(shared_gpu_readings(&gpus, &discrete).is_none());
+    assert!(shared_gpu_readings(&gpus, &other_domain).is_none());
+    assert!(shared_gpu_readings(&gpus, &unlisted).is_none());
+    assert_eq!(shared_gpu_readings(&gpus, &integrated), Some(readings));
+}
+
+#[test]
 #[ignore = "requires a GTK display"]
 fn gpu_tabs_profiles_and_monitor_only_mode() {
     gtk::test_synced(|| {
@@ -82,6 +102,59 @@ fn gpu_tabs_profiles_and_monitor_only_mode() {
         assert!(!p.menu.toggle(2).unwrap().is_enabled());
         assert!(!p.menu.toggle(3).unwrap().is_enabled());
         assert!(gpu.changes().is_empty());
+
+        let mut discrete = sample();
+        let integrated_id = "8086:9a60-1028:0a65-0000:00:02.0";
+        discrete["devices"].as_array_mut().unwrap().push(json!({
+            "id":integrated_id, "name":"Integrated GPU"
+        }));
+        discrete["stats"]["clockspeed"] = json!({"gpu_clockspeed":1750,"vram_clockspeed":6000});
+        discrete["stats"]["vram"] = json!({"used":536870912,"total":4294967296_u64});
+        let mut integrated = discrete.clone();
+        integrated["id"] = json!(integrated_id);
+        integrated["stats"]["clockspeed"] = json!({"gpu_clockspeed":0,"vram_clockspeed":0});
+        integrated["stats"]["vram"] = json!({"used":0,"total":0});
+        gpu.feed_devices(
+            json!({"gpus":[
+                {"pci":"0000:00:02.0","shared_memory":true,"requested_mhz":350,"memory_used":28.5},
+                {"pci":"0000:01:00.0","mhz":1600}
+            ]})
+            .as_object()
+            .unwrap(),
+        );
+        let readings = || {
+            p.pages
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .monitor
+                .clock_memory_labels()
+        };
+
+        p.build(integrated, None);
+        assert_eq!(p.gpu.selected(), 1);
+        assert_eq!(
+            readings(),
+            [
+                (tr("实际核心频率", "Actual core clock").into(), "—".into()),
+                (
+                    tr("请求核心频率", "Requested core clock").into(),
+                    "350 MHz".into()
+                ),
+                (
+                    tr("共享显存用量（估算）", "Shared memory usage (estimated)").into(),
+                    "28.5 MiB".into()
+                ),
+            ]
+        );
+
+        p.build(discrete, None);
+        assert_eq!(p.gpu.selected(), 0);
+        assert_eq!(
+            readings().map(|(_, value)| value),
+            ["1750 MHz", "6000 MHz", "512 / 4096 MiB"]
+        );
+
         p.build(json!({"devices":[],"id":null,"profiles":{}}), None);
         assert!(p.pages.borrow().is_none());
         assert!(!p.gpu.get_sensitive());

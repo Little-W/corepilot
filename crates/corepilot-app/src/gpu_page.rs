@@ -120,6 +120,20 @@ fn as_pair(v: &Value) -> Option<(f64, f64)> {
     (a <= b).then_some((a, b))
 }
 
+fn device_pci(id: &Value) -> Option<&str> {
+    id.as_str()?.rsplit('-').next().filter(|s| s.contains(':'))
+}
+
+fn shared_gpu_readings(gpus: &[Value], id: &Value) -> Option<monitor::SharedReadings> {
+    let pci = device_pci(id)?;
+    let gpu = gpus.iter().find(|gpu| {
+        gpu["pci"]
+            .as_str()
+            .is_some_and(|address| address.eq_ignore_ascii_case(pci))
+    })?;
+    monitor::SharedReadings::from_gpu(gpu)
+}
+
 #[derive(Clone)]
 pub struct GpuPage {
     pub root: gtk::Box,
@@ -165,6 +179,7 @@ struct Panel {
     revert: gtk::Button,
     keep: gtk::Button,
     pages: RefCell<Option<Pages>>,
+    gpu_telemetry: RefCell<Vec<Value>>,
     policy: SystemPolicy,
     on_device: RefCell<Option<DeviceCallback>>,
     on_profiles: RefCell<Option<ProfilesCallback>>,
@@ -270,6 +285,7 @@ impl GpuPage {
             revert,
             keep,
             pages: RefCell::default(),
+            gpu_telemetry: RefCell::default(),
             policy: SystemPolicy::new(on_edited),
             on_device: RefCell::default(),
             on_profiles: RefCell::default(),
@@ -323,8 +339,12 @@ impl GpuPage {
         self.panel.policy.changes()
     }
     pub fn feed_devices(&self, devices: &Map<String, Value>) {
+        let Some(gpus) = devices.get("gpus").and_then(Value::as_array) else {
+            return;
+        };
+        self.panel.gpu_telemetry.borrow_mut().clone_from(gpus);
         if self.root.is_mapped() && !self.panel.loaded.get() && !self.panel.busy.get() {
-            self.panel.fallback(devices);
+            self.panel.fallback(gpus);
         }
     }
 }
@@ -400,12 +420,7 @@ impl Panel {
             .unwrap_or_default()
     }
     fn pci(&self) -> Option<String> {
-        self.id()
-            .as_str()?
-            .rsplit('-')
-            .next()
-            .filter(|s| s.contains(':'))
-            .map(str::to_owned)
+        device_pci(&self.id()).map(str::to_owned)
     }
     fn close_editor(&self) {
         if let Some(p) = self.pages.borrow().as_ref()
@@ -708,7 +723,8 @@ impl Panel {
             let monitor = monitor::Monitor::new();
             let tuning = tuning::Tuning::new(self, &s);
             let fans = fan::Fans::new(&s);
-            monitor.feed(&s["stats"]);
+            let shared = shared_gpu_readings(&self.gpu_telemetry.borrow(), &s["id"]);
+            monitor.feed(&s["stats"], shared);
             if let Some(curve) = &tuning.curve {
                 let b = button(tr("查看电压频率曲线", "View voltage–frequency curve"), "");
                 let weak = Rc::downgrade(curve);
@@ -785,7 +801,11 @@ impl Panel {
                     |p, (stats, state)| {
                         p.profile_status(&state);
                         if let Some(page) = p.pages.borrow_mut().as_mut() {
-                            page.monitor.feed(&stats);
+                            let shared = shared_gpu_readings(
+                                &p.gpu_telemetry.borrow(),
+                                &page.snapshot["id"],
+                            );
+                            page.monitor.feed(&stats, shared);
                             page.fans.feed(&stats);
                             if let Some(c) = &page.tuning.curve {
                                 c.feed(&stats)
@@ -901,16 +921,14 @@ impl Panel {
             },
         );
     }
-    fn fallback(&self, devices: &Map<String, Value>) {
-        let Some(gpus) = devices.get("gpus").and_then(Value::as_array) else {
-            return;
-        };
+    fn fallback(&self, gpus: &[Value]) {
         if self.stack.first_child().is_some() || gpus.is_empty() {
             return;
         }
         let page = vbox(SECTION_GAP);
         for gpu in gpus {
             let g = group(&page, gpu["name"].as_str().unwrap_or("GPU"));
+            let shared = monitor::SharedReadings::from_gpu(gpu);
             for (k, t, u) in [
                 ("temp", tr("核心温度", "Temperature"), "°C"),
                 ("watts", tr("实时功耗", "Power"), "W"),
@@ -918,8 +936,18 @@ impl Panel {
                 ("memory_mhz", tr("显存频率", "VRAM clock"), "MHz"),
                 ("load", tr("负载", "Load"), "%"),
             ] {
-                if let Some(v) = gpu[k].as_f64() {
+                if let Some(v) = gpu[k].as_f64()
+                    && (shared.is_none() || !matches!(k, "mhz" | "memory_mhz"))
+                {
                     crate::style::add_kv_row(&g, t, &format!("{v} {u}"));
+                }
+            }
+            if let Some(readings) = shared {
+                for (title, value) in monitor::SharedReadings::titles()
+                    .into_iter()
+                    .zip(readings.display())
+                {
+                    crate::style::add_kv_row(&g, title, &value);
                 }
             }
         }

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod graphs;
+
+use super::specs::SharedGpuReadings;
 use corepilot_client::i18n::tr;
 use gtk4 as gtk;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::BinExt;
+use serde_json::{Map, Value};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 type OpenDevice = dyn Fn(&str, Option<&str>);
 
@@ -22,6 +28,8 @@ struct ResourceLinks {
     open: Box<OpenDevice>,
     header: RefCell<Option<Header>>,
     hidden: RefCell<Vec<Hidden>>,
+    gpu: RefCell<Option<SharedGpuPanel>>,
+    history: RefCell<BTreeMap<String, Rc<RefCell<graphs::History>>>>,
 }
 
 struct Header {
@@ -71,6 +79,142 @@ impl Drop for Hidden {
     }
 }
 
+struct SharedGpuPanel {
+    page: gtk::Widget,
+    details: gtk::Box,
+    grid: gtk::Grid,
+    panel: gtk::Box,
+    readings: [(gtk::Box, gtk::Label); 4],
+    _hidden: Vec<Hidden>,
+    graphs: Vec<graphs::GpuGraph>,
+}
+
+impl SharedGpuPanel {
+    fn new(
+        page: &gtk::Widget,
+        details: &gtk::Widget,
+        history: &Rc<RefCell<graphs::History>>,
+    ) -> Option<Self> {
+        let details = details.clone().downcast::<gtk::Box>().ok()?;
+        let dynamic = find(details.upcast_ref(), "dynamic_data").and_downcast::<gtk::Grid>()?;
+        if dynamic.parent().as_ref() != Some(details.upcast_ref()) {
+            return None;
+        }
+        let panel = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .build();
+        let readings = [
+            tr("实际核心频率", "Actual core frequency"),
+            tr("请求核心频率", "Requested core frequency"),
+            tr("最高核心频率", "Maximum core frequency"),
+            tr("共享显存已用（估算）", "Estimated shared GPU memory usage"),
+        ]
+        .map(|title| {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let name = gtk::Label::builder()
+                .label(title)
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["caption"])
+                .build();
+            let reading = gtk::Label::builder()
+                .xalign(0.0)
+                .selectable(true)
+                .css_classes(["title-4", "numeric"])
+                .build();
+            row.append(&name);
+            row.append(&reading);
+            panel.append(&row);
+            (row, reading)
+        });
+        readings[3].0.set_tooltip_text(Some(tr(
+            "统计可读取的 DRM 客户端所占用的驻留系统内存。多个客户端使用的同一缓冲区可能重复计入。",
+            "Counts resident system memory visible to the DRM sampler. A buffer shared by multiple clients may be counted more than once.",
+        )));
+        let mut next_row = 0;
+        let mut child = dynamic.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            let (_, row, _, height) = dynamic.query_child(&widget);
+            next_row = next_row.max(row + height);
+        }
+        dynamic.attach(&panel, 1, next_row, 1, 1);
+
+        let hidden = [
+            "clock_speed_current",
+            "memory_usage_title",
+            "shared_memory_usage_title",
+            "legend_clock",
+            "legend_clock_mem",
+            "legend_vram",
+            "legend_gtt",
+        ]
+        .into_iter()
+        .filter_map(|id| {
+            let widget = find(dynamic.upcast_ref(), id)?;
+            let widget = match id {
+                "clock_speed_current" => widget.parent()?.parent()?,
+                "memory_usage_title" | "shared_memory_usage_title" => widget.parent()?,
+                _ => widget,
+            };
+            (widget.parent().as_ref() == Some(dynamic.upcast_ref())).then(|| Hidden::new(widget))
+        })
+        .collect();
+        let graphs = [
+            ("middle_graph_box", "middle_graph_label", "middle_graph"),
+            ("bottom_graph_box", "bottom_graph_label", "bottom_graph"),
+        ]
+        .into_iter()
+        .filter_map(|(container, caption, chart)| {
+            let selector = if chart == "bottom_graph" {
+                find(page, "device_name")
+                    .and_then(|label| label.parent())
+                    .and_downcast::<gtk::Box>()
+            } else {
+                None
+            };
+            graphs::GpuGraph::new(
+                find(page, container)?,
+                find(page, caption)?,
+                find(page, chart)?,
+                page,
+                selector,
+                history.clone(),
+            )
+        })
+        .collect();
+
+        Some(Self {
+            page: page.clone(),
+            details,
+            grid: dynamic,
+            panel,
+            readings,
+            _hidden: hidden,
+            graphs,
+        })
+    }
+
+    fn update(&self, history: &graphs::History) {
+        let values = history.latest().formatted();
+        self.panel.set_visible(values.iter().any(|value| !value.is_empty()));
+        for ((row, reading), value) in self.readings.iter().zip(values) {
+            row.set_visible(!value.is_empty());
+            super::set(reading, &value);
+        }
+        for graph in &self.graphs {
+            graph.refresh(history);
+        }
+    }
+}
+
+impl Drop for SharedGpuPanel {
+    fn drop(&mut self) {
+        self.grid.remove(&self.panel);
+    }
+}
+
 impl Binding {
     pub fn new(page: &gtk::Widget, open: impl Fn(&str, Option<&str>) + 'static) -> Option<Self> {
         let stack = find(page, "page_stack").and_downcast::<gtk::Stack>()?;
@@ -79,6 +223,8 @@ impl Binding {
             open: Box::new(open),
             header: RefCell::default(),
             hidden: RefCell::default(),
+            gpu: RefCell::default(),
+            history: RefCell::default(),
         });
         state.update_header(&stack);
         state.update_info(&stack, &info);
@@ -89,6 +235,7 @@ impl Binding {
                 state.update_header(stack);
                 if let Some(info) = weak_info.upgrade() {
                     state.update_info(stack, &info);
+                    state.update_gpu(stack, &info);
                 }
             }
         });
@@ -97,6 +244,7 @@ impl Binding {
         let info_handler = info.connect_child_notify(move |info| {
             if let (Some(state), Some(stack)) = (weak_state.upgrade(), weak_stack.upgrade()) {
                 state.update_info(&stack, info);
+                state.update_gpu(&stack, info);
             }
         });
         Some(Self {
@@ -106,6 +254,26 @@ impl Binding {
             info_handler: Some(info_handler),
             state,
         })
+    }
+
+    pub fn feed_gpus(&self, cards: Option<&Map<String, Value>>) {
+        let now = Instant::now();
+        {
+            let mut history = self.state.history.borrow_mut();
+            history.retain(|pci, _| {
+                cards.and_then(|cards| cards.get(pci))
+                    .and_then(SharedGpuReadings::read)
+                    .is_some()
+            });
+            for (pci, gpu) in cards.into_iter().flatten() {
+                let (Some(pci), Some(sample)) = (normalize_pci(pci), SharedGpuReadings::read(gpu))
+                else {
+                    continue;
+                };
+                history.entry(pci).or_default().borrow_mut().push(now, sample);
+            }
+        }
+        self.state.update_gpu(&self.stack, &self.info);
     }
 }
 
@@ -119,10 +287,41 @@ impl Drop for Binding {
         }
         self.state.header.borrow_mut().take();
         self.state.hidden.borrow_mut().clear();
+        self.state.gpu.borrow_mut().take();
     }
 }
 
 impl ResourceLinks {
+    fn update_gpu(&self, stack: &gtk::Stack, info: &adw::Bin) {
+        let mut panel = self.gpu.borrow_mut();
+        let target = (|| {
+            let page = stack.visible_child()?;
+            let details = info.child()?;
+            let pci = resource_pci(&stack.visible_child_name()?)?;
+            let history = self.history.borrow().get(&pci)?.clone();
+            // Switching pages can notify before the monitor replaces its sidebar child.
+            if page.find_property("infobar-content").is_some()
+                && page.property::<Option<gtk::Widget>>("infobar-content").as_ref() != Some(&details)
+            {
+                return None;
+            }
+            Some((page, details, history))
+        })();
+        let Some((page, details, history)) = target else {
+            panel.take();
+            return;
+        };
+        if !panel.as_ref().is_some_and(|panel| {
+            panel.page == page && panel.details.upcast_ref::<gtk::Widget>() == &details
+        }) {
+            panel.take();
+            *panel = SharedGpuPanel::new(&page, &details, &history);
+        }
+        if let Some(panel) = panel.as_ref() {
+            panel.update(&history.borrow());
+        }
+    }
+
     fn update_header(self: &Rc<Self>, stack: &gtk::Stack) {
         self.header.borrow_mut().take();
         let Some(page) = stack.visible_child() else {
@@ -301,6 +500,7 @@ fn internal_battery(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn resource_targets_preserve_pci_domains_and_internal_battery_names() {
@@ -319,5 +519,103 @@ mod tests {
         }
         assert!(internal_battery("battery-0-BAT1"));
         assert!(!internal_battery("battery-0-gamepad"));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn shared_gpu_history_follows_resource_graph_selection() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let builder = gtk::Builder::from_string(
+                r#"<interface>
+                  <object class="GtkBox" id="resources">
+                    <child><object class="GtkStack" id="page_stack"/></child>
+                    <child><object class="AdwBin" id="info_bar"/></child>
+                  </object>
+                  <object class="GtkBox" id="PerformancePageGpu">
+                    <child><object class="GtkBox" id="gpu_header">
+                      <child><object class="GtkLabel" id="device_name"/></child>
+                    </object></child>
+                    <child><object class="GtkBox" id="bottom_graph_box">
+                      <property name="orientation">vertical</property>
+                      <child><object class="GtkBox">
+                        <child><object class="GtkLabel" id="bottom_graph_label">
+                          <property name="label">Memory usage over </property>
+                        </object></child>
+                      </object></child>
+                      <child><object class="GtkDrawingArea" id="bottom_graph"/></child>
+                    </object></child>
+                  </object>
+                  <object class="GtkBox" id="details">
+                    <child><object class="GtkGrid" id="dynamic_data"/></child>
+                  </object>
+                </interface>"#,
+            );
+            let resources = builder.object::<gtk::Widget>("resources").unwrap();
+            let stack = builder.object::<gtk::Stack>("page_stack").unwrap();
+            let info = builder.object::<adw::Bin>("info_bar").unwrap();
+            let intel = builder.object::<gtk::Widget>("PerformancePageGpu").unwrap();
+            let header = builder.object::<gtk::Box>("gpu_header").unwrap();
+            let graph_box = builder.object::<gtk::Box>("bottom_graph_box").unwrap();
+            let native_graph = builder.object::<gtk::Widget>("bottom_graph").unwrap();
+            let caption = builder.object::<gtk::Label>("bottom_graph_label").unwrap();
+            let details = builder.object::<gtk::Box>("details").unwrap();
+            stack.add_named(&intel, Some("gpu-0000:00:02.0"));
+            stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("gpu-0000:01:00.0"));
+            info.set_child(Some(&details));
+            let binding = Binding::new(&resources, |_, _| {}).unwrap();
+
+            let mut cards = json!({
+                "0000:00:02.0": {"shared_memory":true,"mhz":0,"requested_mhz":600,"max_mhz":1450,"memory_used":64},
+                "0000:01:00.0": {"mhz":1500,"memory_used":256,"memory_total":6144},
+            });
+            binding.feed_gpus(cards.as_object());
+            assert!(!native_graph.is_visible());
+            let plot = native_graph.next_sibling().unwrap();
+            assert!(plot.is_visible());
+            {
+                let panel = binding.state.gpu.borrow();
+                let readings = &panel.as_ref().unwrap().readings;
+                assert_eq!(readings[0].1.text(), "0 MHz");
+                assert_eq!(readings[1].1.text(), "600 MHz");
+                assert_eq!(readings[3].1.text(), "64 MiB");
+            }
+            caption.set_text("Clock speed over ");
+            assert!(plot.is_visible());
+            caption.set_text("Power draw over ");
+            assert!(!plot.is_visible());
+            assert!(native_graph.is_visible());
+            graph_box.set_visible(false);
+            let selector = header.last_child().and_downcast::<gtk::DropDown>().unwrap();
+            selector.set_selected(1);
+            assert!(graph_box.is_visible());
+            assert!(plot.is_visible());
+            assert!(!native_graph.is_visible());
+            selector.set_selected(2);
+            assert!(plot.is_visible());
+            selector.set_selected(0);
+            assert!(!graph_box.is_visible());
+            graph_box.set_visible(true);
+
+            cards["0000:00:02.0"]["mhz"] = Value::Null;
+            cards["0000:00:02.0"]["memory_used"] = Value::Null;
+            binding.feed_gpus(cards.as_object());
+            {
+                let panel = binding.state.gpu.borrow();
+                let readings = &panel.as_ref().unwrap().readings;
+                assert!(!readings[0].0.is_visible());
+                assert!(!readings[3].0.is_visible());
+                assert_eq!(readings[1].1.text(), "600 MHz");
+            }
+            caption.set_text("Clock speed over ");
+            stack.set_visible_child_name("gpu-0000:01:00.0");
+            assert!(binding.state.gpu.borrow().is_none());
+            assert!(binding.state.history.borrow().get("0000:01:00.0").is_none());
+            assert!(native_graph.is_visible());
+            assert!(plot.parent().is_none());
+            stack.set_visible_child_name("gpu-0000:00:02.0");
+            assert!(binding.state.gpu.borrow().is_some());
+            assert!(!native_graph.is_visible());
+        });
     }
 }

@@ -795,11 +795,40 @@ pub(super) fn memory(board: &Value, module: &Value, usage: &Value, saved: &Value
     page
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct SharedGpuReadings {
+    pub actual: Option<f64>,
+    pub requested: Option<f64>,
+    pub maximum: Option<f64>,
+    pub used: Option<f64>,
+}
+
+impl SharedGpuReadings {
+    pub fn read(gpu: &Value) -> Option<Self> {
+        let number = |key| gpu[key].as_f64().filter(|v| *v >= 0.0);
+        (gpu["shared_memory"].as_bool() == Some(true)).then(|| Self {
+            actual: number("mhz"),
+            requested: number("requested_mhz"),
+            maximum: number("max_mhz"),
+            used: number("memory_used"),
+        })
+    }
+
+    pub fn formatted(self) -> [String; 4] {
+        [
+            mhz(&Value::from(self.actual)),
+            mhz(&Value::from(self.requested)),
+            mhz(&Value::from(self.maximum)),
+            mib(&Value::from(self.used)),
+        ]
+    }
+}
+
 pub(super) fn graphics(gpu: &Value, peak: Option<f64>) -> Page {
     if gpu.is_null() {
         return Page::new(tr("显卡", "GPU"), tr("未检测到显卡。", "No GPU detected."));
     }
-    let vram = fallback(&gpu["vram_mib"], &gpu["memory_total"]);
+    let shared = SharedGpuReadings::read(gpu).map(SharedGpuReadings::formatted);
     let name = title(
         &gpu["device_name"],
         title(&gpu["name"], title(&gpu["model"], "GPU")),
@@ -809,12 +838,16 @@ pub(super) fn graphics(gpu: &Value, peak: Option<f64>) -> Page {
         join([value(&gpu["architecture"]), describe(&gpu["state"])]),
     );
     page.metrics = rows![
-        ("核心频率", "Core frequency") => mhz(&gpu["mhz"]),
         ("负载", "Load") => unit(&gpu["load"], "%", 1),
         ("温度", "Temperature") => unit(&gpu["temp"], " °C", 0),
         ("当前功耗", "Power draw") => unit(&gpu["watts"], " W", 2),
     ];
-    page.add(tr("运行状态", "Status"), rows![
+    let clock = match &shared {
+        Some([actual, ..]) => (tr("实际核心频率", "Actual core frequency"), actual.clone()),
+        None => (tr("核心频率", "Core frequency"), mhz(&gpu["mhz"])),
+    };
+    page.metrics.insert(0, (clock.0.into(), clock.1));
+    let mut status = rows![
         ("性能状态", "Performance state") => value(&gpu["pstate"]),
         ("生效功率上限", "Enforced power limit") => unit(&gpu["power_limit_enforced"], " W", 2),
         ("默认功率上限", "Default power limit") => unit(&gpu["power_limit_default"], " W", 2),
@@ -822,7 +855,14 @@ pub(super) fn graphics(gpu: &Value, peak: Option<f64>) -> Page {
         ("活跃时间占比", "Active time") => unit(&gpu["active_pct"], "%", 1),
         ("本次最高温度", "Peak temperature this session") => unit(&Value::from(peak), " °C", 0),
         ("风扇转速", "Fan speed") => unit(&gpu["fan_pct"], "%", 0),
-    ]);
+    ];
+    if let Some([_, requested, maximum, _]) = &shared {
+        status.splice(..0, rows![
+            ("请求核心频率", "Requested core frequency") => requested.clone(),
+            ("最高核心频率", "Maximum core frequency") => maximum.clone(),
+        ]);
+    }
+    page.add(tr("运行状态", "Status"), status);
     page.add(tr("显卡规格", "GPU specifications"), rows![
         ("厂商", "Vendor") => value(&gpu["vendor"]),
         ("芯片", "Chip") => value(&gpu["model"]),
@@ -836,20 +876,27 @@ pub(super) fn graphics(gpu: &Value, peak: Option<f64>) -> Page {
         ("驱动", "Driver") => join([value(&gpu["driver"]), value(&gpu["driver_version"])]),
         ("视频 BIOS", "Video BIOS") => value(&gpu["vbios"]),
     ]);
-    let usage = vram
-        .as_f64()
-        .filter(|&total| total > 0.0)
-        .zip(gpu["memory_used"].as_f64());
-    page.add(tr("显存", "Video memory"), rows![
-        ("容量", "Capacity") => mib(vram),
-        ("已用", "Used") => mib(&gpu["memory_used"]),
-        ("类型", "Type") => value(&gpu["vram_type"]),
-        ("制造商", "Manufacturer") => value(&gpu["vram_vendor"]),
-        ("位宽", "Bus width") => unit(&gpu["vram_bit_width"], tr(" 位", " bits"), 0),
-        ("频率", "Frequency") => mhz(&gpu["memory_mhz"]),
-        ("显存负载", "Memory load") => unit(&gpu["memory_load"], "%", 0),
-        ("占用率", "Memory usage") => usage.map(|(total, used)| format!("{:.1}%", 100.0 * used / total)).unwrap_or_default(),
-    ]);
+    if let Some([_, _, _, used]) = shared {
+        page.add(tr("共享显存", "Shared GPU memory"), rows![
+            ("已用（估算）", "Estimated usage") => used,
+        ]);
+    } else {
+        let vram = fallback(&gpu["vram_mib"], &gpu["memory_total"]);
+        let usage = vram
+            .as_f64()
+            .filter(|&total| total > 0.0)
+            .zip(gpu["memory_used"].as_f64());
+        page.add(tr("显存", "Video memory"), rows![
+            ("容量", "Capacity") => mib(vram),
+            ("已用", "Used") => mib(&gpu["memory_used"]),
+            ("类型", "Type") => value(&gpu["vram_type"]),
+            ("制造商", "Manufacturer") => value(&gpu["vram_vendor"]),
+            ("位宽", "Bus width") => unit(&gpu["vram_bit_width"], tr(" 位", " bits"), 0),
+            ("频率", "Frequency") => mhz(&gpu["memory_mhz"]),
+            ("显存负载", "Memory load") => unit(&gpu["memory_load"], "%", 0),
+            ("占用率", "Memory usage") => usage.map(|(total, used)| format!("{:.1}%", 100.0 * used / total)).unwrap_or_default(),
+        ]);
+    }
     page.add(
         tr("PCI 与传输接口", "PCI and bus interface"),
         rows![
@@ -1186,6 +1233,28 @@ mod tests {
             processor(&Value::Null, &Value::Null, &live, None).metrics[0].1,
             "4000 MHz"
         );
+    }
+
+    #[test]
+    fn device_gpu_specs_distinguish_shared_memory_from_vram() {
+        let integrated = json!({
+            "name":"Intel GPU","shared_memory":true,"mhz":0,"requested_mhz":550,
+            "max_mhz":1450,"memory_used":32,"memory_total":null
+        });
+        let page = graphics(&integrated, None);
+        assert_eq!(page.metrics[0].1, "0 MHz");
+        let text = page.text();
+        assert!(text.contains("550 MHz") && text.contains("1450 MHz"));
+        assert!(text.contains(tr("共享显存", "Shared GPU memory")) && text.contains("32 MiB"));
+        assert!(!text.contains(tr("占用率", "Memory usage")));
+        let missing = graphics(&json!({"shared_memory":true,"requested_mhz":550}), None);
+        assert!(missing.metrics[0].1.is_empty());
+        assert!(!missing.text().contains(tr("共享显存", "Shared GPU memory")));
+
+        let discrete = graphics(&json!({"mhz":1500,"memory_total":6144,"memory_used":1536}), None);
+        assert!(discrete.text().contains("6 GiB"));
+        assert!(discrete.text().contains("25.0%"));
+        assert!(!discrete.text().contains(tr("共享显存", "Shared GPU memory")));
     }
 
     #[test]

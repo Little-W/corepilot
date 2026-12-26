@@ -27,6 +27,68 @@ struct Reading {
     values: [Option<f64>; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SharedReadings {
+    actual_mhz: Option<f64>,
+    requested_mhz: Option<f64>,
+    used_mib: Option<f64>,
+}
+
+impl SharedReadings {
+    pub(super) fn from_gpu(gpu: &Value) -> Option<Self> {
+        (gpu["shared_memory"].as_bool() == Some(true)).then(|| Self {
+            actual_mhz: gpu["mhz"].as_f64(),
+            requested_mhz: gpu["requested_mhz"].as_f64(),
+            used_mib: gpu["memory_used"].as_f64(),
+        })
+    }
+
+    pub(super) fn titles() -> [&'static str; 3] {
+        [
+            tr("实际核心频率", "Actual core clock"),
+            tr("请求核心频率", "Requested core clock"),
+            tr("共享显存用量（估算）", "Shared memory usage (estimated)"),
+        ]
+    }
+
+    pub(super) fn display(self) -> [String; 3] {
+        [
+            (self.actual_mhz, 0, "MHz"),
+            (self.requested_mhz, 0, "MHz"),
+            (self.used_mib, 1, "MiB"),
+        ]
+        .map(|(value, decimals, unit)| match value {
+            Some(v) => format!("{v:.decimals$} {unit}"),
+            None => "—".into(),
+        })
+    }
+}
+
+fn discrete_titles() -> [&'static str; 3] {
+    [
+        tr("核心频率", "Core clock"),
+        tr("显存频率", "VRAM clock"),
+        tr("显存用量", "VRAM usage"),
+    ]
+}
+
+fn clock_readings(s: &Value, shared: Option<SharedReadings>) -> (Option<f64>, [String; 3]) {
+    if let Some(readings) = shared {
+        return (readings.actual_mhz, readings.display());
+    }
+    let clocks = &s["clockspeed"];
+    let mhz = clocks["gpu_clockspeed"].as_f64();
+    let mib = |key: &str| fmt_opt(s["vram"][key].as_f64().map(|bytes| bytes / 1048576.), 0);
+    (
+        mhz,
+        [
+            format!("{} MHz", fmt_opt(mhz, 0)),
+            format!("{} MHz", fmt_opt(clocks["vram_clockspeed"].as_f64(), 0)),
+            format!("{} / {} MiB", mib("used"), mib("total")),
+        ],
+    )
+}
+
 #[derive(Default)]
 struct Plot {
     history: VecDeque<Reading>,
@@ -154,6 +216,7 @@ impl Plot {
 pub(super) struct Monitor {
     pub root: gtk::Box,
     values: Vec<gtk::Label>,
+    clock_memory_titles: [gtk::Label; 3],
     more: gtk::Label,
     plot: Rc<RefCell<Plot>>,
     animation: adw::TimedAnimation,
@@ -218,20 +281,20 @@ impl Monitor {
             .css_classes(["card"])
             .build();
         let mut values = vec![];
-        for (i, title) in [
+        let [clock, memory_clock, memory_usage] = discrete_titles();
+        let titles = [
             tr("显卡负载", "GPU load"),
-            tr("核心频率", "Core clock"),
-            tr("显存频率", "VRAM clock"),
-            tr("显存用量", "VRAM usage"),
+            clock,
+            memory_clock,
+            memory_usage,
             tr("核心电压", "Core voltage"),
             tr("温度", "Temperature"),
             tr("功耗", "Power"),
             tr("风扇转速", "Fan speed"),
             tr("风扇占空比", "Fan duty cycle"),
         ]
-        .iter()
-        .enumerate()
-        {
+        .map(|title| label(title, &["caption", "dim-label"]));
+        for (i, title) in titles.iter().enumerate() {
             let item = vbox(4);
             item.set_margin_start(16);
             if i < 3 {
@@ -239,7 +302,7 @@ impl Monitor {
             } else if i >= 6 {
                 item.set_margin_bottom(14)
             }
-            item.append(&label(title, &["caption", "dim-label"]));
+            item.append(title);
             let value = label("", &["numeric", "heading", "accent"]);
             item.append(&value);
             values.push(value);
@@ -251,18 +314,31 @@ impl Monitor {
         Self {
             root,
             values,
+            clock_memory_titles: [titles[1].clone(), titles[2].clone(), titles[3].clone()],
             more,
             plot,
             animation,
         }
     }
 
-    pub fn feed(&self, s: &Value) {
-        let clocks = &s["clockspeed"];
-        let vram = &s["vram"];
+    pub fn feed(&self, s: &Value, shared: Option<SharedReadings>) {
         let fan = &s["fan"];
         let load = s["busy_percent"].as_f64();
-        let mhz = clocks["gpu_clockspeed"].as_f64();
+        let (mhz, [core_clock, memory_clock_or_request, memory_usage]) = clock_readings(s, shared);
+        let titles = if shared.is_some() {
+            SharedReadings::titles()
+        } else {
+            discrete_titles()
+        };
+        for (label, title) in self.clock_memory_titles.iter().zip(titles) {
+            label.set_text(title);
+        }
+        self.clock_memory_titles[2].set_tooltip_text(shared.map(|_| {
+            tr(
+                "DRM 客户端在系统内存中的驻留用量估算",
+                "Estimated resident system memory used by DRM clients",
+            )
+        }));
         let watts = s["power"]["current"]
             .as_f64()
             .or(s["power"]["average"].as_f64());
@@ -289,12 +365,11 @@ impl Monitor {
                 values: [load, temp, mhz.map(|v| v / 1000.), watts],
             });
         }
-        let mib = |key: &str| fmt_opt(vram[key].as_f64().map(|v| v / 1048576.), 0);
         let readings = [
             format!("{} %", fmt_opt(load, 0)),
-            format!("{} MHz", fmt_opt(mhz, 0)),
-            format!("{} MHz", fmt_opt(clocks["vram_clockspeed"].as_f64(), 0)),
-            format!("{} / {} MiB", mib("used"), mib("total")),
+            core_clock,
+            memory_clock_or_request,
+            memory_usage,
             format!("{} mV", fmt_opt(s["voltage"]["gpu"].as_f64(), 0)),
             format!("{} °C", fmt_opt(temp, 1)),
             format!("{} W", fmt_opt(watts, 2)),
@@ -348,6 +423,16 @@ impl Monitor {
         self.animation.reset();
         self.animation.play();
     }
+
+    #[cfg(test)]
+    pub(super) fn clock_memory_labels(&self) -> [(String, String); 3] {
+        std::array::from_fn(|index| {
+            (
+                self.clock_memory_titles[index].text().to_string(),
+                self.values[index + 1].text().to_string(),
+            )
+        })
+    }
 }
 fn sensor(key: &str) -> &str {
     match key {
@@ -391,5 +476,44 @@ fn throttle(key: &str) -> &str {
         "prochot" => tr("处理器高温", "Processor overheating"),
         "vr_thermalert" => tr("供电模块温度限制", "Voltage regulator thermal limit"),
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_clock_and_memory_use_client_units_and_preserve_zero() {
+        let stats = json!({
+            "clockspeed":{"gpu_clockspeed":1350,"vram_clockspeed":0},
+            "vram":{"used":0,"total":0}
+        });
+        let gpu = json!({
+            "shared_memory":true,"mhz":0,"requested_mhz":350,
+            "memory_used":28.5,"memory_total":null
+        });
+        let (actual, displays) = clock_readings(&stats, SharedReadings::from_gpu(&gpu));
+        assert_eq!(actual, Some(0.));
+        assert_eq!(displays, ["0 MHz", "350 MHz", "28.5 MiB"]);
+
+        let gpu = json!({"shared_memory":true,"mhz":null,"requested_mhz":350});
+        let (actual, displays) = clock_readings(&stats, SharedReadings::from_gpu(&gpu));
+        assert_eq!(actual, None);
+        assert_eq!(displays, ["—", "350 MHz", "—"]);
+        let idle = json!({"shared_memory":true,"memory_used":0});
+        let (_, displays) = clock_readings(&stats, SharedReadings::from_gpu(&idle));
+        assert_eq!(displays, ["—", "—", "0.0 MiB"]);
+    }
+
+    #[test]
+    fn discrete_clock_and_vram_keep_lact_units() {
+        let stats = json!({
+            "clockspeed":{"gpu_clockspeed":1500,"vram_clockspeed":7000},
+            "vram":{"used":536870912,"total":4294967296_u64}
+        });
+        let (actual, displays) = clock_readings(&stats, None);
+        assert_eq!(actual, Some(1500.));
+        assert_eq!(displays, ["1500 MHz", "7000 MHz", "512 / 4096 MiB"]);
     }
 }

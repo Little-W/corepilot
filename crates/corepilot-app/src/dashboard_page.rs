@@ -27,7 +27,8 @@ const COOLING: usize = 1;
 const GRAPHICS: usize = 2;
 const SYSTEM: usize = 3;
 const GROUPS: usize = 4;
-const N_METRICS: usize = GROUPS * 4;
+const PER_TAB: usize = 4;
+const N_METRICS: usize = GROUPS * PER_TAB;
 const GPU_FIELDS: [usize; 6] = [6, 7, 8, 9, 10, 11];
 const HISTORY_LEN: usize = 1210;
 
@@ -231,11 +232,19 @@ impl Sources {
                 self.fan(1, None).or(gpu_fan)
             },
             load.or(active),
-            reading(gpu.get("watts"), f64::MAX),
-            percent(
-                reading(gpu.get("memory_used"), f64::MAX),
-                reading(gpu.get("memory_total"), f64::MAX),
-            ),
+            if selected["shared_memory"] == true {
+                reading(gpu.get("requested_mhz"), f64::MAX)
+            } else {
+                reading(gpu.get("watts"), f64::MAX)
+            },
+            if selected["shared_memory"] == true {
+                reading(gpu.get("memory_used"), f64::MAX)
+            } else {
+                percent(
+                    reading(gpu.get("memory_used"), f64::MAX),
+                    reading(gpu.get("memory_total"), f64::MAX),
+                )
+            },
             reading(gpu.get("mhz"), f64::MAX),
             used("used", "total"),
             used("swap_used", "swap"),
@@ -272,6 +281,33 @@ struct History {
 }
 
 impl History {
+    fn metrics(&self, active: bool) -> [Metric; N_METRICS] {
+        let mut result = metrics(active);
+        let gpu = self.sources.gpu();
+        if gpu["shared_memory"] == true {
+            // The graph scale follows the observed peak. Shared system pages
+            // have no dedicated VRAM capacity to use as a denominator.
+            let peak = self.peaks[10].unwrap_or_default().max(1024.);
+            result[10] = Metric {
+                title: tr("共享显存估算", "Shared memory est."),
+                unit: "MiB",
+                max: 2f64.powf(peak.log2().ceil()),
+                scale: 1.,
+                digits: 0,
+            };
+            result[11].title = tr("实际频率", "Actual clock");
+            if let Some(max) = reading(gpu.get("max_mhz"), 10000.).filter(|v| *v > 0.) {
+                result[11].max = max.max(self.peaks[11].unwrap_or_default());
+            }
+            result[9] = Metric {
+                title: tr("请求频率", "Requested clock"),
+                max: result[11].max.max(self.peaks[9].unwrap_or_default()),
+                ..result[11]
+            };
+        }
+        result
+    }
+
     fn push(&mut self, sample: &Object) {
         let r = self.sources.record(sample);
         for (peak, v) in self.peaks.iter_mut().zip(r.values) {
@@ -652,7 +688,7 @@ impl DashboardPage {
         let trend = vbox(6);
         trend.set_css_classes(&["card", "inset"]);
         let head = hbox(8);
-        let metric = dropdown(&metrics(false).map(|m| m.title));
+        let metric = dropdown(&metrics(false).map(|m| m.title)[..PER_TAB]);
         metric.add_css_class("flat");
         head.append(&metric);
         let legend = make_label("", &["caption", "numeric"]);
@@ -700,7 +736,7 @@ impl DashboardPage {
         let view = Rc::new(View {
             data: RefCell::default(),
             group: Cell::new(PERFORMANCE),
-            selected: std::array::from_fn(|index| Cell::new(index * 4)),
+            selected: std::array::from_fn(|_| Cell::new(0)),
             groups,
             dials,
             period,
@@ -753,7 +789,8 @@ impl DashboardPage {
 }
 impl View {
     fn key(&self) -> usize {
-        self.selected[self.group.get()].get()
+        let group = self.group.get();
+        group * PER_TAB + self.selected[group].get()
     }
     fn duration(&self) -> f64 {
         if self.period.selected() == 1 {
@@ -762,15 +799,10 @@ impl View {
             60.
         }
     }
-    fn choose(&self, key: usize) {
-        if key >= N_METRICS || key == self.key() {
-            return;
+    fn choose(&self, index: usize) {
+        if index < PER_TAB && self.selected[self.group.get()].replace(index) != index {
+            self.refresh();
         }
-        let group = key / 4;
-        self.selected[group].set(key);
-        self.group.set(group);
-        self.groups[group].set_active(true);
-        self.refresh();
     }
     fn connect(self: &Rc<Self>) {
         for (i, b) in self.groups.iter().enumerate() {
@@ -788,7 +820,7 @@ impl View {
             let weak = Rc::downgrade(self);
             d.btn.connect_clicked(move |_| {
                 if let Some(v) = weak.upgrade() {
-                    v.choose(v.group.get() * 4 + i)
+                    v.choose(i)
                 }
             });
         }
@@ -931,11 +963,11 @@ impl View {
         let rec = data.records.back();
         let key = self.key();
         let active = rec.is_some_and(|r| r.active_time);
-        let m = metrics(active);
+        let m = data.metrics(active);
         self.syncing.set(true);
         self.gpu_row(&data.sources);
         for (i, d) in self.dials.iter().enumerate() {
-            let k = self.group.get() * 4 + i;
+            let k = self.group.get() * PER_TAB + i;
             d.show(
                 &m[k],
                 rec.and_then(|r| r.values[k]),
@@ -943,6 +975,25 @@ impl View {
                 key == k,
             );
         }
+        let shared = self.group.get() == GRAPHICS && data.sources.gpu()["shared_memory"] == true;
+        self.dials[1].btn.set_tooltip_text(shared.then(|| {
+            tr(
+                "驱动请求的核显频率，休眠时仍可能有非零读数。",
+                "The driver's requested graphics frequency can remain nonzero while idle.",
+            )
+        }));
+        self.dials[2].btn.set_tooltip_text(shared.then(|| {
+            tr(
+                "按 DRM 客户端统计驻留在系统内存中的缓冲区。图表量程随峰值调整。",
+                "Resident system buffers by DRM client. The chart scale follows the peak.",
+            )
+        }));
+        self.dials[3].btn.set_tooltip_text(shared.then(|| {
+            tr(
+                "驱动报告的实际频率。核显休眠时可为 0 MHz。",
+                "Actual frequency reported by the driver. It can be 0 MHz while idle.",
+            )
+        }));
         self.dials[0].btn.set_tooltip_text(match self.group.get() {
             0 if s.get("precise") == Some(&Value::Bool(true)) => {
                 Some(tr("忙碌时的平均频率", "Average frequency while active"))
@@ -963,10 +1014,16 @@ impl View {
             .model()
             .and_downcast::<gtk::StringList>()
             .unwrap();
-        if list.string(8).as_deref() != Some(m[8].title) {
-            list.splice(8, 1, &[m[8].title]);
+        let group = self.group.get();
+        let titles: [_; PER_TAB] = std::array::from_fn(|i| m[group * PER_TAB + i].title);
+        if titles
+            .iter()
+            .enumerate()
+            .any(|(i, &title)| list.string(i as u32).as_deref() != Some(title))
+        {
+            list.splice(0, list.n_items(), &titles);
         }
-        self.metric.set_selected(key as u32);
+        self.metric.set_selected(self.selected[group].get() as u32);
         self.syncing.set(false);
         let metric = &m[key];
         self.span.set_label(&format!(
@@ -977,7 +1034,6 @@ impl View {
         ));
         self.hover(self.pointer.get());
         self.chart.queue_draw();
-        let group = self.group.get();
         let show_cores = matches!(group, PERFORMANCE | COOLING);
         self.core_group.set_visible(show_cores);
         self.limit_row.set_visible(show_cores);
@@ -1061,7 +1117,7 @@ impl View {
             })
             .map(|r| {
                 let key = self.key();
-                let m = &metrics(r.active_time)[key];
+                let m = &data.metrics(r.active_time)[key];
                 format!("{}   {} {}", r.time, m.format(r.values[key]), m.unit)
             })
             .unwrap_or_default();
@@ -1070,7 +1126,7 @@ impl View {
     fn draw(&self, c: &cairo::Context, w: f64, h: f64, fg: gtk::gdk::RGBA) {
         let key = self.key();
         let seconds = self.duration();
-        let max = metrics(false)[key].max;
+        let max = self.data.borrow().metrics(false)[key].max;
         let (r, g, b) = COLORS[key % 4];
         let (fr, fg, fb) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
         c.set_line_width(1.);
@@ -1193,6 +1249,35 @@ mod tests {
     }
 
     #[test]
+    fn switching_graphics_keeps_mib_separate_from_vram_percent() {
+        let devices = json!({"gpus":[
+            {"pci":"a","vendor":"Intel","shared_memory":true,"memory_used":1240.5,
+             "requested_mhz":600,"mhz":0,"max_mhz":1450},
+            {"pci":"b","vendor":"NVIDIA","memory_used":1024,"memory_total":4096}
+        ]});
+        let mut data = History::default();
+        data.sources
+            .update(devices.as_object().unwrap(), &Object::new());
+        data.push(json!({"monotonic":1}).as_object().unwrap());
+        assert_eq!(data.peaks[10], Some(25.));
+        data.sources.selected = Some("a".into());
+        data.change_gpu();
+        assert_eq!(data.peaks[9], Some(600.));
+        assert_eq!(data.metrics(false)[9].unit, "MHz");
+        assert_eq!(data.peaks[10], Some(1240.5));
+        assert_eq!(data.peaks[11], Some(0.));
+        assert_eq!(data.metrics(false)[10].unit, "MiB");
+        assert_eq!(data.metrics(false)[10].max, 2048.);
+        assert_eq!(data.metrics(false)[11].max, 1450.);
+        data.sources.selected = Some("b".into());
+        data.change_gpu();
+        assert_eq!(data.peaks[10], Some(25.));
+        assert_eq!(data.metrics(false)[10].unit, "%");
+        assert_eq!(data.metrics(false)[9].unit, "W");
+        assert_eq!(data.peaks[9], None);
+    }
+
+    #[test]
     #[ignore = "requires a GTK display"]
     fn tab_switches_keep_the_selected_metric_and_show_matching_bars() {
         gtk::test_synced(|| {
@@ -1201,7 +1286,7 @@ mod tests {
             let sample = json!({"monotonic":1,"tjmax":100,
                 "cores":[{"id":0,"temp":60,"load":12}],"battery":100});
             let dev = json!({"battery":{"percent":82},
-                "gpus":[{"pci":"a","vendor":"Intel","active_pct":37},
+                "gpus":[{"pci":"a","vendor":"Intel","active_pct":37,"shared_memory":true},
                         {"pci":"b","vendor":"NVIDIA","load":23,"watts":40,"power_limit_enforced":80}]});
             let usage =
                 json!({"used":3,"total":4,"swap":0,"swap_used":0,"root_used":6,"root_total":5});
@@ -1212,9 +1297,28 @@ mod tests {
                 Some(&usage),
             );
             let view = &page.view;
-            view.choose(3);
+            let check_menu = |group: usize, index: u32| {
+                let menu = view
+                    .metric
+                    .model()
+                    .and_downcast::<gtk::StringList>()
+                    .unwrap();
+                assert_eq!(menu.n_items(), PER_TAB as u32);
+                assert_eq!(view.metric.selected(), index);
+                assert_eq!(view.group.get(), group);
+                assert_eq!(view.key(), group * PER_TAB + index as usize);
+                for (i, dial) in view.dials.iter().enumerate() {
+                    assert_eq!(menu.string(i as u32).unwrap(), dial.title.text());
+                }
+            };
+            check_menu(PERFORMANCE, 0);
+            view.metric.set_selected(3);
+            check_menu(PERFORMANCE, 3);
             assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.12);
             view.groups[COOLING].set_active(true);
+            check_menu(COOLING, 0);
+            view.dials[1].btn.emit_clicked();
+            check_menu(COOLING, 1);
             assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.60);
             assert!(!view.meters.root.is_visible());
             view.groups[GRAPHICS].set_active(true);
@@ -1222,17 +1326,29 @@ mod tests {
             assert!(view.gpu_bar.is_visible());
             assert!(!view.core_group.is_visible());
             assert!(view.meters.root.is_visible());
+            view.metric.set_selected(2);
+            check_menu(GRAPHICS, 2);
             view.gpu_choice.set_selected(0);
+            check_menu(GRAPHICS, 2);
+            assert_eq!(
+                view.dials[2].title.text(),
+                tr("共享显存估算", "Shared memory est.")
+            );
             assert_eq!(
                 view.data.borrow().records.back().unwrap().values[8],
                 Some(37.)
             );
-            view.choose(12);
+            view.groups[SYSTEM].set_active(true);
+            check_menu(SYSTEM, 0);
+            view.metric.set_selected(3);
+            check_menu(SYSTEM, 3);
             assert!(!view.gpu_bar.is_visible());
             let values = view.data.borrow().records.back().unwrap().values;
             assert_eq!(values[12..], [Some(75.), None, None, Some(82.)]);
-            view.groups[PERFORMANCE].set_active(true);
-            assert_eq!(view.key(), 3);
+            for (group, index) in [(COOLING, 1), (GRAPHICS, 2), (SYSTEM, 3), (PERFORMANCE, 3)] {
+                view.groups[group].set_active(true);
+                check_menu(group, index);
+            }
             assert!(view.core_group.is_visible());
             assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.12);
         });

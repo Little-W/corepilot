@@ -344,6 +344,9 @@ impl DevicesPage {
             }
         }
         *self.view.report.borrow_mut() = Value::Object(report.clone());
+        if let Some(binding) = self.view.resource_binding.borrow().as_ref() {
+            binding.feed_gpus(report.get("graphics").and_then(Value::as_object));
+        }
         if self.root.is_mapped() || !self.view.content.is_visible() {
             self.view.render();
         }
@@ -625,6 +628,9 @@ impl View {
                 view.go("devices");
             }
         });
+        if let Some(binding) = &binding {
+            binding.feed_gpus(view.report.borrow()["graphics"].as_object());
+        }
         *view.resource_binding.borrow_mut() = binding;
     }
 }
