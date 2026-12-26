@@ -204,6 +204,31 @@ pub fn usage() -> Map<String, Value> {
             out.insert("loadavg".into(), json!(loads));
         }
     }
+
+    let mut root = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c"/".as_ptr(), root.as_mut_ptr()) } == 0 {
+        // SAFETY: statvfs initializes the structure on success.
+        let root = unsafe { root.assume_init() };
+        let block_size = if root.f_frsize == 0 {
+            root.f_bsize
+        } else {
+            root.f_frsize
+        };
+        let bytes = |blocks| u64::try_from(u128::from(blocks) * u128::from(block_size)).ok();
+        if block_size > 0
+            && root.f_bavail <= root.f_bfree
+            && let Some(used_blocks) = root.f_blocks.checked_sub(root.f_bfree)
+            && let (Some(total), Some(used), Some(available)) = (
+                bytes(root.f_blocks),
+                bytes(used_blocks),
+                bytes(root.f_bavail),
+            )
+        {
+            out.insert("root_total".into(), Value::from(total));
+            out.insert("root_used".into(), Value::from(used));
+            out.insert("root_available".into(), Value::from(available));
+        }
+    }
     out
 }
 
@@ -364,4 +389,23 @@ pub fn merge_report(
     }
     out.insert("power".into(), Value::Object(power));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_reports_root_filesystem_bytes() {
+        let usage = usage();
+        let [total, used, available] = ["root_total", "root_used", "root_available"].map(|key| {
+            usage[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("Missing root usage: {key}"))
+        });
+
+        assert!(total > 0);
+        assert!(used <= total);
+        assert!(available <= total - used);
+    }
 }

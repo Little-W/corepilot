@@ -1033,7 +1033,10 @@ fn main() {
                                         d
                                     };
                                     if !*pref_t.paused.borrow() {
-                                        dash_t.feed(s_obj, &devs);
+                                        {
+                                            let st = st_tick.borrow();
+                                            dash_t.feed(s_obj, &devs, &st.settings, st.latest_report.get("usage"));
+                                        }
                                         if sh_tick.current() == "inspector" {
                                             insp_t.feed(s_obj, &devs);
                                         }

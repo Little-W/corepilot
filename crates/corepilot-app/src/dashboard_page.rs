@@ -1,623 +1,1288 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Overview Dashboard: System/CPU/Power/Cooling tabs, System-only compact GPU selector,
-//! native Cairo dials and live history chart.
+//! Live performance, cooling, graphics and system readings.
 
-use crate::style::{fmt_opt, hbox, make_label, scrolled_page, vbox};
+mod meters;
+
+use crate::style::*;
+use adw::prelude::*;
 use corepilot_client::i18n::tr;
-use gtk4::prelude::*;
-use gtk4::{self as gtk, cairo};
+use gtk4::{self as gtk, cairo, pango};
+use libadwaita as adw;
 use serde_json::{Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
-const HISTORY_LEN: usize = 90;
+type Object = Map<String, Value>;
+type Color = (f64, f64, f64);
+const COLORS: [Color; 4] = [
+    (0.20, 0.54, 0.94),
+    (0.93, 0.49, 0.22),
+    (0.57, 0.45, 0.89),
+    (0.08, 0.66, 0.67),
+];
+const PERFORMANCE: usize = 0;
+const COOLING: usize = 1;
+const GRAPHICS: usize = 2;
+const SYSTEM: usize = 3;
+const GROUPS: usize = 4;
+const N_METRICS: usize = GROUPS * 4;
+const GPU_FIELDS: [usize; 6] = [6, 7, 8, 9, 10, 11];
+const HISTORY_LEN: usize = 1210;
 
-#[derive(Clone)]
-struct DialState {
-    fraction: f64,
-    value_text: String,
-    peak_text: String,
-    accent: (f64, f64, f64),
+struct Metric {
+    title: &'static str,
+    unit: &'static str,
+    max: f64,
+    scale: f64,
+    digits: usize,
 }
 
-#[derive(Clone)]
-struct DialCard {
-    btn: gtk::Button,
-    area: gtk::DrawingArea,
-    title_lbl: gtk::Label,
-    peak_lbl: gtk::Label,
-    state: Rc<RefCell<DialState>>,
-}
-
-impl DialCard {
-    fn new(title: &str, accent: (f64, f64, f64)) -> Self {
-        let state = Rc::new(RefCell::new(DialState {
-            fraction: 0.0,
-            value_text: "—".into(),
-            peak_text: String::new(),
-            accent,
-        }));
-        let area = gtk::DrawingArea::builder()
-            .content_width(116)
-            .content_height(92)
-            .build();
-        let st_draw = state.clone();
-        area.set_draw_func(move |_area, cr, w, h| {
-            let st = st_draw.borrow();
-            draw_dial(cr, w as f64, h as f64, &st);
-        });
-        let title_lbl = make_label(title, &["caption", "dim-label"]);
-        let peak_lbl = make_label("", &["caption", "dim-label", "numeric"]);
-        let col = vbox(2);
-        col.set_halign(gtk::Align::Center);
-        col.append(&title_lbl);
-        col.append(&area);
-        col.append(&peak_lbl);
-        let btn = gtk::Button::builder().child(&col).hexpand(true).build();
-        btn.add_css_class("dial");
-        Self { btn, area, title_lbl, peak_lbl, state }
-    }
-
-    fn set(&self, title: Option<&str>, fraction: f64, value: String, peak: String) {
-        if let Some(t) = title {
-            self.title_lbl.set_text(t);
-        }
-        {
-            let mut st = self.state.borrow_mut();
-            st.fraction = fraction.clamp(0.0, 1.0);
-            st.value_text = value;
-            st.peak_text = peak.clone();
-        }
-        self.peak_lbl.set_text(&peak);
-        self.area.queue_draw();
+impl Metric {
+    fn format(&self, reading: Option<f64>) -> String {
+        fmt_opt(reading.map(|v| v / self.scale), self.digits)
     }
 }
 
-fn draw_dial(cr: &cairo::Context, w: f64, h: f64, st: &DialState) {
-    let cx = w / 2.0;
-    let cy = h * 0.62;
-    let r = (w.min(h * 1.15) * 0.40).max(20.0);
-    let start = PI * 0.78;
-    let sweep = PI * 1.44;
-
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_width(8.0);
-    cr.set_source_rgba(0.5, 0.5, 0.55, 0.22);
-    cr.arc(cx, cy, r, start, start + sweep);
-    let _ = cr.stroke();
-
-    if st.fraction > 0.005 {
-        let (cr_r, cr_g, cr_b) = st.accent;
-        cr.set_source_rgba(cr_r, cr_g, cr_b, 0.92);
-        cr.arc(cx, cy, r, start, start + sweep * st.fraction);
-        let _ = cr.stroke();
-    }
-
-    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    cr.set_font_size(16.0);
-    if let Ok(ext) = cr.text_extents(&st.value_text) {
-        cr.set_source_rgba(0.55, 0.57, 0.62, 1.0);
-        // Use high-contrast foreground neutral tint (works well on both light & dark)
-        let (cr_r, cr_g, cr_b) = st.accent;
-        cr.set_source_rgba(cr_r * 0.45 + 0.35, cr_g * 0.45 + 0.35, cr_b * 0.45 + 0.35, 1.0);
-        cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy + ext.height() / 2.0 - 2.0);
-        let _ = cr.show_text(&st.value_text);
-    }
+fn metrics(active: bool) -> [Metric; N_METRICS] {
+    let m = |title, unit, max, scale, digits| Metric {
+        title,
+        unit,
+        max,
+        scale,
+        digits,
+    };
+    [
+        m(tr("忙碌频率", "Active clock"), "GHz", 5000., 1000., 2),
+        m(tr("封装温度", "Package temp."), "°C", 100., 1., 0),
+        m(tr("封装功耗", "Package power"), "W", 150., 1., 1),
+        m(tr("处理器负载", "CPU load"), "%", 100., 1., 0),
+        m(tr("CPU 温度", "CPU temp."), "°C", 100., 1., 0),
+        m(tr("CPU 风扇", "CPU fan"), "%", 100., 1., 0),
+        m(tr("GPU 温度", "GPU temp."), "°C", 100., 1., 0),
+        m(tr("GPU 风扇", "GPU fan"), "%", 100., 1., 0),
+        m(
+            if active {
+                tr("GPU 活跃时间", "GPU active time")
+            } else {
+                tr("显卡负载", "GPU load")
+            },
+            "%",
+            100.,
+            1.,
+            0,
+        ),
+        m(tr("显卡功耗", "GPU power"), "W", 150., 1., 1),
+        m(tr("显存使用率", "VRAM usage"), "%", 100., 1., 0),
+        m(tr("核心频率", "GPU clock"), "MHz", 3000., 1., 0),
+        m(tr("内存使用率", "Memory usage"), "%", 100., 1., 0),
+        m(tr("交换空间", "Swap usage"), "%", 100., 1., 0),
+        m(tr("根文件系统", "Root usage"), "%", 100., 1., 0),
+        m(tr("电池电量", "Battery"), "%", 100., 1., 0),
+    ]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    System,
-    Cpu,
-    Power,
-    Cooling,
+fn reading(v: Option<&Value>, max: f64) -> Option<f64> {
+    v?.as_f64()
+        .filter(|x| x.is_finite() && *x >= 0. && *x <= max)
+}
+fn percent(val: Option<f64>, max: Option<f64>) -> Option<f64> {
+    let max = max.filter(|m| *m > 0.)?;
+    Some((10000. * val? / max).round().min(10000.) / 100.)
+}
+fn gpu_key(g: &Value, i: usize) -> String {
+    g["pci"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}:{i}", g["vendor"].as_str().unwrap_or("GPU")))
+}
+fn asleep(g: &Value) -> bool {
+    matches!(
+        g["state"].as_str(),
+        Some("suspended" | "suspending" | "resuming")
+    )
 }
 
 #[derive(Default)]
-struct DashboardData {
-    tab: usize,
-    selected_gpu_pci: String,
-    gpus: Vec<Map<String, Value>>,
-    cpu_load: VecDeque<f64>,
-    cpu_temp: VecDeque<f64>,
-    cpu_mhz: VecDeque<f64>,
-    pkg_watts: VecDeque<f64>,
-    gpu_load: VecDeque<f64>,
-    gpu_temp: VecDeque<f64>,
-    peak_cpu_temp: f64,
-    peak_cpu_watts: f64,
-    peak_cpu_mhz: f64,
-    peak_gpu_temp: f64,
-    peak_gpu_watts: f64,
-    peak_fan_rpm: f64,
+struct Sources {
+    gpus: Vec<Value>,
+    fans: Vec<Value>,
+    usage: Value,
+    battery: Value,
+    max_rpm: [Option<f64>; 2],
+    selected: Option<String>,
+}
+impl Sources {
+    fn update(&mut self, dev: &Object, settings: &Object) -> bool {
+        self.battery = dev.get("battery").cloned().unwrap_or_default();
+        self.gpus = dev
+            .get("gpus")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.fans = dev
+            .get("fans")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.max_rpm =
+            ["dell_fan_cpu_max", "dell_fan_gpu_max"].map(|k| reading(settings.get(k), f64::MAX));
+        if let Some(key) = self.selected.as_ref()
+            && self
+                .gpus
+                .iter()
+                .enumerate()
+                .any(|(i, g)| gpu_key(g, i) == *key)
+        {
+            return false;
+        }
+        let prior = self.selected.take();
+        if !self.gpus.is_empty() {
+            let i = self
+                .gpus
+                .iter()
+                .position(|g| g["vendor"] != "Intel")
+                .unwrap_or(0);
+            self.selected = Some(gpu_key(&self.gpus[i], i));
+        }
+        prior.is_some()
+    }
+
+    fn gpu(&self) -> &Value {
+        self.gpus
+            .iter()
+            .enumerate()
+            .find(|(i, g)| self.selected.as_deref() == Some(gpu_key(g, *i).as_str()))
+            .map(|(_, g)| g)
+            .unwrap_or(&Value::Null)
+    }
+
+    fn status(&self) -> String {
+        let gpu = self.gpu();
+        let mut status = Vec::new();
+        if !asleep(gpu) {
+            if let Some(v) = reading(gpu.get("active_pct"), 100.) {
+                status.push(format!("{} {v:.1}%", tr("活跃时间", "Active time")));
+            }
+            if let Some(v) = reading(gpu.get("mhz"), f64::MAX) {
+                status.push(format!("{} {v:.0} MHz", tr("频率", "Clock")));
+            }
+        } else if gpu["state"] != "resuming" {
+            status.push(tr("显卡已休眠", "GPU suspended").to_owned());
+        }
+        status.join("   ·   ")
+    }
+
+    fn fan_speed(&self, role: usize, fallback: Option<f64>) -> (Option<f64>, Option<f64>) {
+        let name = ["cpu", "gpu"][role];
+        let fan = self
+            .fans
+            .iter()
+            .filter(|f| {
+                f["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split(|c: char| c.is_whitespace() || c == '_')
+                    .any(|s| s.eq_ignore_ascii_case(name))
+            })
+            .min_by_key(|f| f["source"] != "alienware_wmi");
+        let rpm = reading(fan.and_then(|f| f.get("rpm")), f64::MAX).or(fallback);
+        let max = reading(fan.and_then(|f| f.get("max_rpm")), f64::MAX)
+            .filter(|v| *v > 0.)
+            .or(self.max_rpm[role]);
+        (rpm, max)
+    }
+
+    fn fan(&self, role: usize, fallback: Option<f64>) -> Option<f64> {
+        let (rpm, max) = self.fan_speed(role, fallback);
+        percent(rpm, max)
+    }
+
+    fn record(&self, s: &Object) -> Record {
+        let selected = self.gpu();
+        let gpu = if asleep(selected) {
+            &Value::Null
+        } else {
+            selected
+        };
+        let intel = selected["vendor"] == "Intel";
+        let load = reading(gpu.get("load"), 100.);
+        let active = reading(gpu.get("active_pct"), 100.).filter(|_| intel && load.is_none());
+        let gpu_fan = reading(gpu.get("fan_pct"), 100.);
+        let temp = reading(s.get("temp"), 150.);
+        let used = |key, total| {
+            let amount = reading(self.usage.get(key), f64::MAX)?;
+            let capacity = reading(self.usage.get(total), f64::MAX)?;
+            percent(Some(amount).filter(|v| *v <= capacity), Some(capacity))
+        };
+        let values = [
+            reading(s.get("mhz"), f64::MAX),
+            temp,
+            reading(s.get("watts"), f64::MAX),
+            reading(s.get("load"), 100.),
+            temp,
+            self.fan(0, reading(s.get("fan"), f64::MAX)),
+            reading(gpu.get("temp"), 150.),
+            if intel {
+                gpu_fan
+            } else {
+                self.fan(1, None).or(gpu_fan)
+            },
+            load.or(active),
+            reading(gpu.get("watts"), f64::MAX),
+            percent(
+                reading(gpu.get("memory_used"), f64::MAX),
+                reading(gpu.get("memory_total"), f64::MAX),
+            ),
+            reading(gpu.get("mhz"), f64::MAX),
+            used("used", "total"),
+            used("swap_used", "swap"),
+            used("root_used", "root_total"),
+            reading(self.battery.get("percent"), 100.).or_else(|| reading(s.get("battery"), 100.)),
+        ];
+        Record {
+            values,
+            active_time: active.is_some(),
+            time: s.get("time").and_then(Value::as_str).unwrap_or("").into(),
+            at: s
+                .get("monotonic")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| gtk::glib::monotonic_time() as f64 / 1e6),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Record {
+    values: [Option<f64>; N_METRICS],
+    active_time: bool,
+    time: String,
+    at: f64,
+}
+
+#[derive(Default)]
+struct History {
+    records: VecDeque<Record>,
+    peaks: [Option<f64>; N_METRICS],
+    limits: Vec<(String, String)>,
+    latest: Object,
+    sources: Sources,
+}
+
+impl History {
+    fn push(&mut self, sample: &Object) {
+        let r = self.sources.record(sample);
+        for (peak, v) in self.peaks.iter_mut().zip(r.values) {
+            if let Some(v) = v {
+                *peak = Some(peak.unwrap_or(0.).max(v));
+            }
+        }
+        for why in sample
+            .get("limits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Some(p) = self.limits.iter_mut().find(|(k, _)| k == why) {
+                p.1 = r.time.clone();
+            } else {
+                self.limits.push((why.into(), r.time.clone()));
+            }
+        }
+        if self.records.len() >= HISTORY_LEN {
+            self.records.pop_front();
+        }
+        self.records.push_back(r);
+        self.latest = sample.clone();
+    }
+    fn reset(&mut self) {
+        self.peaks = self.records.back().map(|r| r.values).unwrap_or_default();
+        self.limits.clear();
+    }
+    fn change_gpu(&mut self) {
+        for k in GPU_FIELDS {
+            self.peaks[k] = None;
+        }
+        for r in &mut self.records {
+            for k in GPU_FIELDS {
+                r.values[k] = None;
+            }
+        }
+        if let Some(r) = self.records.back_mut() {
+            let current = self.sources.record(&self.latest);
+            for k in GPU_FIELDS {
+                r.values[k] = current.values[k];
+                self.peaks[k] = current.values[k];
+            }
+            r.active_time = current.active_time;
+        }
+    }
+    fn nearest(&self, seconds_ago: f64) -> Option<&Record> {
+        let t = self.records.back()?.at - seconds_ago;
+        if t < self.records.front()?.at - 1.0 {
+            return None;
+        }
+        let i = self.records.partition_point(|r| r.at < t);
+        let prior = &self.records[i.saturating_sub(1)];
+        Some(
+            self.records
+                .get(i)
+                .filter(|r| (r.at - t).abs() < (prior.at - t).abs())
+                .unwrap_or(prior),
+        )
+    }
+}
+
+struct Dial {
+    btn: gtk::Button,
+    title: gtk::Label,
+    value: gtk::Label,
+    unit: gtk::Label,
+    peak: gtk::Label,
+    fraction: Rc<Cell<f64>>,
+    animation: adw::TimedAnimation,
+}
+impl Dial {
+    fn new((r, g, b): Color) -> Self {
+        let btn = gtk::Button::builder()
+            .hexpand(true)
+            .css_classes(["dial"])
+            .build();
+        let area = gtk::DrawingArea::builder().content_height(90).build();
+        let fraction = Rc::new(Cell::new(0.0));
+        let value_draw = fraction.clone();
+        area.set_draw_func(move |_, c, w, h| {
+            let (w, h) = (w as f64, h as f64);
+            c.set_line_cap(cairo::LineCap::Round);
+            c.set_line_width(6.);
+            for (f, a) in [(1., 0.17), (value_draw.get(), 1.)] {
+                if f > 0. {
+                    c.set_source_rgba(r, g, b, a);
+                    c.arc(
+                        w / 2.,
+                        h * 0.59,
+                        (w * 0.43).min(h * 0.51),
+                        PI * 0.8,
+                        PI * (0.8 + 1.4 * f),
+                    );
+                    let _ = c.stroke();
+                }
+            }
+        });
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&area));
+        let value = make_label("—", &["title-2", "numeric"]);
+        value.set_valign(gtk::Align::Center);
+        value.set_margin_top(6);
+        overlay.add_overlay(&value);
+        let unit = make_label("", &["caption", "dim-label"]);
+        unit.set_valign(gtk::Align::End);
+        unit.set_margin_bottom(5);
+        overlay.add_overlay(&unit);
+        let col = vbox(3);
+        let title = make_label("", &["heading"]);
+        let peak = make_label("", &["caption", "dim-label", "numeric"]);
+        col.append(&title);
+        col.append(&overlay);
+        col.append(&peak);
+        btn.set_child(Some(&col));
+        let f = fraction.clone();
+        let target = adw::CallbackAnimationTarget::new(move |v| {
+            if f.replace(v) != v {
+                area.queue_draw();
+            }
+        });
+        let animation = adw::TimedAnimation::new(&btn, 0., 0., 325, target);
+        animation.set_easing(adw::Easing::EaseOutCubic);
+        Self {
+            btn,
+            title,
+            value,
+            unit,
+            peak,
+            fraction,
+            animation,
+        }
+    }
+    fn show(&self, m: &Metric, v: Option<f64>, peak: Option<f64>, active: bool) {
+        let text = m.format(v);
+        self.title.set_label(m.title);
+        self.unit.set_label(m.unit);
+        self.value.set_label(&text);
+        self.peak
+            .set_label(&format!("{}  {}", tr("峰值", "Peak"), m.format(peak)));
+        self.btn
+            .update_property(&[gtk::accessible::Property::Label(&format!(
+                "{} {text} {}",
+                m.title, m.unit
+            ))]);
+        if active {
+            self.btn.add_css_class("chosen")
+        } else {
+            self.btn.remove_css_class("chosen")
+        }
+        let target = (v.unwrap_or_default() / m.max).clamp(0., 1.);
+        let a = &self.animation;
+        if target != a.value_to() {
+            a.set_value_from(self.fraction.get());
+            a.set_value_to(target);
+            a.reset();
+            if self.btn.is_mapped() {
+                a.play()
+            } else {
+                a.skip()
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct DashboardPage {
     pub root: gtk::ScrolledWindow,
-    state: Rc<RefCell<DashboardData>>,
-    gpu_row: gtk::Box,
-    gpu_dropdown: gtk::DropDown,
-    gpu_note: gtk::Label,
-    gpu_pcis: Rc<RefCell<Vec<String>>>,
-    dials: Vec<DialCard>,
+    view: Rc<View>,
+}
+
+struct CoreRow {
+    row: gtk::Box,
+    name: gtk::Label,
+    bar: gtk::ProgressBar,
+    load: gtk::Label,
+    frequency: gtk::Label,
+    temperature: gtk::Label,
+}
+
+impl CoreRow {
+    fn new() -> Self {
+        let row = hbox(8);
+        let name = make_label("", &["caption", "numeric"]);
+        name.set_width_chars(6);
+        name.set_xalign(0.);
+        let bar = gtk::ProgressBar::builder()
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        let column = |width, align, description: &str| {
+            let label = make_label("", &["caption", "numeric"]);
+            label.set_width_chars(width);
+            label.set_xalign(align);
+            label.set_tooltip_text(Some(description));
+            label
+        };
+        let load = column(5, 0., tr("核心负载", "Core load"));
+        load.add_css_class("accent");
+        let frequency = column(8, 1., tr("核心频率", "Core frequency"));
+        let temperature = column(6, 1., tr("核心温度", "Core temperature"));
+        row.append(&name);
+        row.append(&bar);
+        row.append(&load);
+        row.append(&frequency);
+        row.append(&temperature);
+        Self {
+            row,
+            name,
+            bar,
+            load,
+            frequency,
+            temperature,
+        }
+    }
+
+    fn update(&self, core: &Value, cooling: bool, package_tjmax: Option<f64>) {
+        let id = core["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| core["id"].to_string());
+        let name = format!("{} {id}", tr("核心", "Core"));
+        if self.name.text() != name || self.row.has_css_class("core-heat") != cooling {
+            self.name.set_label(&name);
+            let metric = if cooling {
+                self.row.add_css_class("core-heat");
+                tr("温度与最高结温之比", "Temperature relative to TjMax")
+            } else {
+                self.row.remove_css_class("core-heat");
+                tr("负载", "Load")
+            };
+            let description = format!("{name} · {metric}");
+            self.bar
+                .update_property(&[gtk::accessible::Property::Label(&description)]);
+            self.bar.set_tooltip_text(Some(&description));
+            self.load.set_tooltip_text(Some(metric));
+            self.load.set_width_chars(if cooling { 6 } else { 5 });
+            self.frequency.set_width_chars(if cooling { 14 } else { 8 });
+            self.frequency.set_tooltip_text(Some(if cooling {
+                tr("距最高结温的温差", "Thermal headroom to TjMax")
+            } else {
+                tr("核心频率", "Core frequency")
+            }));
+            self.temperature.set_visible(!cooling);
+        }
+        if cooling {
+            let temperature = reading(core.get("temp"), 150.);
+            let max = reading(core.get("tjmax"), 150.)
+                .filter(|m| *m > 0.)
+                .or(package_tjmax.filter(|m| *m > 0.));
+            let fraction = percent(temperature, max);
+            self.bar.set_sensitive(fraction.is_some());
+            self.bar.set_fraction(fraction.unwrap_or_default() / 100.);
+            self.load
+                .set_label(&temperature.map_or_else(|| "—".to_owned(), |t| format!("{t:.0} °C")));
+            let headroom = max
+                .zip(temperature)
+                .map(|(m, t)| (m - t).max(0.))
+                .or_else(|| reading(core.get("dts"), 150.));
+            self.frequency.set_label(&headroom.map_or_else(
+                || "—".into(),
+                |v| format!("{} {v:.0} °C", tr("余量", "Headroom")),
+            ));
+            return;
+        }
+        let load = core["load"].as_f64().map(|n| n.clamp(0., 100.));
+        self.bar.set_sensitive(load.is_some());
+        self.bar.set_fraction(load.unwrap_or_default() / 100.);
+        self.load
+            .set_label(&load.map_or_else(|| "—".into(), |n| format!("{n:.0}%")));
+        self.frequency.set_label(
+            &core["mhz"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .map_or_else(|| "—".into(), |n| format!("{:.2} GHz", n / 1000.)),
+        );
+        self.temperature.set_label(
+            &core["temp"]
+                .as_f64()
+                .map_or_else(|| "—".into(), |n| format!("{n:.0} °C")),
+        );
+    }
+}
+
+struct View {
+    data: RefCell<History>,
+    group: Cell<usize>,
+    selected: [Cell<usize>; GROUPS],
+    groups: Vec<gtk::ToggleButton>,
+    dials: [Dial; 4],
+    period: gtk::DropDown,
+    metric: gtk::DropDown,
+    syncing: Cell<bool>,
+    gpu_bar: gtk::Box,
+    gpu_selector: gtk::Box,
+    gpu_choice: gtk::DropDown,
+    gpu_status: gtk::Label,
+    legend: gtk::Label,
+    span: gtk::Label,
     chart: gtk::DrawingArea,
-    chart_title: gtk::Label,
-    limits_lbl: gtk::Label,
-    status_lbl: gtk::Label,
+    cursor: gtk::DrawingArea,
+    pointer: Cell<Option<f64>>,
+    fan: gtk::Label,
+    core_group: adw::PreferencesGroup,
+    limit_row: gtk::Box,
+    meters: meters::Meters,
+    grid: gtk::Grid,
+    cores: RefCell<Vec<CoreRow>>,
+    reason: gtk::Label,
 }
 
 impl DashboardPage {
     pub fn new(on_reset: impl Fn() + 'static, on_limits: impl Fn() + 'static) -> Self {
-        let (root, body) = scrolled_page();
-        let state = Rc::new(RefCell::new(DashboardData::default()));
-        let gpu_pcis: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-
-        // Top controls: Segmented tabs + Reset + Limits
-        let top = hbox(10);
-        let segs = hbox(2);
-        segs.add_css_class("segments");
-        let t_sys = gtk::ToggleButton::with_label(tr("系统", "System"));
-        let t_cpu = gtk::ToggleButton::with_label(tr("处理器", "Processor"));
-        let t_pwr = gtk::ToggleButton::with_label(tr("功耗", "Power"));
-        let t_cool = gtk::ToggleButton::with_label(tr("散热", "Cooling"));
-        t_cpu.set_group(Some(&t_sys));
-        t_pwr.set_group(Some(&t_sys));
-        t_cool.set_group(Some(&t_sys));
-        t_sys.set_active(true);
-        for b in [&t_sys, &t_cpu, &t_pwr, &t_cool] {
-            segs.append(b);
-        }
-        let spacer = hbox(0);
-        spacer.set_hexpand(true);
-        let limits_btn = gtk::Button::builder()
-            .label(tr("限制原因", "Limit reasons"))
+        let main = padded_box(16, PAGE_MARGIN);
+        let root = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&main)
             .build();
-        limits_btn.add_css_class("flat");
-        let reset_btn = gtk::Button::builder()
-            .icon_name("edit-clear-all-symbolic")
-            .tooltip_text(tr("重置峰值和限制记录", "Reset peak readings and limits"))
-            .build();
-        reset_btn.add_css_class("flat");
-        top.append(&segs);
-        top.append(&spacer);
-        top.append(&limits_btn);
-        top.append(&reset_btn);
-        body.append(&top);
-
-        // Compact flat GPU selector row — shown ONLY on the "System" tab!
-        let gpu_row = hbox(8);
-        gpu_row.set_visible(false);
-        let gpu_lbl = make_label(tr("监控显卡", "Monitored GPU"), &["caption", "dim-label"]);
-        gpu_lbl.set_valign(gtk::Align::Center);
-        let gpu_dropdown = gtk::DropDown::from_strings(&[]);
-        gpu_dropdown.set_valign(gtk::Align::Center);
-        let gpu_note = make_label("", &["caption", "dim-label"]);
-        gpu_note.set_valign(gtk::Align::Center);
-        gpu_note.set_hexpand(true);
-        gpu_note.set_xalign(1.0);
-        gpu_row.append(&gpu_lbl);
-        gpu_row.append(&gpu_dropdown);
-        gpu_row.append(&gpu_note);
-        body.append(&gpu_row);
-
-        // 4 Dials row
-        let dials_row = hbox(12);
-        dials_row.set_homogeneous(true);
-        let d0 = DialCard::new(tr("CPU 负载", "CPU load"), (0.21, 0.52, 0.89));
-        let d1 = DialCard::new(tr("CPU 温度", "CPU temp"), (0.90, 0.38, 0.16));
-        let d2 = DialCard::new(tr("封装功耗", "Package power"), (0.18, 0.72, 0.48));
-        let d3 = DialCard::new(tr("GPU 状态", "GPU status"), (0.58, 0.36, 0.85));
-        for d in [&d0, &d1, &d2, &d3] {
-            dials_row.append(&d.btn);
+        let toolbar = hbox(8);
+        let (bar, groups) = segments(&[
+            tr("性能", "Performance"),
+            tr("散热", "Cooling"),
+            tr("显卡", "Graphics"),
+            tr("系统", "System"),
+        ]);
+        if corepilot_client::i18n::is_english() {
+            bar.add_css_class("overview-tabs");
         }
-        body.append(&dials_row);
+        toolbar.append(&bar);
+        toolbar.append(&spacer());
+        let period = dropdown(&[
+            tr("最近 60 秒", "Last 60 s"),
+            tr("最近 5 分钟", "Last 5 min"),
+        ]);
+        toolbar.append(&period);
+        let reset = flat_button(tr("重置峰值", "Reset peaks"));
+        reset.set_css_classes(&["flat"]);
+        reset.connect_clicked(move |_| on_reset());
+        toolbar.append(&reset);
+        main.append(&toolbar);
 
-        // Live history chart card
-        let chart_card = vbox(8);
-        chart_card.add_css_class("card");
-        chart_card.add_css_class("inset");
-        let chart_hdr = hbox(8);
-        let chart_title = make_label(
-            tr("实时曲线（CPU 负载 / 温度 / 功耗）", "Live trends (CPU load / temp / power)"),
-            &["heading"],
+        let section = vbox(6);
+        let gpu_bar = hbox(10);
+        let gpu_selector = hbox(4);
+        gpu_selector.set_valign(gtk::Align::Center);
+        gpu_selector.append(
+            &gtk::Image::builder()
+                .icon_name("video-display-symbolic")
+                .pixel_size(15)
+                .css_classes(["dim-label"])
+                .build(),
         );
-        chart_title.set_hexpand(true);
-        chart_title.set_xalign(0.0);
-        let limits_lbl = make_label("", &["caption", "dim-label"]);
-        chart_hdr.append(&chart_title);
-        chart_hdr.append(&limits_lbl);
-        chart_card.append(&chart_hdr);
+        let gpu_choice = dropdown(&[]);
+        gpu_choice.set_valign(gtk::Align::Center);
+        gpu_choice.add_css_class("flat");
+        gpu_choice.set_factory(Some(&choice_factory(true)));
+        gpu_choice.set_tooltip_text(Some(tr("选择监测的显卡", "Select a GPU to monitor")));
+        gpu_selector.append(&gpu_choice);
+        gpu_bar.append(&gpu_selector);
+        let gpu_status = make_label("", &["caption", "dim-label", "numeric"]);
+        gpu_status.set_hexpand(true);
+        gpu_status.set_ellipsize(pango::EllipsizeMode::End);
+        gpu_status.set_valign(gtk::Align::Center);
+        gpu_bar.append(&gpu_status);
+        section.append(&gpu_bar);
+        let row = hbox(10);
+        row.set_homogeneous(true);
+        let dials = COLORS.map(Dial::new);
+        for dial in &dials {
+            row.append(&dial.btn);
+        }
+        section.append(&row);
+        main.append(&section);
 
-        let chart = gtk::DrawingArea::builder()
-            .content_height(190)
-            .hexpand(true)
+        let trend = vbox(6);
+        trend.set_css_classes(&["card", "inset"]);
+        let head = hbox(8);
+        let metric = dropdown(&metrics(false).map(|m| m.title));
+        metric.add_css_class("flat");
+        head.append(&metric);
+        let legend = make_label("", &["caption", "numeric"]);
+        legend.set_xalign(0.);
+        legend.set_hexpand(true);
+        let span = make_label("", &["dim-label", "caption"]);
+        head.append(&legend);
+        head.append(&span);
+        trend.append(&head);
+        let chart = gtk::DrawingArea::builder().content_height(146).build();
+        let cursor = gtk::DrawingArea::builder().can_target(false).build();
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&chart));
+        overlay.add_overlay(&cursor);
+        trend.append(&overlay);
+        main.append(&trend);
+
+        let fan = make_label("", &["caption", "dim-label"]);
+        let group = adw::PreferencesGroup::builder()
+            .title(tr("物理核心", "Physical cores"))
+            .header_suffix(&fan)
             .build();
-        let st_chart = state.clone();
-        chart.set_draw_func(move |_area, cr, w, h| {
-            let st = st_chart.borrow();
-            draw_history_chart(cr, w as f64, h as f64, &st);
+        let grid = gtk::Grid::builder()
+            .column_homogeneous(true)
+            .column_spacing(24)
+            .row_spacing(10)
+            .css_classes(["card", "inset"])
+            .build();
+        group.add(&grid);
+        main.append(&group);
+        let row = hbox(8);
+        let reason = make_label("", &["caption"]);
+        reason.set_xalign(0.);
+        reason.set_hexpand(true);
+        reason.set_wrap(true);
+        row.append(&reason);
+        let details = flat_button(tr("限制记录", "Limit history"));
+        details.set_css_classes(&["flat"]);
+        details.connect_clicked(move |_| on_limits());
+        row.append(&details);
+        main.append(&row);
+        let meters = meters::Meters::new();
+        main.append(&meters.root);
+
+        let view = Rc::new(View {
+            data: RefCell::default(),
+            group: Cell::new(PERFORMANCE),
+            selected: std::array::from_fn(|index| Cell::new(index * 4)),
+            groups,
+            dials,
+            period,
+            metric,
+            syncing: Cell::new(false),
+            gpu_bar,
+            gpu_selector,
+            gpu_choice,
+            gpu_status,
+            legend,
+            span,
+            chart,
+            cursor,
+            pointer: Cell::new(None),
+            fan,
+            core_group: group,
+            limit_row: row,
+            meters,
+            grid,
+            cores: RefCell::default(),
+            reason,
         });
-        chart_card.append(&chart);
-        body.append(&chart_card);
-
-        let status_lbl = make_label("", &["caption", "dim-label", "numeric"]);
-        status_lbl.set_xalign(0.0);
-        body.append(&status_lbl);
-
-        let page = Self {
-            root,
-            state: state.clone(),
-            gpu_row: gpu_row.clone(),
-            gpu_dropdown: gpu_dropdown.clone(),
-            gpu_note,
-            gpu_pcis: gpu_pcis.clone(),
-            dials: vec![d0, d1, d2, d3],
-            chart: chart.clone(),
-            chart_title,
-            limits_lbl,
-            status_lbl,
-        };
-
-        reset_btn.connect_clicked(move |_| on_reset());
-        limits_btn.connect_clicked(move |_| on_limits());
-
-        for (idx, btn) in [t_sys, t_cpu, t_pwr, t_cool].into_iter().enumerate() {
-            let p = page.clone();
-            btn.connect_toggled(move |b| {
-                if b.is_active() {
-                    p.state.borrow_mut().tab = idx;
-                    p.update_gpu_row_visibility();
-                    p.refresh_visuals(None, None);
+        view.connect();
+        view.refresh();
+        let weak = Rc::downgrade(&view);
+        root.connect_map(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.refresh()
+            }
+        });
+        Self { root, view }
+    }
+    pub fn reset(&self) {
+        self.view.data.borrow_mut().reset();
+        self.view.refresh();
+    }
+    pub fn feed(&self, sample: &Object, dev: &Object, settings: &Object, usage: Option<&Value>) {
+        let v = &self.view;
+        let mut data = v.data.borrow_mut();
+        data.sources.usage = usage.cloned().unwrap_or_default();
+        if data.sources.update(dev, settings) {
+            data.change_gpu();
+        }
+        data.push(sample);
+        drop(data);
+        if self.root.is_mapped() {
+            v.refresh();
+        }
+    }
+}
+impl View {
+    fn key(&self) -> usize {
+        self.selected[self.group.get()].get()
+    }
+    fn duration(&self) -> f64 {
+        if self.period.selected() == 1 {
+            300.
+        } else {
+            60.
+        }
+    }
+    fn choose(&self, key: usize) {
+        if key >= N_METRICS || key == self.key() {
+            return;
+        }
+        let group = key / 4;
+        self.selected[group].set(key);
+        self.group.set(group);
+        self.groups[group].set_active(true);
+        self.refresh();
+    }
+    fn connect(self: &Rc<Self>) {
+        for (i, b) in self.groups.iter().enumerate() {
+            let weak = Rc::downgrade(self);
+            b.connect_toggled(move |b| {
+                if b.is_active()
+                    && let Some(v) = weak.upgrade()
+                    && v.group.replace(i) != i
+                {
+                    v.refresh()
                 }
             });
         }
-
-        let p_dd = page.clone();
-        gpu_dropdown.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            let pci = p_dd.gpu_pcis.borrow().get(idx).cloned();
-            if let Some(pci) = pci {
-                p_dd.state.borrow_mut().selected_gpu_pci = pci;
-                p_dd.refresh_visuals(None, None);
+        for (i, d) in self.dials.iter().enumerate() {
+            let weak = Rc::downgrade(self);
+            d.btn.connect_clicked(move |_| {
+                if let Some(v) = weak.upgrade() {
+                    v.choose(v.group.get() * 4 + i)
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.metric.connect_selected_notify(move |dd| {
+            if let Some(v) = weak.upgrade()
+                && !v.syncing.get()
+            {
+                v.choose(dd.selected() as usize)
             }
         });
-
-        page
+        let weak = Rc::downgrade(self);
+        self.gpu_choice.connect_selected_notify(move |dd| {
+            let Some(v) = weak.upgrade() else { return };
+            if v.syncing.get() {
+                return;
+            }
+            let mut data = v.data.borrow_mut();
+            let i = dd.selected() as usize;
+            let Some(g) = data.sources.gpus.get(i) else {
+                return;
+            };
+            let key = gpu_key(g, i);
+            if data.sources.selected.as_ref() != Some(&key) {
+                data.sources.selected = Some(key);
+                data.change_gpu();
+                drop(data);
+                v.refresh();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.period.connect_selected_notify(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.refresh()
+            }
+        });
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, _| {
+            if let Some(v) = weak.upgrade() {
+                v.hover(Some(x))
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.hover(None)
+            }
+        });
+        self.chart.add_controller(motion);
+        let weak = Rc::downgrade(self);
+        self.chart.set_draw_func(move |a, c, w, h| {
+            if let Some(v) = weak.upgrade() {
+                v.draw(c, w as f64, h as f64, a.color())
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.cursor.set_draw_func(move |_, c, _, h| {
+            if let Some(v) = weak.upgrade()
+                && let Some(x) = v.pointer.get()
+                && !v.data.borrow().records.is_empty()
+            {
+                let (r, g, b) = COLORS[v.key() % 4];
+                c.set_line_width(1.);
+                c.set_source_rgba(r, g, b, 0.6);
+                c.move_to(x, 0.);
+                c.line_to(x, h as f64 - 20.);
+                let _ = c.stroke();
+            }
+        });
     }
 
-    fn current_tab(&self) -> Tab {
-        match self.state.borrow().tab {
-            1 => Tab::Cpu,
-            2 => Tab::Power,
-            3 => Tab::Cooling,
-            _ => Tab::System,
-        }
-    }
-
-    fn update_gpu_row_visibility(&self) {
-        let count = self.gpu_pcis.borrow().len();
-        self.gpu_row.set_visible(self.current_tab() == Tab::System && count > 1);
-    }
-
-    pub fn reset(&self) {
-        let mut st = self.state.borrow_mut();
-        st.cpu_load.clear();
-        st.cpu_temp.clear();
-        st.cpu_mhz.clear();
-        st.pkg_watts.clear();
-        st.gpu_load.clear();
-        st.gpu_temp.clear();
-        st.peak_cpu_temp = 0.0;
-        st.peak_cpu_watts = 0.0;
-        st.peak_cpu_mhz = 0.0;
-        st.peak_gpu_temp = 0.0;
-        st.peak_gpu_watts = 0.0;
-        st.peak_fan_rpm = 0.0;
-        drop(st);
-        self.chart.queue_draw();
-    }
-
-    pub fn feed(&self, sample: &Map<String, Value>, devices: &Map<String, Value>) {
-        let load = sample.get("load").and_then(Value::as_f64);
-        let temp = sample.get("temp").and_then(Value::as_f64);
-        let mhz = sample.get("mhz").and_then(Value::as_f64);
-        let watts = sample.get("watts").and_then(Value::as_f64);
-
-        let gpus: Vec<Map<String, Value>> = devices
-            .get("gpus")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
-            .unwrap_or_default();
-
-        // Sync GPU dropdown items if PCI list changed
-        let new_pcis: Vec<String> = gpus
-            .iter()
-            .filter_map(|g| g.get("pci").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        if *self.gpu_pcis.borrow() != new_pcis && !new_pcis.is_empty() {
-            let names: Vec<String> = gpus
-                .iter()
-                .map(|g| {
-                    let name = g.get("name").and_then(Value::as_str).unwrap_or("GPU");
-                    let state = g.get("state").and_then(Value::as_str).unwrap_or("");
-                    if state == "suspended" {
-                        format!("{name} ({})", tr("休眠", "Asleep"))
-                    } else {
-                        name.to_string()
-                    }
-                })
-                .collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            self.gpu_dropdown.set_model(Some(&gtk::StringList::new(&refs)));
-            *self.gpu_pcis.borrow_mut() = new_pcis.clone();
-            let cur = self.state.borrow().selected_gpu_pci.clone();
-            if let Some(pos) = new_pcis.iter().position(|p| p == &cur) {
-                self.gpu_dropdown.set_selected(pos as u32);
-            } else {
-                self.state.borrow_mut().selected_gpu_pci = new_pcis[0].clone();
-                self.gpu_dropdown.set_selected(0);
-            }
-            self.update_gpu_row_visibility();
-        }
-
-        {
-            let mut st = self.state.borrow_mut();
-            st.gpus = gpus;
-            if let Some(v) = load {
-                push_bounded(&mut st.cpu_load, v);
-            }
-            if let Some(v) = temp {
-                push_bounded(&mut st.cpu_temp, v);
-                if v > st.peak_cpu_temp { st.peak_cpu_temp = v; }
-            }
-            if let Some(v) = mhz {
-                push_bounded(&mut st.cpu_mhz, v);
-                if v > st.peak_cpu_mhz { st.peak_cpu_mhz = v; }
-            }
-            if let Some(v) = watts {
-                push_bounded(&mut st.pkg_watts, v);
-                if v > st.peak_cpu_watts { st.peak_cpu_watts = v; }
-            }
-            let sel_pci = st.selected_gpu_pci.clone();
-            if let Some(g) = st.gpus.iter().find(|g| g.get("pci").and_then(Value::as_str) == Some(sel_pci.as_str())).or_else(|| st.gpus.first()).cloned() {
-                let gl = g.get("load").or_else(|| g.get("active_pct")).and_then(Value::as_f64);
-                let gt = g.get("temp").and_then(Value::as_f64);
-                let gw = g.get("watts").and_then(Value::as_f64);
-                if let Some(v) = gl { push_bounded(&mut st.gpu_load, v); }
-                if let Some(v) = gt {
-                    push_bounded(&mut st.gpu_temp, v);
-                    if v > st.peak_gpu_temp { st.peak_gpu_temp = v; }
-                }
-                if let Some(v) = gw && v > st.peak_gpu_watts {
-                    st.peak_gpu_watts = v;
-                }
-            }
-            if let Some(fans) = devices.get("fans").and_then(Value::as_array) {
-                for f in fans {
-                    if let Some(rpm) = f.get("rpm").and_then(Value::as_f64)
-                        && rpm > st.peak_fan_rpm
-                    {
-                        st.peak_fan_rpm = rpm;
-                    }
-                }
-            }
-        }
-
-        self.refresh_visuals(Some(sample), Some(devices));
-    }
-
-    fn refresh_visuals(&self, sample: Option<&Map<String, Value>>, devices: Option<&Map<String, Value>>) {
-        let st = self.state.borrow();
-        let cpu_load = st.cpu_load.back().copied();
-        let cpu_temp = st.cpu_temp.back().copied();
-        let cpu_mhz = st.cpu_mhz.back().copied();
-        let pkg_w = st.pkg_watts.back().copied();
-        let sel_gpu = st
+    fn gpu_row(&self, src: &Sources) {
+        let names: Vec<_> = src
             .gpus
             .iter()
-            .find(|g| g.get("pci").and_then(Value::as_str) == Some(st.selected_gpu_pci.as_str()))
-            .or_else(|| st.gpus.first());
-
-        if let Some(g) = sel_gpu {
-            if g.get("load").is_none() && g.get("active_pct").is_some() {
-                self.gpu_note.set_text(tr(
-                    "核显活跃比例按 RC6 休眠时间推算",
-                    "iGPU active ratio derived from RC6 residency",
-                ));
-            } else if g.get("state").and_then(Value::as_str) == Some("suspended") {
-                self.gpu_note.set_text(tr("独显当前处于运行时休眠（D3）", "dGPU is suspended (D3)"));
-            } else {
-                self.gpu_note.set_text("");
-            }
+            .enumerate()
+            .map(|(i, g)| {
+                g["name"]
+                    .as_str()
+                    .filter(|x| !x.is_empty())
+                    .or(g["vendor"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("GPU {i}"))
+            })
+            .collect();
+        let model = self
+            .gpu_choice
+            .model()
+            .and_downcast::<gtk::StringList>()
+            .unwrap();
+        if model.n_items() as usize != names.len()
+            || names
+                .iter()
+                .enumerate()
+                .any(|(i, s)| model.string(i as u32).as_deref() != Some(s))
+        {
+            model.splice(
+                0,
+                model.n_items(),
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
         }
-
-        match self.current_tab() {
-            Tab::System => {
-                self.chart_title.set_text(tr(
-                    "实时曲线（蓝：CPU 负载 % · 橙：CPU 温度 °C · 紫：GPU 负载 %）",
-                    "Live trends (Blue: CPU load % · Orange: CPU temp °C · Purple: GPU load %)",
-                ));
-                self.dials[0].set(
-                    Some(tr("CPU 负载", "CPU load")),
-                    cpu_load.unwrap_or(0.0) / 100.0,
-                    format!("{}%", fmt_opt(cpu_load, 0)),
-                    format!("{} MHz", fmt_opt(cpu_mhz, 0)),
-                );
-                self.dials[1].set(
-                    Some(tr("CPU 温度", "CPU temp")),
-                    cpu_temp.unwrap_or(0.0) / 100.0,
-                    format!("{} °C", fmt_opt(cpu_temp, 0)),
-                    format!("{} {:.0} °C", tr("峰值", "Peak"), st.peak_cpu_temp),
-                );
-                self.dials[2].set(
-                    Some(tr("封装功耗", "Package power")),
-                    pkg_w.unwrap_or(0.0) / 110.0,
-                    format!("{} W", fmt_opt(pkg_w, 1)),
-                    format!("{} {:.1} W", tr("峰值", "Peak"), st.peak_cpu_watts),
-                );
-                let g_val = sel_gpu.and_then(|g| g.get("load").or_else(|| g.get("active_pct")).and_then(Value::as_f64));
-                let g_temp = sel_gpu.and_then(|g| g.get("temp").and_then(Value::as_f64));
-                let g_title = if sel_gpu.is_some_and(|g| g.get("load").is_none() && g.get("active_pct").is_some()) {
-                    tr("核显活跃", "iGPU active")
-                } else {
-                    tr("显卡负载", "GPU load")
-                };
-                self.dials[3].set(
-                    Some(g_title),
-                    g_val.unwrap_or(0.0) / 100.0,
-                    if sel_gpu.and_then(|g| g.get("state").and_then(Value::as_str)) == Some("suspended") {
-                        tr("休眠", "Asleep").into()
-                    } else {
-                        format!("{}%", fmt_opt(g_val, 0))
-                    },
-                    g_temp.map(|t| format!("{t:.0} °C")).unwrap_or_else(|| "—".into()),
-                );
-            }
-            Tab::Cpu => {
-                self.chart_title.set_text(tr("处理器频率与负载曲线", "Processor frequency and load"));
-                self.dials[0].set(
-                    Some(tr("平均频率", "Avg clock")),
-                    cpu_mhz.unwrap_or(0.0) / 4800.0,
-                    format!("{} MHz", fmt_opt(cpu_mhz, 0)),
-                    format!("{} {:.0} MHz", tr("峰值", "Peak"), st.peak_cpu_mhz),
-                );
-                self.dials[1].set(
-                    Some(tr("核心负载", "CPU load")),
-                    cpu_load.unwrap_or(0.0) / 100.0,
-                    format!("{}%", fmt_opt(cpu_load, 1)),
-                    String::new(),
-                );
-                let vid = sample.and_then(|s| s.get("vid").and_then(Value::as_f64));
-                let mult = sample.and_then(|s| s.get("multiplier").and_then(Value::as_f64));
-                self.dials[2].set(
-                    Some(tr("核心 VID", "Core VID")),
-                    vid.unwrap_or(0.0) / 1.5,
-                    format!("{} V", fmt_opt(vid, 3)),
-                    String::new(),
-                );
-                self.dials[3].set(
-                    Some(tr("当前倍频", "Multiplier")),
-                    mult.unwrap_or(0.0) / 50.0,
-                    format!("{}×", fmt_opt(mult, 1)),
-                    String::new(),
-                );
-            }
-            Tab::Power => {
-                self.chart_title.set_text(tr("处理器与平台功耗曲线", "Processor and platform power"));
-                let pwr = sample.and_then(|s| s.get("power").and_then(Value::as_object));
-                let core_w = pwr.and_then(|p| p.get("core").and_then(Value::as_f64));
-                let uncore_w = pwr.and_then(|p| p.get("uncore").and_then(Value::as_f64));
-                let psys_w = pwr.and_then(|p| p.get("psys").and_then(Value::as_f64));
-                self.dials[0].set(Some("Package"), pkg_w.unwrap_or(0.0) / 110.0, format!("{} W", fmt_opt(pkg_w, 1)), format!("{} {:.1} W", tr("峰值", "Peak"), st.peak_cpu_watts));
-                self.dials[1].set(Some("IA Cores"), core_w.unwrap_or(0.0) / 100.0, format!("{} W", fmt_opt(core_w, 1)), String::new());
-                self.dials[2].set(Some("Uncore / GT"), uncore_w.unwrap_or(0.0) / 40.0, format!("{} W", fmt_opt(uncore_w, 1)), String::new());
-                self.dials[3].set(Some("Platform (PSys)"), psys_w.unwrap_or(0.0) / 200.0, format!("{} W", fmt_opt(psys_w, 1)), String::new());
-            }
-            Tab::Cooling => {
-                self.chart_title.set_text(tr("温度与散热曲线", "Temperature and cooling trends"));
-                let fans = devices.and_then(|d| d.get("fans").and_then(Value::as_array));
-                let f0 = fans.and_then(|a| a.first()).and_then(|f| f.get("rpm").and_then(Value::as_f64));
-                let f1 = fans.and_then(|a| a.get(1)).and_then(|f| f.get("rpm").and_then(Value::as_f64));
-                let gt = sel_gpu.and_then(|g| g.get("temp").and_then(Value::as_f64));
-                self.dials[0].set(Some(tr("CPU 温度", "CPU temp")), cpu_temp.unwrap_or(0.0) / 100.0, format!("{} °C", fmt_opt(cpu_temp, 0)), format!("{} {:.0} °C", tr("峰值", "Peak"), st.peak_cpu_temp));
-                self.dials[1].set(Some(tr("GPU 温度", "GPU temp")), gt.unwrap_or(0.0) / 95.0, format!("{} °C", fmt_opt(gt, 0)), format!("{} {:.0} °C", tr("峰值", "Peak"), st.peak_gpu_temp));
-                self.dials[2].set(Some(tr("CPU 风扇", "CPU fan")), f0.unwrap_or(0.0) / 5500.0, format!("{} RPM", fmt_opt(f0, 0)), String::new());
-                self.dials[3].set(Some(tr("GPU 风扇", "GPU fan")), f1.unwrap_or(0.0) / 5500.0, format!("{} RPM", fmt_opt(f1, 0)), String::new());
-            }
+        if let Some(i) = src
+            .gpus
+            .iter()
+            .enumerate()
+            .position(|(i, g)| src.selected.as_deref() == Some(&gpu_key(g, i)))
+        {
+            self.gpu_choice.set_selected(i as u32);
         }
-
-        if let Some(s) = sample {
-            if let Some(lims) = s.get("limits").and_then(Value::as_array) {
-                let active: Vec<&str> = lims.iter().filter_map(Value::as_str).collect();
-                if active.is_empty() {
-                    self.limits_lbl.set_text(tr("无活动限制", "No active limits"));
+        let multi = names.len() > 1;
+        let text = match self.group.get() {
+            GRAPHICS => {
+                let gpu = src.gpu();
+                if asleep(gpu) {
+                    tr("显卡已休眠", "GPU suspended").to_owned()
                 } else {
-                    self.limits_lbl.set_text(&format!("{} {}", tr("限制：", "Limits: "), active.join(" · ")));
+                    gpu["pstate"].as_str().unwrap_or("").to_owned()
                 }
             }
-            let model = s.get("model").and_then(Value::as_str).unwrap_or("");
-            let ac = s.get("ac").and_then(Value::as_bool);
-            let bat = s.get("battery").and_then(Value::as_f64);
-            let ac_txt = match ac {
-                Some(true) => tr("交流电源", "AC Power"),
-                Some(false) => tr("电池供电", "Battery"),
-                None => "—",
-            };
-            self.status_lbl.set_text(&format!(
-                "{model}  ·  {ac_txt}  ·  {} {}%",
-                tr("电量", "Battery"),
-                fmt_opt(bat, 0)
-            ));
+            COOLING => src.status(),
+            _ => String::new(),
+        };
+        self.gpu_status.set_label(&text);
+        self.gpu_status.set_visible(!text.is_empty());
+        self.gpu_status.set_xalign(1.);
+        self.gpu_choice.set_sensitive(multi);
+        self.gpu_selector.set_visible(!names.is_empty());
+        self.gpu_bar.set_visible(match self.group.get() {
+            GRAPHICS => !names.is_empty(),
+            COOLING => multi,
+            _ => false,
+        });
+    }
+
+    fn refresh(&self) {
+        let data = self.data.borrow();
+        let s = &data.latest;
+        let rec = data.records.back();
+        let key = self.key();
+        let active = rec.is_some_and(|r| r.active_time);
+        let m = metrics(active);
+        self.syncing.set(true);
+        self.gpu_row(&data.sources);
+        for (i, d) in self.dials.iter().enumerate() {
+            let k = self.group.get() * 4 + i;
+            d.show(
+                &m[k],
+                rec.and_then(|r| r.values[k]),
+                data.peaks[k],
+                key == k,
+            );
         }
-
-        drop(st);
+        self.dials[0].btn.set_tooltip_text(match self.group.get() {
+            0 if s.get("precise") == Some(&Value::Bool(true)) => {
+                Some(tr("忙碌时的平均频率", "Average frequency while active"))
+            }
+            0 => Some(tr("系统频率估算值", "Estimated CPU frequency")),
+            GRAPHICS if active => Some(tr(
+                "根据显卡未进入 RC6 休眠的时间计算",
+                "Time the GPU spent outside RC6 sleep",
+            )),
+            SYSTEM => Some(tr(
+                "内存用量按总量减去可用内存计算",
+                "Used memory is total minus available memory",
+            )),
+            _ => None,
+        });
+        let list = self
+            .metric
+            .model()
+            .and_downcast::<gtk::StringList>()
+            .unwrap();
+        if list.string(8).as_deref() != Some(m[8].title) {
+            list.splice(8, 1, &[m[8].title]);
+        }
+        self.metric.set_selected(key as u32);
+        self.syncing.set(false);
+        let metric = &m[key];
+        self.span.set_label(&format!(
+            "{} {:.0} {}",
+            tr("量程", "Scale"),
+            metric.max / metric.scale,
+            metric.unit
+        ));
+        self.hover(self.pointer.get());
         self.chart.queue_draw();
-    }
-}
-
-fn push_bounded(q: &mut VecDeque<f64>, val: f64) {
-    if q.len() >= HISTORY_LEN {
-        q.pop_front();
-    }
-    q.push_back(val);
-}
-
-fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &DashboardData) {
-    let pad = 10.0;
-    let cw = (w - pad * 2.0).max(10.0);
-    let ch = (h - pad * 2.0).max(10.0);
-
-    // Subtle horizontal grid lines
-    cr.set_line_width(1.0);
-    cr.set_source_rgba(0.5, 0.5, 0.55, 0.16);
-    for i in 0..=4 {
-        let y = pad + ch * (i as f64) / 4.0;
-        cr.move_to(pad, y);
-        cr.line_to(pad + cw, y);
-        let _ = cr.stroke();
-    }
-
-    let draw_series = |data: &VecDeque<f64>, max_val: f64, rgb: (f64, f64, f64)| {
-        if data.len() < 2 {
+        let group = self.group.get();
+        let show_cores = matches!(group, PERFORMANCE | COOLING);
+        self.core_group.set_visible(show_cores);
+        self.limit_row.set_visible(show_cores);
+        self.meters.root.set_visible(!show_cores);
+        if !show_cores {
+            self.meters.update(group, &data);
             return;
         }
-        cr.set_line_width(2.0);
-        cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 0.90);
-        let step = cw / ((HISTORY_LEN - 1) as f64);
-        let offset = (HISTORY_LEN - data.len()) as f64;
-        for (i, &v) in data.iter().enumerate() {
-            let x = pad + (offset + i as f64) * step;
-            let frac = (v / max_val).clamp(0.0, 1.0);
-            let y = pad + ch * (1.0 - frac);
-            if i == 0 {
-                cr.move_to(x, y);
+        let cooling = group == COOLING;
+        if cooling {
+            self.core_group
+                .set_title(tr("核心温度", "Core temperatures"));
+            let cpu = data.sources.fan_speed(0, reading(s.get("fan"), f64::MAX)).0;
+            let gpu = data.sources.fan_speed(1, None).0;
+            self.fan.set_label(&format!(
+                "CPU  {} RPM   ·   GPU  {} RPM",
+                fmt_opt(cpu, 0),
+                fmt_opt(gpu, 0)
+            ));
+        } else {
+            self.core_group.set_title(tr("物理核心", "Physical cores"));
+            self.fan.set_label(&format!(
+                "{}  {} RPM",
+                tr("风扇", "Fan"),
+                fmt_opt(s.get("fan").and_then(Value::as_f64), 0)
+            ));
+        }
+        let cores = s
+            .get("cores")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut rows = self.cores.borrow_mut();
+        while rows.len() > cores.len() {
+            self.grid.remove(&rows.pop().unwrap().row);
+        }
+        for (i, core) in cores.iter().enumerate() {
+            if i == rows.len() {
+                let item = CoreRow::new();
+                self.grid
+                    .attach(&item.row, (i % 2) as i32, (i / 2) as i32, 1, 1);
+                rows.push(item);
+            }
+            rows[i].update(core, cooling, reading(s.get("tjmax"), 150.));
+        }
+        let mut limits = s
+            .get("limits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(limit_name)
+            .collect::<Vec<_>>()
+            .join(tr("、", ", "));
+        if limits.is_empty() {
+            limits = if s.get("limits_available").and_then(Value::as_bool) == Some(true) {
+                tr("无", "None")
             } else {
-                cr.line_to(x, y);
+                tr("暂无数据", "No data")
+            }
+            .into();
+        }
+        self.reason
+            .set_label(&format!("{}    {limits}", tr("当前限制", "Active limits")));
+        let tip = data
+            .limits
+            .iter()
+            .map(|(k, t)| format!("{}   {t}", limit_name(k)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.reason
+            .set_tooltip_text((!tip.is_empty()).then_some(&tip));
+    }
+    fn hover(&self, x: Option<f64>) {
+        self.pointer.set(x);
+        self.cursor.queue_draw();
+        let data = self.data.borrow();
+        let text = x
+            .and_then(|x| {
+                data.nearest(self.duration() * (1. - x / (self.chart.width() - 4).max(1) as f64))
+            })
+            .map(|r| {
+                let key = self.key();
+                let m = &metrics(r.active_time)[key];
+                format!("{}   {} {}", r.time, m.format(r.values[key]), m.unit)
+            })
+            .unwrap_or_default();
+        self.legend.set_label(&text);
+    }
+    fn draw(&self, c: &cairo::Context, w: f64, h: f64, fg: gtk::gdk::RGBA) {
+        let key = self.key();
+        let seconds = self.duration();
+        let max = metrics(false)[key].max;
+        let (r, g, b) = COLORS[key % 4];
+        let (fr, fg, fb) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
+        c.set_line_width(1.);
+        c.set_font_size(11.);
+        c.set_source_rgba(fr, fg, fb, 0.10);
+        for i in 0..5 {
+            let y = (h - 20.) * i as f64 / 4. + 0.5;
+            c.move_to(0., y);
+            c.line_to(w, y);
+        }
+        for i in 0..7 {
+            let x = (w - 1.) * i as f64 / 6. + 0.5;
+            c.move_to(x, 0.);
+            c.line_to(x, h - 20.);
+        }
+        let _ = c.stroke();
+        c.set_source_rgba(fr, fg, fb, 0.65);
+        for i in 0..7 {
+            let x = (w - 1.) * i as f64 / 6. + 0.5;
+            let t = format!("{:.0}s", seconds * (6 - i) as f64 / 6.);
+            if let Ok(ext) = c.text_extents(&t) {
+                c.move_to((w - ext.width() - 1.).min(x - 11.).max(0.), h - 3.);
+                let _ = c.show_text(&t);
             }
         }
-        let _ = cr.stroke();
-    };
+        let data = self.data.borrow();
+        let Some(now) = data.records.back().map(|rec| rec.at) else {
+            return;
+        };
+        let fill = cairo::LinearGradient::new(0., 0., 0., h);
+        fill.add_color_stop_rgba(0., r, g, b, 0.42);
+        fill.add_color_stop_rgba(1., r, g, b, 0.05);
+        let finish = |start: f64, (x, y): (f64, f64)| {
+            c.set_source_rgb(r, g, b);
+            c.set_line_width(2.);
+            let _ = c.stroke_preserve();
+            c.line_to(x, h - 20.);
+            c.line_to(start, h - 20.);
+            c.close_path();
+            let _ = c.set_source(&fill);
+            let _ = c.fill();
+            c.arc(x, y, 3., 0., TAU);
+            c.set_source_rgb(r, g, b);
+            let _ = c.fill();
+        };
+        let mut start = None;
+        let mut last = (0., 0.);
+        let first = data.records.partition_point(|r| r.at < now - seconds);
+        for rec in data.records.range(first..) {
+            if let Some(value) = rec.values[key] {
+                let x = 1. + (1. - (now - rec.at) / seconds) * (w - 4.);
+                let y = 3. + (h - 26.) * (1. - (value / max).min(1.));
+                if start.is_none() {
+                    start = Some(x);
+                    c.new_path();
+                    c.move_to(x, y);
+                } else {
+                    c.line_to(x, y);
+                }
+                last = (x, y);
+            } else if let Some(x) = start.take() {
+                finish(x, last);
+            }
+        }
+        if let Some(x) = start {
+            finish(x, last);
+        }
+    }
+}
 
-    match st.tab {
-        1 => {
-            draw_series(&st.cpu_mhz, 4800.0, (0.21, 0.52, 0.89));
-            draw_series(&st.cpu_load, 100.0, (0.18, 0.72, 0.48));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn core_readings_place_load_next_to_the_bar() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let row = CoreRow::new();
+            row.update(
+                &json!({"id":0,"load":7.0,"mhz":3780,"temp":39}),
+                false,
+                None,
+            );
+            assert_eq!(row.bar.next_sibling().unwrap(), row.load);
+            assert_eq!(row.load.next_sibling().unwrap(), row.frequency);
+            assert_eq!(row.frequency.next_sibling().unwrap(), row.temperature);
+            assert_eq!(row.load.text(), "7%");
+            assert_eq!(row.bar.fraction(), 0.07);
+            assert_eq!(row.frequency.text(), "3.78 GHz");
+            assert_eq!(row.temperature.text(), "39 °C");
+            row.update(
+                &json!({"id":0,"load":100.0,"mhz":4100,"temp":100}),
+                false,
+                None,
+            );
+            assert_eq!(row.load.text(), "100%");
+            assert_eq!(row.bar.fraction(), 1.0);
+            row.update(&json!({"id":0,"temp":72,"tjmax":90}), true, Some(100.));
+            assert_eq!(row.load.text(), "72 °C");
+            assert_eq!(row.bar.fraction(), 0.8);
+            assert!(row.frequency.text().ends_with("18 °C"));
+            assert!(!row.temperature.is_visible());
+            row.update(&json!({"id":0,"temp":60}), true, None);
+            assert_eq!(row.load.text(), "60 °C");
+            assert!(!row.bar.is_sensitive());
+            assert_eq!(row.frequency.text(), "—");
+            row.update(
+                &json!({"id":0,"load":null,"mhz":0,"temp":null}),
+                false,
+                None,
+            );
+            assert_eq!(row.bar.fraction(), 0.);
+            assert_eq!(row.load.text(), "—");
+            assert_eq!(row.frequency.text(), "—");
+            assert_eq!(row.temperature.text(), "—");
+            assert!(row.temperature.is_visible());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn tab_switches_keep_the_selected_metric_and_show_matching_bars() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let page = DashboardPage::new(|| {}, || {});
+            let sample = json!({"monotonic":1,"tjmax":100,
+                "cores":[{"id":0,"temp":60,"load":12}],"battery":100});
+            let dev = json!({"battery":{"percent":82},
+                "gpus":[{"pci":"a","vendor":"Intel","active_pct":37},
+                        {"pci":"b","vendor":"NVIDIA","load":23,"watts":40,"power_limit_enforced":80}]});
+            let usage =
+                json!({"used":3,"total":4,"swap":0,"swap_used":0,"root_used":6,"root_total":5});
+            page.feed(
+                sample.as_object().unwrap(),
+                dev.as_object().unwrap(),
+                &Object::new(),
+                Some(&usage),
+            );
+            let view = &page.view;
+            view.choose(3);
+            assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.12);
+            view.groups[COOLING].set_active(true);
+            assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.60);
+            assert!(!view.meters.root.is_visible());
+            view.groups[GRAPHICS].set_active(true);
+            assert_eq!(view.key(), 8);
+            assert!(view.gpu_bar.is_visible());
+            assert!(!view.core_group.is_visible());
+            assert!(view.meters.root.is_visible());
+            view.gpu_choice.set_selected(0);
+            assert_eq!(
+                view.data.borrow().records.back().unwrap().values[8],
+                Some(37.)
+            );
+            view.choose(12);
+            assert!(!view.gpu_bar.is_visible());
+            let values = view.data.borrow().records.back().unwrap().values;
+            assert_eq!(values[12..], [Some(75.), None, None, Some(82.)]);
+            view.groups[PERFORMANCE].set_active(true);
+            assert_eq!(view.key(), 3);
+            assert!(view.core_group.is_visible());
+            assert_eq!(view.cores.borrow()[0].bar.fraction(), 0.12);
+        });
+    }
+
+    #[test]
+    fn devices_and_history() {
+        let mut data = History::default();
+        let dev = json!({"fans":[{"name":"cpu fan","rpm":300},{"name":"CPU_FAN","source":"alienware_wmi","rpm":2200,"max_rpm":4400},{"name":"GPU fan","rpm":3525}],
+            "gpus":[{"vendor":"Intel","pci":"a","active_pct":32},{"vendor":"NVIDIA","pci":"b","load":24,"mhz":1650,"watts":19.7,"temp":52,"memory_used":768,"memory_total":6144}]});
+        data.sources.update(
+            dev.as_object().unwrap(),
+            json!({"dell_fan_gpu_max":4700}).as_object().unwrap(),
+        );
+        data.sources.usage =
+            json!({"used":3,"total":4, "swap_used":1,"swap":5, "root_used":2,"root_total":4});
+        for t in [0, 2, 9] {
+            data.push(json!({"monotonic":t,"temp":64,"mhz":3300-t,"load":20,"watts":25,"battery":78,"limits":["PL1"]}).as_object().unwrap());
         }
-        2 => {
-            draw_series(&st.pkg_watts, 115.0, (0.18, 0.72, 0.48));
-            draw_series(&st.cpu_temp, 100.0, (0.90, 0.38, 0.16));
-        }
-        3 => {
-            draw_series(&st.cpu_temp, 100.0, (0.90, 0.38, 0.16));
-            draw_series(&st.gpu_temp, 100.0, (0.58, 0.36, 0.85));
-        }
-        _ => {
-            draw_series(&st.cpu_load, 100.0, (0.21, 0.52, 0.89));
-            draw_series(&st.cpu_temp, 100.0, (0.90, 0.38, 0.16));
-            draw_series(&st.gpu_load, 100.0, (0.58, 0.36, 0.85));
-        }
+        let values = data.records[0].values;
+        assert_eq!(
+            values,
+            [
+                3300., 64., 25., 20., 64., 50., 52., 75., 24., 19.7, 12.5, 1650., 75., 20., 50.,
+                78.
+            ]
+            .map(Some)
+        );
+        assert_eq!(data.nearest(6.9).unwrap().at, 2.);
+        assert!(data.nearest(20.).is_none());
+        data.sources.selected = Some("a".into());
+        data.change_gpu();
+        assert_eq!(data.records[0].values[8], None);
+        assert_eq!(data.records[0].values[11], None);
+        assert_eq!(data.records[0].values[12], Some(75.));
+        assert_eq!(data.peaks[12], Some(75.));
+        assert_eq!(data.records[0].values[0], Some(3300.));
+        assert!(data.records[2].active_time);
+        assert_eq!(data.peaks[8], Some(32.));
+        assert_eq!(data.peaks[7], None);
+        data.sources.gpus[0]["state"] = json!("suspended");
+        data.push(json!({"monotonic":10,"mhz":2222}).as_object().unwrap());
+        assert_eq!(data.records[3].values[8], None);
+        assert_eq!(data.peaks[8], Some(32.));
+        data.reset();
+        assert_eq!(data.peaks[8], None);
+        assert!(data.limits.is_empty());
+        assert_eq!(data.peaks[0], Some(2222.));
+        assert_eq!(data.records.len(), 4);
+        assert_eq!(percent(Some(0.), Some(0.)), None);
+        assert_eq!(percent(Some(900.), Some(50.)), Some(100.));
     }
 }
