@@ -329,7 +329,7 @@ pub fn inspect_image(data: &[u8]) -> Result<Value, String> {
     verify(&data[off..off + LENGTH])
 }
 
-fn snapshot(data: &Map<String, Value>) -> Result<Value, String> {
+pub fn snapshot(data: &Map<String, Value>) -> Result<Value, String> {
     let info = data.get("fw_info").and_then(Value::as_object);
     let get_s = |k: &str| info.and_then(|i| i.get(k)).and_then(Value::as_str);
     check(

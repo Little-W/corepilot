@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Threaded Unix socket JSON-lines bridge to corepilot-service + background peripherals/inventory.
+
+use crate::i18n::tr;
+use crate::inventory::{Inventory, merge_report};
+use crate::service_text::{localize_reply, message};
+use corepilot_hw::peripherals::Peripherals;
+use corepilot_hw::telemetry::Telemetry;
+use corepilot_protocol::{MAX_LINE_BYTES, PROTOCOL_VERSION, SOCKET_PATH};
+use serde_json::{Map, Value, json};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    Message(Map<String, Value>),
+    Disconnected(String),
+    Devices {
+        latest: Map<String, Value>,
+        report: Map<String, Value>,
+    },
+}
+
+enum WorkerCmd {
+    Poll { peripherals: bool },
+    RefreshInventory,
+    Stop,
+}
+
+pub struct Bridge {
+    ready: Arc<AtomicBool>,
+    sampling: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    event_rx: mpsc::Receiver<BridgeEvent>,
+    board: Arc<Mutex<Map<String, Value>>>,
+    latest: Arc<Mutex<Map<String, Value>>>,
+    report: Arc<Mutex<Map<String, Value>>>,
+    net_thread: Option<JoinHandle<()>>,
+    bg_thread: Option<JoinHandle<()>>,
+}
+
+fn take_previous_fd(path: &str) -> Option<UnixStream> {
+    let val = std::env::var("COREPILOT_RESTART_FD").ok()?;
+    unsafe { std::env::remove_var("COREPILOT_RESTART_FD") };
+    let fd: i32 = val.parse().ok().filter(|&n| n >= 3)?;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let ok = stream
+        .peer_addr()
+        .ok()
+        .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy() == path))
+        .unwrap_or(false);
+    if !ok {
+        // Detach without closing if unrelated
+        let _ = std::mem::ManuallyDrop::new(stream);
+        return None;
+    }
+    Some(stream)
+}
+
+impl Bridge {
+    pub fn new(socket_path: Option<&str>) -> Self {
+        let path = socket_path.unwrap_or(SOCKET_PATH).to_string();
+        let ready = Arc::new(AtomicBool::new(false));
+        let sampling = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        let board = Arc::new(Mutex::new(Map::new()));
+        let latest = Arc::new(Mutex::new(Map::new()));
+        let report = Arc::new(Mutex::new(Map::new()));
+        let prev_fd = Arc::new(Mutex::new(take_previous_fd(&path)));
+
+        // Network reader/writer thread
+        let net_ready = ready.clone();
+        let net_sampling = sampling.clone();
+        let net_stop = stop.clone();
+        let net_events = event_tx.clone();
+        let net_out = out_tx.clone();
+        let net_board = board.clone();
+        let net_prev = prev_fd.clone();
+        let net_path = path.clone();
+
+        let net_thread = thread::spawn(move || {
+            while !net_stop.load(Ordering::Relaxed) {
+                let err = run_socket_session(
+                    &net_path,
+                    &net_ready,
+                    &net_sampling,
+                    &net_stop,
+                    &net_events,
+                    &net_out,
+                    &net_board,
+                    &net_prev,
+                );
+                net_ready.store(false, Ordering::SeqCst);
+                net_sampling.store(false, Ordering::SeqCst);
+                *net_out.lock().unwrap() = None;
+                net_board.lock().unwrap().clear();
+                if !net_stop.load(Ordering::Relaxed) {
+                    let _ = net_events.send(BridgeEvent::Disconnected(message(&err)));
+                    for _ in 0..30 {
+                        if net_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+
+        // Background telemetry / peripherals / inventory thread
+        let bg_ready = ready.clone();
+        let bg_stop = stop.clone();
+        let bg_events = event_tx;
+        let bg_board = board.clone();
+        let bg_latest = latest.clone();
+        let bg_report = report.clone();
+
+        let bg_thread = thread::spawn(move || {
+            let mut fallback = Telemetry::new();
+            let mut periph = Peripherals::new();
+            let mut inv = Inventory::new();
+            while !bg_stop.load(Ordering::Relaxed) {
+                let Ok(cmd) = cmd_rx.recv() else { break };
+                match cmd {
+                    WorkerCmd::Stop => break,
+                    WorkerCmd::RefreshInventory => {
+                        let devs_val = periph.sample();
+                        let devs = devs_val.as_object().cloned().unwrap_or_default();
+                        let gpus = devs
+                            .get("gpus")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let b = bg_board.lock().unwrap().clone();
+                        let details = inv.sample(&gpus, b.is_empty(), true);
+                        let merged = merge_report(&details, &devs, (!b.is_empty()).then_some(&b));
+                        *bg_latest.lock().unwrap() = devs.clone();
+                        *bg_report.lock().unwrap() = merged.clone();
+                        let _ = bg_events.send(BridgeEvent::Devices { latest: devs, report: merged });
+                    }
+                    WorkerCmd::Poll { peripherals } => {
+                        if peripherals {
+                            let devs_val = periph.sample();
+                            let devs = devs_val.as_object().cloned().unwrap_or_default();
+                            let gpus = devs
+                                .get("gpus")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let b = bg_board.lock().unwrap().clone();
+                            let details = inv.sample(&gpus, b.is_empty(), false);
+                            let merged = merge_report(&details, &devs, (!b.is_empty()).then_some(&b));
+                            *bg_latest.lock().unwrap() = devs.clone();
+                            *bg_report.lock().unwrap() = merged.clone();
+                            let _ = bg_events.send(BridgeEvent::Devices { latest: devs, report: merged });
+                        }
+                        if !bg_ready.load(Ordering::Relaxed) {
+                            let sample = fallback.sample();
+                            if !bg_ready.load(Ordering::Relaxed) && !bg_stop.load(Ordering::Relaxed) {
+                                let mut m = Map::new();
+                                m.insert("sample".into(), sample);
+                                let _ = bg_events.send(BridgeEvent::Message(m));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            ready,
+            sampling,
+            stop,
+            cmd_tx,
+            out_tx,
+            event_rx,
+            board,
+            latest,
+            report,
+            net_thread: Some(net_thread),
+            bg_thread: Some(bg_thread),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    pub fn drain_events(&self) -> Vec<BridgeEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn send_op(&self, op: &str) -> bool {
+        self.send_json(json!({"op": op}))
+    }
+
+    pub fn send_json(&self, val: Value) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let Ok(mut raw) = serde_json::to_vec(&val) else {
+            return false;
+        };
+        raw.push(b'\n');
+        if raw.len() > MAX_LINE_BYTES {
+            return false;
+        }
+        let guard = self.out_tx.lock().unwrap();
+        if let Some(ref tx) = *guard {
+            tx.send(raw).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn poll(&self, peripherals: bool) {
+        if peripherals {
+            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals: true });
+        }
+        if !self.is_ready() {
+            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals: false });
+        } else if !self.sampling.swap(true, Ordering::SeqCst)
+            && !self.send_op("sample")
+        {
+            self.sampling.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn refresh_inventory(&self) {
+        if self.is_ready() {
+            self.send_op("inventory");
+        }
+        let _ = self.cmd_tx.send(WorkerCmd::RefreshInventory);
+    }
+
+    pub fn request_bios_registers(&self) -> bool {
+        self.send_op("bios_registers")
+    }
+
+    pub fn board(&self) -> Map<String, Value> {
+        self.board.lock().unwrap().clone()
+    }
+
+    pub fn latest_devices(&self) -> Map<String, Value> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    pub fn report(&self) -> Map<String, Value> {
+        self.report.lock().unwrap().clone()
+    }
+
+    pub fn close(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCmd::Stop);
+        if let Some(h) = self.net_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.bg_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_socket_session(
+    path: &str,
+    ready: &AtomicBool,
+    sampling: &AtomicBool,
+    stop: &AtomicBool,
+    events: &mpsc::Sender<BridgeEvent>,
+    out_slot: &Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    board_slot: &Mutex<Map<String, Value>>,
+    prev_fd: &Mutex<Option<UnixStream>>,
+) -> String {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(s) => s,
+        Err(e) => return e.to_string(),
+    };
+    if path == SOCKET_PATH {
+        unsafe {
+            let mut cred: libc::ucred = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            if libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            ) != 0
+                || cred.uid != 0
+            {
+                return tr("系统服务身份无效", "Could not verify the system service").into();
+            }
+        }
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    *out_slot.lock().unwrap() = Some(tx);
+
+    let mut buf = Vec::with_capacity(65536);
+    let mut tmp = [0u8; 32768];
+    let mut hello_seen = false;
+    let started = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(pkt) = rx.try_recv() {
+            if let Err(e) = stream.write_all(&pkt) {
+                return e.to_string();
+            }
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return tr("系统服务已断开", "System service disconnected").into();
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let val: Value = match serde_json::from_slice(&line) {
+                        Ok(v) => v,
+                        Err(e) => return e.to_string(),
+                    };
+                    let Some(obj) = val.as_object().cloned() else {
+                        return tr("服务响应无效", "Invalid service response").into();
+                    };
+                    let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
+                    if !hello_seen {
+                        if op != "hello"
+                            || obj.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION))
+                        {
+                            return obj
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| tr("系统服务版本不匹配", "Service version mismatch").into());
+                        }
+                        hello_seen = true;
+                        ready.store(true, Ordering::SeqCst);
+                    }
+                    if op == "sample" {
+                        sampling.store(false, Ordering::SeqCst);
+                    }
+                    if op == "take_power" {
+                        prev_fd.lock().unwrap().take();
+                    }
+                    if matches!(op, "hello" | "inventory")
+                        && let Some(b) = obj.get("board").and_then(Value::as_object)
+                    {
+                        *board_slot.lock().unwrap() = b.clone();
+                    }
+                    let _ = events.send(BridgeEvent::Message(localize_reply(obj)));
+                }
+                if buf.len() > MAX_LINE_BYTES * 2 {
+                    return tr("系统服务响应过长", "The service response is too large").into();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                if !hello_seen && started.elapsed() > Duration::from_secs(5) {
+                    return tr("系统服务没有响应", "The system service did not respond").into();
+                }
+            }
+            Err(e) => return e.to_string(),
+        }
+    }
+    String::new()
+}

@@ -109,6 +109,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "corepilot-client"
+version = "3.7.0"
+dependencies = [
+ "corepilot-automation",
+ "corepilot-hw",
+ "corepilot-protocol",
+ "libc",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "corepilot-hw"
 version = "3.7.0"
 dependencies = [
