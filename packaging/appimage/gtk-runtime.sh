@@ -5,7 +5,7 @@ host_library() {
         ld-linux*.so*|libc.so*|libm.so*|libmvec.so*|libdl.so*|librt.so*|libpthread.so*|\
         libutil.so*|libresolv.so*|libanl.so*|libnss_*.so*|libthread_db.so*|\
         libBrokenLocale.so*|libc_malloc_debug.so*|libmemusage.so*|libpcprofile.so*|\
-        libEGL*.so*|libGL*.so*|libOpenGL.so*|libvulkan*.so*|libgbm.so*|libdrm*.so*|\
+        libEGL*.so*|libGL*.so*|libOpenGL.so*|libvulkan_*.so*|libgbm.so*|libdrm*.so*|\
         libnvidia*.so*|libcuda.so*|libvdpau*.so*|libva*.so*|*_dri.so*|libudev.so*|libsystemd.so*)
             return 0 ;;
     esac
@@ -76,7 +76,7 @@ bundle_private_glibc() {
     [[ -f $licenses/copyright || -f $licenses/LICENSES || -f $licenses/COPYING.LIB ]] ||
         die 'Missing license notices for the builder glibc.'
 
-    for package in libudev1 libsystemd0; do
+    for package in libudev1 libsystemd0 libvulkan1; do
         for file in "/usr/share/doc/$package/copyright" "/usr/share/licenses/$package/"LICENSE*; do
             if [[ -r $file ]]; then
                 install -Dm644 -- "$file" "$share/licenses/$package/${file##*/}"
