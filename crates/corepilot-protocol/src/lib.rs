@@ -307,6 +307,19 @@ pub fn mode_diff(
     desired: &Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {
     let mut changes = diff(current, desired)?;
+    // RAPL encodes four evenly spaced windows per power of two. The MSR
+    // writer picks the shorter window when two are equally close.
+    for (key, minimum) in [("tau", 1.0), ("tau2", 1.0 / 1024.0)] {
+        if let Some(seconds) = changes.get(key).and_then(Value::as_f64)
+            && (minimum..=128.0).contains(&seconds)
+        {
+            let step = 2_f64.powi(seconds.log2().floor() as i32 - 2);
+            let encoded = (seconds / step - 0.5).ceil() * step;
+            if current.get(key).and_then(Value::as_f64) == Some(encoded) {
+                changes.remove(key);
+            }
+        }
+    }
     if current.get("gpu_dynamic_boost").and_then(Value::as_bool) == Some(true)
         && !desired.contains_key("gpu_dynamic_boost")
     {
@@ -473,6 +486,19 @@ pub fn btree_to_map(m: BTreeMap<String, Value>) -> Map<String, Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profile_matches_only_the_nearest_msr_window() {
+        let current = json!({"tau":56.0, "tau2":96.0, "mmio_tau2":96.0});
+        let compare = |profile: Value| {
+            mode_diff(current.as_object().unwrap(), profile.as_object().unwrap()).unwrap()
+        };
+        assert!(compare(json!({"tau":60.0, "tau2":90.0})).is_empty());
+        assert_eq!(compare(json!({"tau2":88.0}))["tau2"], 88.0);
+        assert_eq!(compare(json!({"tau":60.01}))["tau"], 60.01);
+        assert_eq!(compare(json!({"mmio_tau2":90.0}))["mmio_tau2"], 90.0);
+        assert_eq!(compare(json!({"tau2":0.0}))["tau2"], 0.0);
+    }
 
     #[test]
     fn test_diff_and_mode_patch() {
