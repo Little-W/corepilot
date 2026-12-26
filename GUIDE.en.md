@@ -180,7 +180,7 @@ Select `UEFI forms · IFR` to browse firmware settings. CorePilot reads local se
 
 ## Memory settings
 
-CorePilot can export a memory guide for the Dell G15 5511 with motherboard `0YC2KJ` and BIOS 1.29.0. The current memory settings on the [Firmware](docs/firmware.en.png) page are read-only. CorePilot uses the draft only to generate the RU guide.
+The [Firmware](docs/firmware.en.png) page reads system-wide memory settings from the UEFI variable `SaSetup`. When exporting the RU guide, CorePilot checks the model, motherboard, BIOS version and memory settings table, then compares the draft with the saved settings byte by byte. This feature has been tested only on a Dell G15 5511 with motherboard `0YC2KJ` and BIOS `1.29.0`.
 
 The multiplier sets a target. After restarting, check the configured speed in Device information. For example, 133⅓ MHz × 24 gives a target of 3200 MT/s. [Table 5-13 of the Intel processor data sheet](https://cdrdv2-public.intel.com/631121/631121_TGL%20Datasheet%20Volume1of2%20rev012_PUBLIC.pdf#page=91) lists 2933 MT/s with Gear 1 and 3200 MT/s with Gear 2 for H-series processors using DDR4.
 

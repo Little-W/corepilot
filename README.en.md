@@ -4,6 +4,8 @@
 
 CorePilot lets you monitor and tune your Linux computer. Save processor, graphics, fan and keyboard lighting settings in one profile. Set up rules to switch automatically to a gaming profile when you launch a game or to a battery saver profile when you unplug your laptop.
 
+**Hardware features have been tested only on a Dell G15 5511.** The test system had an Intel Core i7-11800H, an NVIDIA GeForce RTX 3060 Laptop GPU, motherboard `0YC2KJ` and BIOS version `1.29.0`.
+
 ![CorePilot overview with clock speed, temperature, power draw, load and readings for each core](docs/dashboard.en.png)
 
 [Light theme](docs/light.en.png) · [Narrow window](docs/narrow.en.png) · [Compact view](docs/compact.en.png) · [KDE Plasma quick settings](docs/quick-plasma.en.png)
@@ -57,11 +59,27 @@ Select a profile in the main window or the system tray to apply it immediately. 
 
 CorePilot manages power while connected to its system service, including while running in the tray. When the last client exits, the system resumes the power services that were running before.
 
-## Hardware support
+## Hardware monitoring and tuning
 
-Available controls depend on the hardware, drivers and firmware. Processor tuning targets the Intel Core i7-11800H. The Dell G15 5511 supports G mode, two fan controls and four keyboard lighting zones. On supported laptops, you can enable NVIDIA Dynamic Boost per profile and check the active power limit in [GPU details](docs/gpu-info.en.png). Screenshots show example profiles and readings.
+The overview charts and meters change with the selected tab. **Performance** shows load, clock speed and temperature for each core. **Cooling** shows fan speeds and how far each core is from its maximum junction temperature. **Graphics** tracks GPU load, video memory usage and power draw. **System** tracks memory, swap and root filesystem usage. Used memory is total memory minus available memory.
 
-Open [Memory](docs/modules.en.png) to compare each module’s rated speed with the speed reported at startup. **Current BIOS memory settings are read-only.** On [supported firmware](GUIDE.en.md#memory-settings), open [Firmware](docs/firmware.en.png), edit and save a [memory draft](docs/memory-editor.en.png), then click **Export RU guide**. Follow the guide to make the changes manually in RU.EFI.
+- **Processor controls** use `intel_pstate` and CPUFreq to manage Turbo Boost, performance limits and energy performance preference (EPP). The power page shows the long-term (PL1) and short-term (PL2) limits for MSR and MMIO separately. When firmware permits, CorePilot uses the Intel OC Mailbox (MSR `0x150`) to adjust voltage offsets for individual domains.
+- **The graphics service** uses LACT for GPU monitoring and curve editing. You can enable NVIDIA Dynamic Boost per profile to let `nvidia-powerd` manage power allocation. Check the active power limit in [GPU details](docs/gpu-info.en.png).
+- **Cooling and lighting** use Alienware WMI and the AW-ELC controller, respectively. G mode selects the performance thermal profile and boosts both fans. You can also adjust the CPU and GPU fans independently and set colors, brightness and effects for four keyboard zones.
+
+### Memory and BIOS
+
+Select a DIMM slot in [Memory](docs/modules.en.png) to compare module specifications, current timings and the settings stored by the BIOS.
+
+| Data | Source and meaning |
+| --- | --- |
+| Module specifications | SMBIOS Type 17 reports capacity, rated speed and the speed configured at boot for each slot. Both speeds are in MT/s. |
+| Current timings | CorePilot reads the memory controller registers through the Intel integrated GPU’s MCHBAR mirror and decodes `tCL`, `tRCD`, `tRP`, `tRAS` and `tCWL` per channel. If the timings match across channels, the page shows one set of values. |
+| Saved BIOS settings | The UEFI variable `SaSetup` stores the system-wide memory speed limit, gear mode and timings. With automatic settings, firmware selects values during memory training at boot. Check current timings to see the result. |
+
+Open **Diagnostics → BIOS registers** (`Ctrl+B`) for register addresses, raw values, bit field descriptions and the requirements for voltage and frequency tuning. Select **UEFI forms · IFR** to inspect local firmware or import a Setup module, HII packages or an IFRExtractor verbose dump. Search for a setting to find its form, offset within the variable store, available values and visibility conditions.
+
+Save a [memory draft](docs/memory-editor.en.png) in [Firmware](docs/firmware.en.png) and click **Export RU guide**. CorePilot [checks the model, motherboard, BIOS version and memory settings table](GUIDE.en.md#memory-settings) and lists the byte offsets, original values and target values in `SaSetup`. Use the guide to verify and apply the changes manually in RU.EFI.
 
 ## Settings and help
 

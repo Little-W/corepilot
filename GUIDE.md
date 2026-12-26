@@ -147,7 +147,7 @@ CorePilot 系统服务负责计时。客户端断开连接或服务正常停止�
 
 ## 内存设置
 
-[固件设置](docs/firmware.png)中的 BIOS 内存配置只读。草稿仅用于导出 RU 指引，实际修改需要在 RU.EFI 中手动完成。
+[固件设置](docs/firmware.png)从 UEFI 变量 `SaSetup` 读取整机的内存配置。导出 RU 指引时，CorePilot 会核对机型、主板、BIOS 版本和内存设置表，再将草稿与当前配置逐字节比较。此功能仅在 Dell G15 5511（主板 `0YC2KJ`，BIOS `1.29.0`）上进行过实机测试。
 
 倍率用于计算目标速率。重启后请在“设备信息”中核对本次启动的配置速率。例如，133⅓ MHz × 24 对应 3200 MT/s。[Intel 第十一代处理器数据手册表 5-13](https://cdrdv2-public.intel.com/631121/631121_TGL%20Datasheet%20Volume1of2%20rev012_PUBLIC.pdf#page=91) 列出的 H 系列 DDR4 组合包括 Gear 1 配 2933 MT/s、Gear 2 配 3200 MT/s。
 
