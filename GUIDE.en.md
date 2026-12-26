@@ -43,11 +43,11 @@ The system service runs the timer and tries to restore unconfirmed settings when
 
 ## Monitor the system
 
-Overview has four tabs. Each tab updates the gauges, chart and bars together and remembers the last metric you selected.
+Overview has four tabs. Switching tabs updates the gauges, chart and bars together. The chart menu lists only the four metrics on the current tab and remembers your selection for each tab.
 
 - **Performance** shows load per physical core, followed by the load percentage, frequency and temperature.
 - **Cooling** shows each core’s temperature relative to its maximum junction temperature. Headroom is the remaining temperature difference in degrees Celsius.
-- **Graphics** shows GPU load, power as a fraction of the current limit, VRAM usage and memory activity. On systems with multiple GPUs, use the selector here or in Cooling to switch devices.
+- **Graphics** shows GPU active time, requested clock, estimated shared memory usage and actual clock for integrated Intel graphics. For a discrete GPU, it shows GPU load, power, VRAM usage and core clock. On systems with multiple GPUs, use the selector here or in Cooling to switch devices.
 - **System** shows physical memory, swap, root filesystem usage and battery charge. Used memory is total memory minus available memory.
 
 Select a gauge and choose a 60-second or 5-minute chart. Hover over the line to see the time and value. Some readings, including package power, need two samples.
@@ -116,6 +116,12 @@ CorePilot supports processor tuning on the Intel Core i7-11800H. Available contr
 
 On [Processor speed](docs/frequency.en.png), turbo ratios run from one active core to all cores. Each ratio must be no higher than the one to its left. CorePilot checks the maximum ratio and the number of extra steps the processor allows. On an i7-11800H with four extra steps, you can select up to 50× with one or two active cores and 46× with eight. System requests, temperature, current and power limits affect actual speeds.
 
+On the Dell G15 5511 with an i7-11800H and BIOS 1.29.0, open BIOS registers, select `UEFI forms · IFR` and search for `8-Core Turbo Ratio Limit Ratio (TRLR) Override`. The form path is `Power & Performance → CPU - Power Management Control → View/Configure Turbo Options`. Dell's public F2 setup menu lists the Intel Turbo Boost switch and omits ratio settings for different active core counts. [Dell G15 5511 service manual](https://www.dell.com/support/manuals/en-us/g-series-15-5511-laptop/dell-g15-5511-service-manual/system-setup-options?guid=guid-bffa76a3-0626-42e1-9867-8ebfc7bda0dd&lang=en-us)
+
+1. The original ratios with one through eight active physical cores were `46 / 46 / 45 / 45 / 45 / 44 / 43 / 42`. Hardware testing confirmed that the eight-core ratio can be raised from 42× to 43× with the other ratios unchanged. Setting the eight-core ratio to 44× requires a seven-core ratio of at least 44×. Starting from the original ratios, CorePilot also raises the seven-core ratio to 44×. Review all eight ratios in the `Apply hardware settings` dialog before submitting.
+2. Pause automatic switching for the manual test. Click `Apply`, select `Try changes`, then click `Keep` within 25 seconds. Press `Ctrl+B` to open BIOS registers, press `F5` to refresh and search for `0x1AD`. Changing only the eight-core ratio from 42× to 43× produces `0x2B2B2C2D2D2D2E2E`. Expand the register to see each ratio.
+3. `Keep` retains the runtime ratios without writing to BIOS firmware. Automatic switching can apply the ratios saved in the next profile. To reapply the target ratios after reboot and sign-in, save them in a profile and assign it to the appropriate automatic switching rules.
+
 Speed Shift sets a performance range in percent. Choose an energy preference preset or enter a value from 0 to 255. Energy bias ranges from 0 to 15. Lower values favor performance. Set clock modulation to 100% to turn it off.
 
 ## Power and heat
@@ -149,6 +155,10 @@ Click `Resend` to repeat the last successful lighting command for this connectio
 On supported laptops, install the NVIDIA driver’s `nvidia-powerd.service` and enable NVIDIA Dynamic Boost in a performance profile. CorePilot requests extra graphics power while the profile is active and releases the request when you switch to a profile with boost off. NVIDIA shares power between the processor and graphics card according to load and the available power budget. Device information shows actual power use, the limit in effect and the highest limit the driver reports.
 
 Open [Graphics](docs/gpu.en.png) and select a device. Use `Device info` for specifications and Monitor for live readings. For supported AMD devices, open Clocks and power and select `Show all performance states` to edit intermediate levels. Intel integrated graphics use the clock range reported by the driver.
+
+For Intel integrated graphics, CorePilot sums resident system memory from DRM client records the current user can read. It counts each combination of PCI address and client ID once and reports the result in MiB. Buffers shared by different clients may still be counted more than once, so the result is an estimate. The dashboard calculates the percentage using total system RAM.
+
+The actual clock and the clock requested by the driver are shown separately in MHz. In the RC6 low-power state, the actual clock can read 0 MHz while the requested clock remains above zero. GPU active time is the share of the sampling interval spent outside RC6.
 
 Click `Try settings` and review the changes. Choose `Keep settings` or `Revert now`. The graphics service restores the previous settings when the countdown expires.
 
