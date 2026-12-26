@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const PCI_ID: &str = "0000:01:00.0";
 const DRIVER: &str = "615.71.10";
@@ -62,7 +63,6 @@ fn supported() -> bool {
 struct TargetSession {
     file: fs::File,
     client: u32,
-    _lib: Library,
     gpu: *mut c_void,
     get_threshold: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int,
     shutdown: unsafe extern "C" fn() -> c_int,
@@ -83,14 +83,25 @@ impl Drop for TargetSession {
     }
 }
 
+// Keep the library loaded across queries. Each session still pairs nvmlInit_v2
+// with nvmlShutdown so an idle GPU can return to runtime suspend.
+fn nvml_library() -> Result<&'static Library, String> {
+    static NVML: OnceLock<Library> = OnceLock::new();
+    if let Some(lib) = NVML.get() {
+        return Ok(lib);
+    }
+    let lib = unsafe { Library::new(format!("/usr/lib64/libnvidia-ml.so.{DRIVER}")) }
+        .map_err(|_| UNAVAILABLE.to_string())?;
+    Ok(NVML.get_or_init(|| lib))
+}
+
 impl TargetSession {
     fn connect() -> Result<Self, String> {
         if !supported() {
             return Err(UNAVAILABLE.into());
         }
+        let lib = nvml_library()?;
         unsafe {
-            let lib = Library::new(format!("/usr/lib64/libnvidia-ml.so.{DRIVER}"))
-                .map_err(|_| UNAVAILABLE.to_string())?;
             let init: libloading::Symbol<unsafe extern "C" fn() -> c_int> =
                 lib.get(b"nvmlInit_v2\0").map_err(|_| UNAVAILABLE.to_string())?;
             let shutdown_sym: libloading::Symbol<unsafe extern "C" fn() -> c_int> =
@@ -154,7 +165,6 @@ impl TargetSession {
             Ok(Self {
                 file,
                 client: alloc.h_object_new,
-                _lib: lib,
                 gpu,
                 get_threshold,
                 shutdown,
@@ -297,4 +307,31 @@ pub fn apply(value: i64) -> Result<(), String> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the supported Dell GPU and driver, with the GPU already active"]
+    fn repeated_temperature_queries_keep_eventfd_count_stable() {
+        fn eventfds() -> usize {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|fd| fs::read_link(fd.path()).ok())
+                .filter(|link| link == Path::new("anon_inode:[eventfd]"))
+                .count()
+        }
+
+        assert!(supported());
+        let query = || TargetSession::connect().unwrap().gpu_temp_target().unwrap();
+        query();
+        let before = eventfds();
+        for _ in 0..64 {
+            query();
+        }
+        assert_eq!(eventfds(), before);
+    }
 }
