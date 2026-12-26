@@ -19,7 +19,7 @@ if ! git -C "$source" rev-parse --verify HEAD >/dev/null 2>&1; then
 fi
 test "$(git -C "$source" rev-parse HEAD)" = "$version"
 git -C "$source" submodule update --init --recursive --jobs 3
-for patch in "$root/monitor/corepilot.patch" "$root/monitor/scroll.patch" "$root/monitor/processes.patch" "$root/monitor/gpu-env.patch"; do
+for patch in "$root/monitor/corepilot.patch" "$root/monitor/scroll.patch" "$root/monitor/processes.patch"; do
     if ! git -C "$source" apply --check --reverse "$patch" 2>/dev/null; then
         git -C "$source" apply "$patch"
     fi

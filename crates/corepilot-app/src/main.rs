@@ -212,7 +212,6 @@ fn forward_to_desktop(command: &str) -> bool {
 }
 
 fn main() {
-    host::prefer_integrated_graphics();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     select_runtime();
     let inherited = Rc::new(RefCell::new(Bridge::inherited_power_connection()));
