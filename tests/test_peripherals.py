@@ -169,10 +169,29 @@ class PeripheralTests(unittest.TestCase):
         self.run_command.assert_called_once()
         query = self.run_command.call_args.args[0][1]
         self.assertTrue(
-            query.endswith("pstate,enforced.power.limit,power.default_limit,power.max_limit")
+            query.endswith(
+                "pstate,enforced.power.limit,power.default_limit,power.max_limit,clocks_throttle_reasons.active"
+            )
         )
         self.assertLessEqual(self.run_command.call_args.kwargs["timeout"], 1)
         self.assertNotIn("shell", self.run_command.call_args.kwargs)
+
+    def test_nvidia_clock_reasons_are_sampled_per_gpu(self):
+        self.device("0x10de", "nvidia")
+        self.device("0x10de", "nvidia", pci="0000:02:00.0")
+        self.run_command.return_value.stdout = (
+            "00000000:01:00.0, A, 51, 0, 320, 405, 128, 6144, 12.5, [N/A], 7, P8, 105, 115, 130, 0x65\n"
+            "00000000:02:00.0, B, 40, 5, 800, 100, 0, 1024, 0, 0, 0, P5, 0, [N/A], 120, [N/A]\n"
+        )
+        first, second = self.sampler.sample()["gpus"]
+        self.assertEqual(first["clock_reasons"], 0x65)
+        self.assertEqual(
+            per.nvidia_clock_reasons(first["clock_reasons"]),
+            ["idle", "power", "temperature", "hardware_temperature"],
+        )
+        self.assertIsNone(second["clock_reasons"])
+        self.assertEqual(per.nvidia_clock_reasons(0x804), ["power", "0x800"])
+        self.assertEqual(per.nvidia_clock_reasons(0x600), ["board", "reliability"])
 
     def test_smi_partial_limits_are_per_device_and_not_cached(self):
         self.device("0x10de", "nvidia")
@@ -200,9 +219,11 @@ class PeripheralTests(unittest.TestCase):
         legacy = subprocess.CompletedProcess([], 0, row)
         self.run_command.side_effect = [
             subprocess.CalledProcessError(2, "nvidia-smi"),
+            subprocess.CalledProcessError(2, "nvidia-smi"),
+            subprocess.CalledProcessError(2, "nvidia-smi"),
             legacy,
             legacy,
-            subprocess.CompletedProcess([], 0, row + ", 100, 115, 130"),
+            subprocess.CompletedProcess([], 0, row + ", 100, 115, 130, 0x1"),
         ]
         for _ in range(2):
             gpu = self.sampler.sample()["gpus"][0]
@@ -212,11 +233,35 @@ class PeripheralTests(unittest.TestCase):
             self.assertIsNone(gpu["power_limit_enforced"])
         self.now += 301
         self.assertEqual(self.sampler.sample()["gpus"][0]["power_limit_enforced"], 100)
-        extended, fallback, repeated, retried = [c.args[0][1] for c in self.run_command.call_args_list]
+        extended, _, _, fallback, repeated, retried = [
+            c.args[0][1] for c in self.run_command.call_args_list
+        ]
         self.assertEqual(extended, retried)
         self.assertEqual(fallback, repeated)
         self.assertEqual(fallback, extended.split(",enforced.power.limit")[0])
         self.assertTrue(fallback.endswith("utilization.memory,pstate"))
+
+    def test_optional_power_and_clock_queries_fallback_independently(self):
+        self.device("0x10de", "nvidia")
+        row = "00000000:01:00.0, GPU, 46, 5, 800, 100, 0, 1024, 8.2, 0, 7, P5"
+        error = subprocess.CalledProcessError(2, "nvidia-smi")
+        self.run_command.side_effect = [
+            error,
+            subprocess.CompletedProcess([], 0, row + ", 100, 115, 130"),
+        ]
+        gpu = self.sampler.sample()["gpus"][0]
+        self.assertEqual(gpu["power_limit_enforced"], 100)
+        self.assertIsNone(gpu["clock_reasons"])
+        self.assertGreater(self.sampler._reasons_retry, self.now)
+        self.assertEqual(self.sampler._limits_retry, 0)
+
+        self.sampler = per.Peripherals()
+        self.run_command.side_effect = [error, error, subprocess.CompletedProcess([], 0, row + ", 0x4")]
+        gpu = self.sampler.sample()["gpus"][0]
+        self.assertEqual(gpu["clock_reasons"], 4)
+        self.assertIsNone(gpu["power_limit_enforced"])
+        self.assertGreater(self.sampler._limits_retry, self.now)
+        self.assertEqual(self.sampler._reasons_retry, 0)
 
     def test_smi_rechecks_all_devices_before_legacy_fallback(self):
         dev = self.device("0x10de", "nvidia")

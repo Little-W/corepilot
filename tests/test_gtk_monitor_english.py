@@ -135,6 +135,91 @@ class EnglishMonitorTests(unittest.TestCase):
             self.assertIn(sample["time"], history.get_label())
         self.assertEqual(sample, original)
 
+    def test_nvidia_limits_and_gpu_selection(self):
+        gpus = [
+            dict(
+                pci="0000:00:02.0",
+                name="Intel UHD",
+                vendor="Intel",
+                state="active",
+                active_pct=24,
+                mhz=600,
+            ),
+            dict(
+                pci="0000:01:00.0",
+                name="NVIDIA RTX",
+                vendor="NVIDIA",
+                state="active",
+                clock_reasons=0x44,
+                load=50,
+            ),
+        ]
+        devices = {"gpus": gpus}
+        inspector = Inspector()
+        inspector.feed({"time": "12:00"}, devices=devices)
+        inspector.select(2)
+        _, raw, current, history = inspector.nvidia_rows["0000:01:00.0"]
+        self.assertEqual(raw.get_label(), "0x44")
+        self.assertIn("Power limit", current.get_label())
+        self.assertIn("Hardware thermal limit", current.get_label())
+        self.assertIn("12:00", history.get_label())
+
+        dashboard = Dashboard(lambda: None, lambda: None)
+        dashboard.set_devices(devices, {})
+        self.assertEqual(dashboard.gpu_id, "0000:01:00.0")
+        self.assertFalse(dashboard.gpu_bar.get_visible())
+        dashboard.switch(2)
+        self.assertTrue(dashboard.gpu_bar.get_visible())
+        dashboard.gpu_choice.set_selected(0)
+        self.assertEqual(dashboard.gpu_id, "0000:00:02.0")
+        self.assertIn("Active time 24.0%", dashboard.gpu_status.get_label())
+        self.assertIn("Clock 600 MHz", dashboard.gpu_status.get_label())
+        self.assertNotRegex(dashboard.gpu_status.get_label(), HAN)
+        window = Gtk.Window(default_width=610, default_height=700, child=dashboard)
+        self.addCleanup(window.destroy)
+        window.present()
+        loop = GLib.MainLoop()
+        GLib.timeout_add(100, loop.quit)
+        loop.run()
+        self.assertEqual(window.get_width(), 610)
+
+        from app import Window
+
+        win = Adw.Window(default_width=640, default_height=480)
+        self.addCleanup(win.destroy)
+        win.present()
+        Window.about(SimpleNamespace(win=win))
+        dlg = win.get_visible_dialog()
+        self.assertIsInstance(dlg, Adw.AboutDialog)
+        self.assertEqual(dlg.get_license_type(), Gtk.License.GPL_3_0_ONLY)
+        self.assertNotRegex(dlg.get_comments(), HAN)
+        self.assertNotRegex(dlg.get_debug_info(), HAN)
+        dlg.force_close()
+
+    def test_memory_timings_and_system_information(self):
+        data = {
+            "memory_timing": {
+                "channels": [
+                    {
+                        "controller": 0,
+                        "channel": 0,
+                        "tcl": 22,
+                        "trcd": 22,
+                        "trp": 22,
+                        "tras": 52,
+                        "tcwl": 20,
+                    }
+                ]
+            },
+            "firmware_memory": {"status": "matched", "values": {"tcl": 22, "tcwl": 0}},
+        }
+        text = specs.memory(data, {}, {}).text()
+        self.assertIn("Current timings", text)
+        self.assertIn("Intel memory controller", text)
+        self.assertIn("Timings saved in BIOS", text)
+        self.assertIn("tCWL\tAutomatic", text)
+        self.assertEqual(specs.operating({}, {}).title, "System information")
+
     def test_benchmark_history_and_live_result(self):
         records = [dict(state="stopped", message="处理器温度达到 93.5 °C，已停止测试。", size="按时长")]
         original = deepcopy(records)

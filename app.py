@@ -248,7 +248,7 @@ class Window(Session):
         if not self.prefs.paused or not self.devices.data or self.inventory_requested or board_update:
             if not board_update:
                 self.inventory_requested = False
-            self.devices.feed(self.bridge.report)
+            self.devices.feed({**self.bridge.report, "firmware_memory": self.settings.get("fw_ifr")})
 
     def display(self, r):
         now = datetime.now()
@@ -257,7 +257,9 @@ class Window(Session):
             timestamp=now.isoformat(timespec="milliseconds"),
             monotonic=time.monotonic(),
         )
-        self.dashboard.enrich(r, self.hardware, self.settings)
+        if not self.prefs.paused:
+            self.dashboard.set_devices(self.hardware, self.settings)
+        self.dashboard.enrich(r, self.hardware, self.settings, self.dashboard.gpu_id)
         r["gpu"] = max(
             (g["temp"] for g in self.hardware.get("gpus", []) if g.get("temp") is not None),
             default=None,
@@ -270,7 +272,7 @@ class Window(Session):
             self.alerting = False
         if not self.prefs.paused:
             self.dashboard.feed(r)
-            self.inspector.feed(r, render=self.inspector.get_mapped())
+            self.inspector.feed(r, devices=self.hardware, render=self.inspector.get_mapped())
             self.devices.sample(r)
             if self.dell.cooling.get_mapped():
                 self.dell.update_sensors(r, self.hardware)
@@ -690,23 +692,112 @@ class Window(Session):
                 self.notify(tr("此位置尚未保存方案。", "No profile saved here."))
 
     def about(self):
+        if isinstance(self.win.get_visible_dialog(), Adw.AboutDialog):
+            return
+        display = self.win.get_display()
+        backend = type(display).__name__ if display is not None else "unknown"
+        debug_info = "\n".join(
+            [
+                f"CorePilot: {gtk_host.VERSION} ({gtk_host.APP_ID})",
+                f"Python: {sys.version.split()[0]}",
+                f"GTK: {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}",
+                f"Libadwaita: {Adw.get_major_version()}.{Adw.get_minor_version()}.{Adw.get_micro_version()}",
+                f"Display: {backend} ({os.environ.get('XDG_SESSION_TYPE', 'unknown')})",
+                f"Language: {tr('简体中文 (zh)', 'English (en)')}",
+            ]
+        )
         dlg = Adw.AboutDialog(
             application_name="CorePilot",
             application_icon=gtk_host.APP_ID,
-            developer_name="CorePilot",
+            developer_name="Yusen",
+            developers=["Yusen https://github.com/Little-W"],
             version=gtk_host.VERSION,
-            license_type=Gtk.License.GPL_3_0,
+            website="https://github.com/Little-W/corepilot",
+            issue_url="https://github.com/Little-W/corepilot/issues",
+            copyright="© 2026 Yusen",
+            license_type=Gtk.License.GPL_3_0_ONLY,
             comments=tr(
-                "系统监测、性能调校与电源管理",
-                "Monitor your system, tune performance and manage power.",
+                "面向 Linux 桌面的系统监测、性能调校与电源管理应用。\n\n"
+                "集成实时传感器监测、应用与系统服务管理、设备硬件信息、"
+                "处理器与显卡性能调校、风扇与键盘灯效控制，以及基于方案与条件的自动切换。",
+                "A Linux desktop application for system monitoring, performance tuning "
+                "and power management.\n\n"
+                "Brings together live telemetry, process and service management, hardware "
+                "details, CPU and GPU tuning, fan and keyboard lighting controls, and "
+                "rule-based automatic profile switching.",
+            ),
+            debug_info=debug_info,
+            debug_info_filename="corepilot-debug-info.txt",
+        )
+        dlg.add_link(
+            tr("使用指南", "User Guide"),
+            tr(
+                "https://github.com/Little-W/corepilot/blob/main/GUIDE.md",
+                "https://github.com/Little-W/corepilot/blob/main/GUIDE.en.md",
             ),
         )
-        dlg.add_link("Mission Center 1.2.0", "https://gitlab.com/mission-center-devs/mission-center")
-        dlg.add_link("LACT", "https://github.com/ilya-zlobintsev/LACT")
-        dlg.add_link("undervolt", "https://github.com/georgewhewell/undervolt")
+        dlg.add_link(
+            tr("构建与许可说明", "Build and License Notes"),
+            "https://github.com/Little-W/corepilot/blob/main/BUILD.md",
+        )
         dlg.add_credit_section(
-            tr("开源组件", "Open source components"),
-            ["Mission Center Developers", "LACT contributors", "George Whewell"],
+            tr("集成与改编的开源项目", "Open Source Components"),
+            [
+                "Mission Center 1.2.0 https://gitlab.com/mission-center-devs/mission-center",
+                "LACT 0.10.1 https://github.com/ilya-zlobintsev/LACT",
+                "undervolt https://github.com/georgewhewell/undervolt",
+                "libcpuid 0.8.2 https://github.com/anrieff/libcpuid",
+                "NVTOP https://github.com/Syllo/nvtop",
+                "Waywallen (WheelScrollAnimator)",
+            ],
+        )
+        dlg.add_acknowledgement_section(
+            tr("参考资料与致谢", "References and Acknowledgements"),
+            [
+                "CPU-X https://github.com/TheTumultuousUnicornOfDarkness/CPU-X",
+                "Linux Kernel (turbostat / Alienware WMI) https://www.kernel.org",
+                "PowerMonkey https://github.com/psyq321/PowerMonkey",
+                "OpenRGB https://github.com/CalcProgrammer1/OpenRGB",
+                "AlienFX Tools https://github.com/T-Troll/alienfx-tools",
+                "alienfx-leds https://github.com/Zeecka/alienfx-leds",
+                "Dell G Series Controller https://github.com/cemkaya-mpi/Dell-G-Series-Controller",
+            ],
+        )
+        dlg.add_legal_section(
+            "Mission Center 1.2.0",
+            "© Mission Center Developers",
+            Gtk.License.GPL_3_0_ONLY,
+            None,
+        )
+        dlg.add_legal_section(
+            "LACT 0.10.1",
+            "© 2023 Ilya Zlobintsev",
+            Gtk.License.MIT_X11,
+            None,
+        )
+        dlg.add_legal_section(
+            "undervolt",
+            "© George Whewell",
+            Gtk.License.GPL_2_0,
+            None,
+        )
+        dlg.add_legal_section(
+            "libcpuid 0.8.2",
+            "© 2008 Veselin Georgiev",
+            Gtk.License.BSD,
+            None,
+        )
+        dlg.add_legal_section(
+            "Waywallen (WheelScrollAnimator)",
+            "© 2026 hypengw",
+            Gtk.License.MIT_X11,
+            None,
+        )
+        dlg.add_legal_section(
+            "NVTOP (Magpie)",
+            "© Maxime Schmitt and contributors",
+            Gtk.License.GPL_3_0,
+            None,
         )
         dlg.present(self.win)
 

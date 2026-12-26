@@ -504,6 +504,47 @@ def memory(data, item, usage):
             (tr("可用", "Available"), size(usage.get("available"))),
         ),
     )
+    timing = data.get("memory_timing") or {}
+    channels = timing.get("channels") or []
+    if channels:
+        for channel in channels:
+            primary = [channel.get(key) for key in ("tcl", "trcd", "trp", "tras")]
+            page.add(
+                tr(
+                    "运行时序 · 控制器 {} · 通道 {}", "Current timings · Controller {} · Channel {}"
+                ).format(channel.get("controller"), channel.get("channel")),
+                (tr("来源", "Source"), tr("Intel 内存控制器", "Intel memory controller")),
+                (
+                    tr("主时序", "Primary timings"),
+                    "-".join(map(str, primary)) if all(v is not None for v in primary) else None,
+                ),
+                ("tCL", channel.get("tcl")),
+                ("tRCD", channel.get("trcd")),
+                ("tRP", channel.get("trp")),
+                ("tRAS", channel.get("tras")),
+                ("tCWL", channel.get("tcwl")),
+            )
+    else:
+        page.add(
+            tr("运行时序", "Current timings"),
+            (tr("读取状态", "Status"), tr("当前无法读取", "Currently unavailable")),
+        )
+    saved = data.get("firmware_memory") or {}
+    if saved.get("status") == "matched":
+        values = saved.get("values") or {}
+        page.add(
+            tr("BIOS 保存的时序", "Timings saved in BIOS"),
+            *(
+                (label, tr("自动", "Automatic") if values.get(key) == 0 else values.get(key))
+                for key, label in (
+                    ("tcl", "tCL"),
+                    ("trcd_rp", "tRCD/tRP"),
+                    ("tras", "tRAS"),
+                    ("tcwl", "tCWL"),
+                )
+                if key in values
+            ),
+        )
     if item:
         m = item
         source = {"udev": "udev", "dmi": "SMBIOS"}.get(m.get("source"))
@@ -653,13 +694,19 @@ def uptime(seconds):
 
 def operating(system, usage):
     page = Page(
-        system.get("name") or tr("操作系统", "Operating system"),
-        join(system.get("kernel"), system.get("machine")),
+        tr("系统信息", "System information"),
+        join(system.get("name"), system.get("kernel"), system.get("machine")),
     )
     page.add(
         tr("运行环境", "Environment"),
+        (tr("系统版本", "System version"), system.get("os_version")),
+        (tr("软件包管理器", "Package manager"), system.get("package_manager")),
+        (tr("软件包管理器版本", "Package manager version"), system.get("package_manager_version")),
+        (tr("内核版本", "Kernel version"), system.get("kernel_version")),
         (tr("桌面环境", "Desktop"), system.get("desktop")),
+        (tr("桌面环境版本", "Desktop version"), system.get("desktop_version")),
         (tr("显示协议", "Display protocol"), _description(system.get("session"))),
+        (tr("虚拟终端", "Virtual terminal"), system.get("terminal")),
         (tr("运行时间", "Uptime"), uptime(usage.get("uptime"))),
         (
             tr("平均负载（1、5、15 分钟）", "Load average (1, 5, 15 min)"),

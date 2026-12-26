@@ -56,7 +56,7 @@ class DesktopTests(unittest.TestCase):
 
 def exercise():
     sys.path.insert(0, str(ROOT))
-    from gi.repository import GLib
+    from gi.repository import GLib, Gtk
 
     import app
     from i18n import tr
@@ -251,8 +251,14 @@ def exercise():
             checks.assertIsNotNone(c.win.get_visible_dialog())
             c.win.get_visible_dialog().force_close()
             c.about()
-            checks.assertIsNotNone(c.win.get_visible_dialog())
-            c.win.get_visible_dialog().force_close()
+            dlg = c.win.get_visible_dialog()
+            checks.assertIsNotNone(dlg)
+            checks.assertEqual(dlg.get_license_type(), Gtk.License.GPL_3_0_ONLY)
+            checks.assertEqual(dlg.get_website(), "https://github.com/Little-W/corepilot")
+            checks.assertIn("CorePilot", dlg.get_debug_info())
+            c.about()
+            checks.assertIs(c.win.get_visible_dialog(), dlg)
+            dlg.force_close()
             failed = False
         except Exception:
             traceback.print_exc()

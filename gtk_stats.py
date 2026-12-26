@@ -14,7 +14,7 @@ from i18n import tr
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gtk, Pango
 
 from gtk_specs import limit_list, limit_name
 from gtk_style import PAGE_MARGIN, choice_factory
@@ -62,6 +62,23 @@ def action(title, callback, *classes, **kw):
     b = Gtk.Button(label=title, css_classes=list(classes), valign=Gtk.Align.CENTER, **kw)
     b.connect("clicked", lambda *_: callback())
     return b
+
+
+def _compact_choice_factory():
+    factory = Gtk.SignalListItemFactory()
+
+    def setup(_factory, item):
+        item.set_child(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END))
+
+    def bind(_factory, item):
+        text = item.get_item().get_string()
+        row_label = item.get_child()
+        row_label.set_label(text)
+        row_label.set_tooltip_text(text)
+
+    factory.connect("setup", setup)
+    factory.connect("bind", bind)
+    return factory
 
 
 def segmented(names, on_select):
@@ -121,8 +138,9 @@ class Dial(Gtk.Button):
             c.arc(cx, cy, radius, start, start + math.pi * 1.4 * frac)
             c.stroke()
 
-    def show_reading(self, key, value, peak, active):
-        title, unit, maximum, scale, n = SERIES[key]
+    def show_reading(self, key, value, peak, active, title=None):
+        default_title, unit, maximum, scale, n = SERIES[key]
+        title = title or default_title
         reading = fmt(value / scale if value is not None else None, n)
         self.title.set_label(title)
         self.unit.set_label(unit)
@@ -153,7 +171,7 @@ class Dashboard(Gtk.ScrolledWindow):
     }
 
     @staticmethod
-    def enrich(r, devices, settings):
+    def enrich(r, devices, settings, gpu_id=None):
         """Add readings to a telemetry sample without polling or waking any device."""
         from math import isfinite
 
@@ -172,18 +190,29 @@ class Dashboard(Gtk.ScrolledWindow):
         settings = settings or {}
         # On the G15, keep tracking the discrete GPU even when it suspends.
         gpus = devices.get("gpus") or []
-        gpu = next((g for g in gpus if g.get("vendor") != "Intel"), gpus[0] if gpus else {})
+        if gpu_id is None:
+            gpu = next((g for g in gpus if g.get("vendor") != "Intel"), gpus[0] if gpus else {})
+        else:
+            gpu = next((g for i, g in enumerate(gpus) if Dashboard.gpu_key(g, i) == gpu_id), {})
+        vendor = gpu.get("vendor")
         if gpu.get("state") in ("suspended", "suspending", "resuming"):
             gpu = {}
+        gpu_load = reading(gpu.get("load"), 100)
+        active_time = reading(gpu.get("active_pct"), 100) if vendor == "Intel" else None
+        use_active_time = gpu_load is None and active_time is not None
         r.update(
             cpu_temp=reading(r.get("temp"), 150),
             gpu_temp=reading(gpu.get("temp"), 150),
-            gpu_load=reading(gpu.get("load"), 100),
+            gpu_load=active_time if use_active_time else gpu_load,
+            gpu_load_kind="active_time" if use_active_time else "load",
             gpu_watts=reading(gpu.get("watts")),
             vram_pct=percent(reading(gpu.get("memory_used")), reading(gpu.get("memory_total"))),
         )
         fans = devices.get("fans") or []
         for role in ("cpu", "gpu"):
+            if role == "gpu" and vendor == "Intel":
+                r["gpu_fan_pct"] = reading(gpu.get("fan_pct"), 100)
+                continue
             fan = max(
                 (f for f in fans if role in f.get("name", "").lower().replace("_", " ").split()),
                 key=lambda f: f.get("source") == "alienware_wmi",
@@ -199,12 +228,21 @@ class Dashboard(Gtk.ScrolledWindow):
             r[f"{role}_fan_pct"] = ratio
         return r
 
+    @staticmethod
+    def gpu_key(gpu, index):
+        return gpu.get("pci") or f"{gpu.get('vendor', 'GPU')}:{index}"
+
     def __init__(self, reset, details):
         super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
         self.history = deque(maxlen=1210)
         self.peaks = {}
         self.limits = {}
         self._selected = {k: v[0] for k, v in self.GROUPS.items()}
+        self.gpu_id = None
+        self.gpu_entries = []
+        self.gpu_devices = {}
+        self.gpu_settings = {}
+        self.gpu_selecting = False
         self.group = "性能"
         main = box(True, 16, PAGE_MARGIN)
         self.set_child(main)
@@ -226,6 +264,35 @@ class Dashboard(Gtk.ScrolledWindow):
         toolbar.append(self.period)
         toolbar.append(action(tr("重置峰值", "Reset peaks"), reset, "flat"))
         main.append(toolbar)
+        dials_section = box(True, gap=6)
+        self.gpu_bar = box(gap=10, visible=False)
+        self.gpu_selector = box(gap=4, valign=Gtk.Align.CENTER)
+        self.gpu_selector.append(
+            Gtk.Image(icon_name="video-display-symbolic", pixel_size=15, css_classes=["dim-label"])
+        )
+        self.gpu_choice = Gtk.DropDown(valign=Gtk.Align.CENTER)
+        self.gpu_choice.add_css_class("flat")
+        self.gpu_choice.set_factory(_compact_choice_factory())
+        self.gpu_choice.set_list_factory(choice_factory())
+        self.gpu_choice.set_tooltip_text(
+            tr("选择系统页监测的显卡", "Select the GPU monitored on the System tab")
+        )
+        self.gpu_choice.connect("notify::selected", self._select_gpu)
+        self.gpu_selector.append(self.gpu_choice)
+        self.gpu_bar.append(self.gpu_selector)
+        self.gpu_status = label(
+            "",
+            "caption",
+            "dim-label",
+            "numeric",
+            xalign=1,
+            hexpand=True,
+            ellipsize=Pango.EllipsizeMode.END,
+            valign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self.gpu_bar.append(self.gpu_status)
+        dials_section.append(self.gpu_bar)
         line = box(gap=10, homogeneous=True)
         self.dials = []
         for i, color in enumerate(COLORS):
@@ -233,15 +300,15 @@ class Dashboard(Gtk.ScrolledWindow):
             w.connect("clicked", lambda _, n=i: self.choose(self.GROUPS[self.group][n]))
             self.dials.append(w)
             line.append(w)
-        main.append(line)
+        dials_section.append(line)
+        main.append(dials_section)
         trend = box(True, 6, 0, css_classes=["card", "inset"])
         head = box()
         self.metric = Gtk.DropDown.new_from_strings([t[0] for t in SERIES.values()])
+        self.metric_selecting = False
         self.metric.set_list_factory(choice_factory())
         self.metric.add_css_class("flat")
-        self.metric.connect(
-            "notify::selected", lambda obj, _: self.choose(tuple(SERIES)[obj.get_selected()])
-        )
+        self.metric.connect("notify::selected", self._metric_changed)
         head.append(self.metric)
         self.legend = label("", "caption", "numeric", xalign=0, hexpand=True)
         self.span = label("", "dim-label", "caption")
@@ -285,6 +352,91 @@ class Dashboard(Gtk.ScrolledWindow):
             self.group = group
             self.refresh()
 
+    def set_devices(self, devices, settings):
+        self.gpu_devices, self.gpu_settings = devices or {}, settings or {}
+        gpus = self.gpu_devices.get("gpus") or []
+        entries = [
+            (self.gpu_key(gpu, index), gpu.get("name") or gpu.get("vendor") or f"GPU {index}")
+            for index, gpu in enumerate(gpus)
+        ]
+        if entries != self.gpu_entries:
+            old = self.gpu_id
+            self.gpu_entries = entries
+            keys = [key for key, _ in entries]
+            if old not in keys:
+                self.gpu_id = next(
+                    (
+                        self.gpu_key(gpu, i)
+                        for i, gpu in enumerate(gpus)
+                        if gpu.get("vendor") != "Intel"
+                    ),
+                    keys[0] if keys else None,
+                )
+            self.gpu_selecting = True
+            try:
+                self.gpu_choice.set_model(Gtk.StringList.new([name for _, name in entries]))
+                if self.gpu_id in keys:
+                    self.gpu_choice.set_selected(keys.index(self.gpu_id))
+            finally:
+                self.gpu_selecting = False
+            if old is not None and old != self.gpu_id:
+                self._gpu_changed()
+        self._gpu_status()
+
+    def _update_gpu_bar(self):
+        in_system = self.group == "系统"
+        multi_gpu = len(self.gpu_entries) > 1
+        has_status = bool(self.gpu_status.get_label())
+        self.gpu_selector.set_visible(multi_gpu)
+        self.gpu_status.set_xalign(1 if multi_gpu else 0)
+        self.gpu_status.set_visible(has_status)
+        self.gpu_bar.set_visible(in_system and (multi_gpu or has_status))
+
+    def _select_gpu(self, dropdown, *_):
+        index = dropdown.get_selected()
+        if self.gpu_selecting or index >= len(self.gpu_entries):
+            return
+        selected = self.gpu_entries[index][0]
+        if selected != self.gpu_id:
+            self.gpu_id = selected
+            self._gpu_changed()
+            self._gpu_status()
+
+    def _gpu_status(self):
+        gpu = next(
+            (
+                g
+                for i, g in enumerate(self.gpu_devices.get("gpus", ()))
+                if self.gpu_key(g, i) == self.gpu_id
+            ),
+            {},
+        )
+        readings = []
+        awake = gpu.get("state") not in ("suspended", "suspending", "resuming")
+        active = gpu.get("active_pct")
+        mhz = gpu.get("mhz")
+        if awake and type(active) in (int, float) and math.isfinite(active) and 0 <= active <= 100:
+            readings.append(tr("活跃时间 {}%", "Active time {}%").format(fmt(active, 1)))
+        if awake and type(mhz) in (int, float) and math.isfinite(mhz) and mhz >= 0:
+            readings.append(tr("频率 {} MHz", "Clock {} MHz").format(fmt(mhz)))
+        if gpu.get("state") in ("suspended", "suspending"):
+            readings.append(tr("显卡已休眠", "GPU suspended"))
+        self.gpu_status.set_label("   ·   ".join(readings))
+        self._update_gpu_bar()
+
+    def _gpu_changed(self):
+        keys = ("gpu_temp", "gpu_fan_pct", "gpu_load", "gpu_watts", "vram_pct")
+        for key in keys:
+            self.peaks.pop(key, None)
+        for index, record in enumerate(self.history):
+            self.history[index] = dict(record, **dict.fromkeys(keys))
+        if self.history:
+            current = self.enrich(self.history[-1], self.gpu_devices, self.gpu_settings, self.gpu_id)
+            for key in keys:
+                if current.get(key) is not None:
+                    self.peaks[key] = current[key]
+        self.refresh()
+
     def choose(self, key):
         group = next(name for name, keys in self.GROUPS.items() if key in keys)
         if group == self.group and key == self._selected[group]:
@@ -293,6 +445,11 @@ class Dashboard(Gtk.ScrolledWindow):
         self._selected[group] = key
         self.groups[group].set_active(True)
         self.refresh()
+
+    def _metric_changed(self, dropdown, *_):
+        index = dropdown.get_selected()
+        if not self.metric_selecting and index < len(SERIES):
+            self.choose(tuple(SERIES)[index])
 
     def reset(self):
         self.peaks.clear()
@@ -314,17 +471,37 @@ class Dashboard(Gtk.ScrolledWindow):
             self.refresh()
 
     def refresh(self):
+        self._update_gpu_bar()
         r = self.history[-1] if self.history else {}
         key = self._selected[self.group]
+        gpu_title = (
+            tr("GPU 活跃时间", "GPU active time")
+            if r.get("gpu_load_kind") == "active_time"
+            else SERIES["gpu_load"][0]
+        )
         for w, k in zip(self.dials, self.GROUPS[self.group]):
-            w.show_reading(k, r.get(k), self.peaks.get(k), k == key)
+            w.show_reading(
+                k, r.get(k), self.peaks.get(k), k == key, gpu_title if k == "gpu_load" else None
+            )
         self.dials[0].set_tooltip_text(
             tr("忙碌时的平均频率", "Average frequency while active")
             if r.get("precise")
             else tr("系统频率估算值", "Estimated CPU frequency")
         ) if self.group == "性能" else self.dials[0].set_tooltip_text(None)
+        if self.group == "系统" and r.get("gpu_load_kind") == "active_time":
+            self.dials[0].set_tooltip_text(
+                tr("根据显卡未进入 RC6 休眠的时间计算", "Time the GPU spent outside RC6 sleep")
+            )
         _, unit, maximum, scale, _ = SERIES[key]
-        self.metric.set_selected(tuple(SERIES).index(key))
+        self.metric_selecting = True
+        try:
+            model = self.metric.get_model()
+            index = tuple(SERIES).index("gpu_load")
+            if model.get_string(index) != gpu_title:
+                model.splice(index, 1, [gpu_title])
+            self.metric.set_selected(tuple(SERIES).index(key))
+        finally:
+            self.metric_selecting = False
         self.hover(self.pointer)
         self.span.set_label(tr("上限 ", "Max ") + fmt(maximum / scale) + " " + unit)
         self.chart.queue_draw()
@@ -337,7 +514,7 @@ class Dashboard(Gtk.ScrolledWindow):
                 row.append(label(tr("核心 {}", "Core {}").format(c["id"]), "caption"))
                 bar = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
                 row.append(bar)
-                text = label("", "caption", "numeric")
+                text = label("", "caption", "numeric", ellipsize=Pango.EllipsizeMode.END)
                 row.append(text)
                 self.grid.attach(row, i % 2, i // 2, 1, 1)
                 self.cores.append((bar, text))

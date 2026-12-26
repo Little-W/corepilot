@@ -328,7 +328,11 @@ class Devices(Gtk.Box):
                     key += (i,)
                 slots[key] = m
                 entries.append((key, label[:20] + "…" if len(label) > 21 else label))
-            return specs.memory(board, slots.get(self._pick(entries), {}), usage)
+            return specs.memory(
+                {**board, "firmware_memory": self.data.get("firmware_memory")},
+                slots.get(self._pick(entries), {}),
+                usage,
+            )
         if self.section == "graphics":
             cards = self.data.get("graphics") or {}
             entries = [(pci, f"GPU {i}") for i, pci in enumerate(cards)]

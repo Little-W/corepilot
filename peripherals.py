@@ -26,6 +26,30 @@ _POWER_LIMITS = {
     "power.default_limit": "power_limit_default",
     "power.max_limit": "power_limit_max",
 }
+_NVIDIA_CLOCK_REASONS = {
+    0x001: "idle",
+    0x002: "application_clock",
+    0x004: "power",
+    0x008: "hardware",
+    0x010: "sync_boost",
+    0x020: "temperature",
+    0x040: "hardware_temperature",
+    0x080: "power_brake",
+    0x100: "display_clock",
+    0x200: "board",
+    0x400: "reliability",
+}
+
+
+def nvidia_clock_reasons(raw):
+    """Return stable names for the active NVML clock event bits."""
+    if type(raw) is not int or not 0 <= raw < 1 << 64:
+        return []
+    names = [name for bit, name in _NVIDIA_CLOCK_REASONS.items() if raw & bit]
+    unknown = raw & ~sum(_NVIDIA_CLOCK_REASONS)
+    if unknown:
+        names.append(f"0x{unknown:X}")
+    return names
 
 
 def _paths(root, pattern):
@@ -208,6 +232,7 @@ def _devices():
                 "active_pct",
                 "memory_load",
                 "pstate",
+                "clock_reasons",
             )
         )
         gpu.update(
@@ -237,7 +262,7 @@ def _active(gpu):
     return gpu["state"] == "active"
 
 
-def _smi_query(limits):
+def _smi_query(limits, reasons):
     fields = (
         "pci.bus_id,name,temperature.gpu,utilization.gpu,clocks.current.graphics,"
         "clocks.current.memory,memory.used,memory.total,power.draw,fan.speed,"
@@ -245,6 +270,8 @@ def _smi_query(limits):
     )
     if limits:
         fields += "," + ",".join(_POWER_LIMITS)
+    if reasons:
+        fields += ",clocks_throttle_reasons.active"
     return subprocess.run(
         [_SMI, "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
         stdin=subprocess.DEVNULL,
@@ -270,7 +297,7 @@ def _nvidia_rows(devices, output):
         "memory_load",
     )
     for row in csv.reader(output.splitlines(), skipinitialspace=True):
-        if len(row) not in (12, 12 + len(_POWER_LIMITS)):
+        if len(row) not in (12, 13, 12 + len(_POWER_LIMITS), 13 + len(_POWER_LIMITS)):
             continue
         gpu = devices.get(row[0].strip().lower()[-12:])
         if not gpu or gpu["vendor"] != "NVIDIA":
@@ -281,8 +308,15 @@ def _nvidia_rows(devices, output):
             value = _smi_value(raw)
             if value is not None:
                 gpu[key] = value
-        for key, raw in zip(_POWER_LIMITS.values(), row[12:]):
+        for key, raw in zip(_POWER_LIMITS.values(), row[12:15] if len(row) >= 15 else ()):
             gpu[key] = _smi_value(raw)
+        if len(row) in (13, 16):
+            try:
+                raw = int(row[-1].strip(), 0)
+                if 0 <= raw < 1 << 64:
+                    gpu["clock_reasons"] = raw
+            except ValueError:
+                pass
 
 
 def _dpm(path):
@@ -323,6 +357,7 @@ class Peripherals:
         self._counters = {}
         self._retry = 0
         self._limits_retry = 0
+        self._reasons_retry = 0
         self._previous = {}
 
     def _nvidia(self, devices):
@@ -332,16 +367,29 @@ class Peripherals:
         # nvidia-smi 可能枚举所有显卡，降级查询前也要重新检查休眠状态。
         if not all(_active(gpu) for gpu in targets):
             return
-        limits = time.monotonic() >= self._limits_retry
-        try:
-            output = _smi_query(limits)
-        except subprocess.CalledProcessError:
-            if not limits:
-                raise
-            if not all(_active(gpu) for gpu in targets):
+        now = time.monotonic()
+        limits = now >= self._limits_retry
+        reasons = now >= self._reasons_retry
+        attempts = [(limits, reasons)]
+        if reasons:
+            attempts.append((limits, False))
+        if limits:
+            attempts.append((False, reasons))
+        if limits and reasons:
+            attempts.append((False, False))
+        for index, (try_limits, try_reasons) in enumerate(attempts):
+            if index and not all(_active(gpu) for gpu in targets):
                 return
-            output = _smi_query(False)
-            self._limits_retry = time.monotonic() + 300
+            try:
+                output = _smi_query(try_limits, try_reasons)
+                if limits and not try_limits:
+                    self._limits_retry = now + 300
+                if reasons and not try_reasons:
+                    self._reasons_retry = now + 300
+                break
+            except subprocess.CalledProcessError:
+                if index == len(attempts) - 1:
+                    raise
         _nvidia_rows(devices, output)
 
     def _rate(self, path):

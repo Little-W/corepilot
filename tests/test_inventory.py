@@ -60,6 +60,7 @@ class SimulatedInventory(unittest.TestCase):
         self.online.return_value = "0-1\n"
         self.run = self.enterContext(patch.object(subprocess, "run"))
         self.run.return_value.stdout = ""
+        self.enterContext(patch.object(inv, "system_details", return_value={}))
         self.cpu = self.enterContext(patch.object(inv, "cpu_inventory")).read
         self.cpu.side_effect = cpu_info
         self.board = self.enterContext(patch.object(inv, "board_inventory")).read
@@ -387,3 +388,53 @@ class SampleTests(SimulatedInventory):
         self.assertEqual(second["cpu"], cpu_info())
         self.assertEqual(second["board"], {"recovered": True})
         self.assertEqual(second["graphics"], {"ready": True})
+
+
+class SystemDetailsTests(unittest.TestCase):
+    def test_collects_optional_versions_and_handles_missing_tools(self):
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(inv.os, "access", return_value=True),
+            patch.object(inv.subprocess, "run") as run,
+        ):
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, stdout="plasmashell 6.8.4\n"),
+                subprocess.CompletedProcess([], 0, stdout="zypper 1.14\n"),
+            ]
+            result = inv.system_details({"desktop": "KDE", "os_id": "opensuse-tumbleweed"})
+            self.assertEqual(
+                result,
+                {
+                    "desktop_version": "plasmashell 6.8.4",
+                    "package_manager": "Zypper",
+                    "package_manager_version": "zypper 1.14",
+                },
+            )
+            self.assertTrue(all(c.kwargs["timeout"] == 2 for c in run.call_args_list))
+            run.side_effect = subprocess.TimeoutExpired("test", 2)
+            self.assertEqual(inv.system_details({"desktop": "KDE", "os_id": "debian"}), {})
+
+    def test_system_details_are_cached_and_explicitly_refreshed(self):
+        with (
+            patch.object(inv, "system_info", return_value={}),
+            patch.object(inv, "_read", return_value=""),
+            patch.object(inv, "usage", return_value={}),
+            patch.object(
+                inv,
+                "system_details",
+                side_effect=[{"desktop_version": "one"}, {"desktop_version": "two"}],
+            ) as details,
+        ):
+            monitor = inv.Inventory()
+            with (
+                patch.object(inv, "enrich"),
+                patch.object(inv.cpu_inventory, "read", return_value={}),
+                patch.object(monitor.gpus, "read", return_value={}),
+                patch.object(monitor.gpus, "invalidate"),
+            ):
+                self.assertEqual(monitor.sample([], False)["system"]["desktop_version"], "one")
+                self.assertEqual(monitor.sample([], False)["system"]["desktop_version"], "one")
+                self.assertEqual(
+                    monitor.sample([], False, refresh=True)["system"]["desktop_version"], "two"
+                )
+            self.assertEqual(details.call_count, 2)

@@ -44,6 +44,11 @@ SERVICES = "services-page"
 def _monitor_table(widget):
     if isinstance(widget, Gtk.ColumnView):
         widget.add_css_class("corepilot-table")
+        parent = widget.get_parent()
+        while parent is not None and not isinstance(parent, Gtk.ScrolledWindow):
+            parent = parent.get_parent()
+        if parent is not None:
+            parent.set_overlay_scrolling(False)
         return
     for child in children(widget):
         _monitor_table(child)
@@ -224,10 +229,13 @@ class Shell:
         if is_english():
             _english_menu(p["menu_button"].get_menu_model())
         self.split = p["split_view"]
-        self.split.set_min_sidebar_width(202)
-        self.split.set_max_sidebar_width(243)
+        self.split.set_min_sidebar_width(260)
+        self.split.set_max_sidebar_width(260)
         self.split.set_sidebar_width_fraction(0.184)
         self.split.set_sidebar_width_unit(Adw.LengthUnit.SP)
+        p["system_about"].set_action_name("app.about-corepilot")
+        p["system_about"].set_tooltip_text(tr("关于 CorePilot", "About CorePilot"))
+        p["system_about"].set_sensitive(True)
         window.add_css_class("corepilot")
         window.set_icon_name("corepilot")
         provider = Gtk.CssProvider()
@@ -389,9 +397,9 @@ class Shell:
             text = summary.get_template_child(summary.__gtype__, "label_heading").get_parent()
             if not hasattr(summary, "_original_widths"):
                 summary._original_widths = graph.props.width_request, text.props.width_request
-            widths = (52, -1) if self.pin.get_active() else summary._original_widths
+            widths = (52, -1)
             graph.props.width_request, text.props.width_request = widths
-            text.set_hexpand(self.pin.get_active())
+            text.set_hexpand(True)
 
     def _sidebar_breakpoint(self, *_):
         # The monitor also uses this breakpoint to simplify tables in narrow windows.

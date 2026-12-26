@@ -1,8 +1,11 @@
 """Desktop language selection, saved profile keys and power service continuity."""
 
 import json
+import locale
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +35,46 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(i18n.language(), "en")
         self.assertEqual(os.environ["LANGUAGE"], "en_US:en")
         self.assertEqual(json.loads(self.path.read_text()), {"language": "zh"})
+
+    def test_chinese_locale_unpacks_c_lc_all_for_pango_glyphs(self):
+        with patch.dict(
+            os.environ,
+            {"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "LC_CTYPE": "C.UTF-8"},
+            clear=False,
+        ):
+            self.path.write_text(json.dumps({"language": "zh"}))
+            i18n.configure()
+            self.assertNotIn("LC_ALL", os.environ)
+            self.assertEqual(os.environ["LANGUAGE"], "zh_CN:zh")
+            self.assertEqual(os.environ["LC_NUMERIC"], "C.UTF-8")
+            try:
+                locale.setlocale(locale.LC_CTYPE, "zh_CN.UTF-8")
+                has_zh = True
+            except locale.Error:
+                has_zh = False
+            if has_zh:
+                self.assertTrue(os.environ["LC_CTYPE"].startswith("zh_CN"))
+                self.assertTrue(os.environ["LANG"].startswith("zh_CN"))
+                probe = (
+                    "import i18n; i18n.configure(); import gi; "
+                    "gi.require_version('Pango', '1.0'); from gi.repository import Pango; "
+                    "print(Pango.Language.get_default().to_string())"
+                )
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith(("LANG", "LC_", "COREPILOT_LANGUAGE"))
+                }
+                env.update(
+                    LANG="C.UTF-8",
+                    LC_ALL="C.UTF-8",
+                    LC_CTYPE="C.UTF-8",
+                    XDG_CONFIG_HOME=str(self.root),
+                )
+                result = subprocess.check_output(
+                    [sys.executable, "-B", "-c", probe], env=env, text=True
+                )
+                self.assertEqual(result.strip(), "zh-cn")
 
     def test_unreadable_settings_do_not_get_replaced(self):
         i18n.configure()

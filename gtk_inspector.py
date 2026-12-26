@@ -13,11 +13,25 @@ from gi.repository import Adw, Gtk, Pango
 from gtk_controls import button, group, note, page_body
 from gtk_specs import limit_list, limit_name
 from gtk_style import reading
+from peripherals import nvidia_clock_reasons
 
 _DOMAINS = {
     "CORE": tr("处理器核心", "CPU cores"),
     "GPU": tr("集成显卡", "Integrated GPU"),
     "RING": tr("环形总线", "Ring bus"),
+}
+_NVIDIA_REASONS = {
+    "idle": tr("显卡空闲", "GPU idle"),
+    "application_clock": tr("应用设置的频率", "Application clock setting"),
+    "power": tr("功率上限", "Power limit"),
+    "hardware": tr("硬件降频", "Hardware slowdown"),
+    "sync_boost": tr("同步加速", "Sync boost"),
+    "temperature": tr("温度限制", "Thermal limit"),
+    "hardware_temperature": tr("硬件温度限制", "Hardware thermal limit"),
+    "power_brake": tr("外部供电限制", "External power brake"),
+    "display_clock": tr("显示频率设置", "Display clock setting"),
+    "board": tr("显卡板卡限制", "GPU board limit"),
+    "reliability": tr("可靠性限制", "Reliability limit"),
 }
 
 
@@ -99,6 +113,7 @@ class Inspector(Gtk.ScrolledWindow):
         self.maxima = {}
         self.history = {}
         self.latest = {}
+        self.gpus = []
         body = page_body(self)
         body.set_spacing(16)
         self.stack = Gtk.Stack(
@@ -203,6 +218,9 @@ class Inspector(Gtk.ScrolledWindow):
                 section.add(row)
                 rows.append(value)
             self.reasons[domain] = (code, *rows)
+        self.nvidia = _column()
+        self.nvidia_rows = {}
+        page.append(self.nvidia)
         explanation = _label("caption", "dim-label")
         explanation.set_label(
             tr(
@@ -220,8 +238,10 @@ class Inspector(Gtk.ScrolledWindow):
         self.history.clear()
         self.feed(self.latest)
 
-    def feed(self, r, *, render=True):
+    def feed(self, r, *, devices=None, render=True):
         self.latest = r
+        if devices is not None:
+            self.gpus = [g for g in devices.get("gpus", ()) if g.get("vendor") == "NVIDIA"]
         for thread in r.get("threads", ()):
             temp = thread.get("temp")
             if temp is not None:
@@ -230,6 +250,11 @@ class Inspector(Gtk.ScrolledWindow):
         for domain, reason in r.get("limit_reasons", {}).items():
             for active in reason.get("active", ()):
                 self.history.setdefault(domain, {})[active] = r.get("time", "—")
+        for gpu in self.gpus:
+            if gpu.get("state") == "active":
+                for reason in nvidia_clock_reasons(gpu.get("clock_reasons")):
+                    key = "NVIDIA:" + (gpu.get("pci") or gpu.get("name") or "GPU")
+                    self.history.setdefault(key, {})[reason] = r.get("time", "—")
         if render:
             self._render()
 
@@ -329,3 +354,45 @@ class Inspector(Gtk.ScrolledWindow):
                 or tr("无", "None")
             )
             log.set_label(limit_list(reason.get("logged", ())) or empty)
+        present = set()
+        for gpu in self.gpus:
+            key = gpu.get("pci") or gpu.get("name") or "GPU"
+            present.add(key)
+            if key not in self.nvidia_rows:
+                code = Gtk.Label(css_classes=["caption", "monospace", "dim-label"])
+                section = group(self.nvidia, gpu.get("name") or "NVIDIA GPU", suffix=code)
+                labels = []
+                for title in (tr("当前", "Current"), tr("本次记录", "This session")):
+                    row = Adw.ActionRow(title=title, use_markup=False)
+                    value = _label("caption")
+                    value.set_justify(Gtk.Justification.RIGHT)
+                    value.set_xalign(1)
+                    value.set_selectable(True)
+                    reading(value)
+                    row.add_suffix(value)
+                    section.add(row)
+                    labels.append(value)
+                self.nvidia_rows[key] = (section, code, *labels)
+            section, code, current, past = self.nvidia_rows[key]
+            section.set_title(gpu.get("name") or "NVIDIA GPU")
+            raw = gpu.get("clock_reasons") if gpu.get("state") == "active" else None
+            valid = type(raw) is int and 0 <= raw < 1 << 64
+            active = nvidia_clock_reasons(raw)
+            code.set_label(f"0x{raw:X}" if valid else tr("无法读取", "Unavailable"))
+            current.set_label(
+                "\n".join(_NVIDIA_REASONS.get(name, name) for name in active)
+                or (tr("无", "None") if valid else tr("暂无数据", "No data"))
+            )
+            current.set_css_classes(
+                ["warning"] if any(name != "idle" for name in active) else ["dim-label"]
+            )
+            past.set_label(
+                "\n".join(
+                    f"{_NVIDIA_REASONS.get(name, name)}    {when}"
+                    for name, when in self.history.get("NVIDIA:" + key, {}).items()
+                )
+                or tr("无", "None")
+            )
+        for key in self.nvidia_rows.keys() - present:
+            section, *_ = self.nvidia_rows.pop(key)
+            self.nvidia.remove(section)

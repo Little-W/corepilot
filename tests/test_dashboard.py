@@ -129,6 +129,63 @@ class DashboardTests(unittest.TestCase):
         by_title = {series[0]: key for key, series in SERIES.items()}
         return tuple(by_title[dial.title.get_label()] for dial in self.d.dials if dial.get_mapped())
 
+    def test_gpu_selection_uses_the_selected_device_and_separate_history(self):
+        d = self.d
+        info = devices()
+        info["gpus"][0].update(pci="0000:00:02.0", name="Intel UHD", active_pct=32, mhz=600)
+        info["gpus"][1].update(pci="0000:01:00.0", name="NVIDIA RTX")
+        d.set_devices(info, {"dell_fan_gpu_max": 4700})
+        d.feed(d.enrich(sample(1), info, {"dell_fan_gpu_max": 4700}, d.gpu_id))
+        self.assertEqual(d.gpu_id, "0000:01:00.0")
+        self.assertFalse(d.gpu_bar.get_visible())
+        d.switch(1)
+        self.assertFalse(d.gpu_bar.get_visible())
+        d.switch(2)
+        self.assertTrue(d.gpu_bar.get_visible())
+        self.assertTrue(d.gpu_selector.get_visible())
+        self.assertEqual(d.history[-1]["gpu_load"], 24)
+        d.gpu_choice.set_selected(0)
+        self.assertEqual(d.gpu_id, "0000:00:02.0")
+        self.assertEqual(d.history[-1]["gpu_load"], 99)
+        self.assertIsNone(d.history[-1]["gpu_fan_pct"])
+        self.assertIn("活跃时间 32.0%", d.gpu_status.get_label())
+        self.assertIn("600 MHz", d.gpu_status.get_label())
+        self.assertIsNone(d.history[0]["gpu_load"])
+        self.assertEqual(d.history[0]["mhz"], 3300)
+        self.assertEqual(d.peaks["gpu_load"], 99)
+        info["gpus"][0]["load"] = None
+        d.set_devices(info, {})
+        d.feed(d.enrich(sample(1.5), info, {}, d.gpu_id))
+        d.refresh()
+        self.assertEqual(d.history[-1]["gpu_load"], 32)
+        self.assertEqual(d.dials[0].title.get_label(), "GPU 活跃时间")
+        self.assertEqual(
+            d.metric.get_model().get_string(tuple(SERIES).index("gpu_load")), "GPU 活跃时间"
+        )
+        self.assertIn("RC6", d.dials[0].get_tooltip_text())
+        info["gpus"][0]["state"] = "suspended"
+        d.set_devices(info, {})
+        d.feed(d.enrich(sample(2), info, {}, d.gpu_id))
+        self.assertIsNone(d.history[-1]["gpu_load"])
+        self.assertIn("显卡已休眠", d.gpu_status.get_label())
+        self.assertIsNone(d.history[-1]["gpu_fan_pct"])
+        d.switch(0)
+        self.assertFalse(d.gpu_bar.get_visible())
+
+    def test_gpu_selection_fits_narrow_window(self):
+        info = devices()
+        info["gpus"][0].update(pci="0000:00:02.0", name="Intel UHD Graphics Long Model Name")
+        info["gpus"][1].update(pci="0000:01:00.0", name="NVIDIA GeForce RTX 3060 Laptop GPU", mhz=1200)
+        self.d.set_devices(info, {})
+        self.d.feed(self.d.enrich(sample(), info, {}, self.d.gpu_id))
+        self.d.switch(2)
+        self.present(width=610, height=700)
+        self.assertTrue(self.d.gpu_bar.get_visible())
+        self.assertEqual(self.window.get_width(), 610)
+        self.assertLessEqual(
+            self.d.get_hadjustment().get_upper(), self.d.get_hadjustment().get_page_size() + 1
+        )
+
     def assert_reading(self, key):
         d = self.d
         title, unit, _, scale, precision = SERIES[key]
@@ -286,6 +343,10 @@ class DashboardTests(unittest.TestCase):
 
     def test_compact_mode(self):
         d = self.d
+        info = devices()
+        info["gpus"][0].update(pci="0000:00:02.0", name="Intel UHD")
+        info["gpus"][1].update(pci="0000:01:00.0", name="NVIDIA RTX", mhz=1200)
+        d.set_devices(info, {})
         cores = d.grid.get_ancestor(Adw.PreferencesGroup)
         cores.set_visible(False)
         d.reason.get_parent().set_visible(False)

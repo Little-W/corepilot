@@ -24,6 +24,7 @@ import gpu_boost
 import gpu_target
 import helper
 import memory_rom
+import memory_timing
 import profiles
 from peripherals import Peripherals
 from power_owner import PowerOwner
@@ -51,6 +52,14 @@ def read_board():
     """只向本机桌面账户提供长度受限、可序列化的主板与插槽信息。"""
     try:
         board = board_inventory.read()
+        if isinstance(board, dict):
+            try:
+                timing = memory_timing.read()
+            except Exception:
+                logging.exception("Cannot read memory timings")
+                timing = None
+            if timing:
+                board["memory_timing"] = timing
         if isinstance(board, dict) and len(encode(board)) <= LIMIT:
             return board
     except Exception:

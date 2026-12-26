@@ -79,6 +79,19 @@ class StartupTests(unittest.TestCase):
         self.assertGreater(frames[0][1], 0, frames)
         self.assertEqual({tuple(frame[1:]) for frame in frames}, {tuple(frames[0][1:])}, frames)
 
+    def test_sidebar_reserves_the_expanded_resource_width(self):
+        trace = next(
+            line.removeprefix("sidebar: ")
+            for line in self.run_client("expand").splitlines()
+            if line.startswith("sidebar: ")
+        )
+        frames = json.loads(trace)
+        self.assertGreaterEqual(frames[-1][0], 3_000, frames)
+        self.assertEqual({frame[1] for frame in frames}, {frames[0][1]}, frames)
+
+    def test_about_button_and_list_scrollbars(self):
+        self.run_client("navigation")
+
     def seed_pinned_sidebar(self):
         self.settings.parent.mkdir()
         self.settings.write_text(json.dumps({"sidebar_pinned": True}))
@@ -94,7 +107,7 @@ class StartupTests(unittest.TestCase):
         self.run_client("unpinned")
 
 
-def record_startup():
+def record_startup(expand=False):
     sys.path.insert(0, str(ROOT))
     from gi.repository import GLib
 
@@ -122,6 +135,10 @@ def record_startup():
                     started = now
                     GLib.timeout_add(350, connected)
                     GLib.timeout_add(850, authorized)
+                    if expand:
+                        GLib.timeout_add(
+                            1_450, lambda: (desktop.client.shell.go("performance-page"), False)[1]
+                        )
                     GLib.timeout_add(3_100, finish)
                 frames.append(
                     [
@@ -157,6 +174,58 @@ def record_startup():
     result = desktop.run(["corepilot"])
     print("sidebar:", json.dumps(frames))
     return result or int(desktop.failure or not loaded)
+
+
+def exercise_navigation():
+    sys.path.insert(0, str(ROOT))
+    from gi.repository import Adw, GLib, Gtk
+
+    import app
+    from gtk_host import children
+
+    bridge = Mock(ready=False, send=Mock(return_value=True))
+    desktop = app.setup(
+        app.gtk_host.application(),
+        factory=lambda a, w, cmd: app.Window(a, w, cmd, transport=lambda *_: bridge),
+    )
+    completed = False
+
+    def walk(widget):
+        yield widget
+        for child in children(widget):
+            yield from walk(child)
+
+    def exercise():
+        nonlocal completed
+        try:
+            client = desktop.client
+            button = client.shell.parts["system_about"]
+            assert button.get_action_name() == "app.about-corepilot"
+            assert button.is_sensitive()
+            assert button.get_tooltip_text() in ("关于 CorePilot", "About CorePilot")
+            button.emit("clicked")
+            dialog = client.win.get_visible_dialog()
+            assert isinstance(dialog, Adw.AboutDialog)
+            assert dialog.get_license_type() == Gtk.License.GPL_3_0_ONLY
+            dialog.force_close()
+            for name in ("apps-page", "services-page"):
+                page = client.shell.stack.get_child_by_name(name)
+                tables = [widget for widget in walk(page) if isinstance(widget, Gtk.ColumnView)]
+                assert tables, name
+                for table in tables:
+                    area = table.get_ancestor(Gtk.ScrolledWindow)
+                    assert area is not None and not area.get_overlay_scrolling(), name
+            completed = True
+        except Exception:
+            traceback.print_exc()
+        finally:
+            desktop.quit()
+        return GLib.SOURCE_REMOVE
+
+    desktop.connect("window-added", lambda *_: GLib.timeout_add(800, exercise))
+    GLib.timeout_add_seconds(12, lambda: (desktop.quit(), GLib.SOURCE_REMOVE)[1])
+    result = desktop.run(["corepilot"])
+    return result or int(desktop.failure or not completed)
 
 
 def exercise_sidebar_pin(scenario):
@@ -305,5 +374,9 @@ if __name__ == "__main__":
     if "--child" in sys.argv:
         options = sys.argv[sys.argv.index("--child") + 1 :]
         scenario = options[0] if options else "measure"
-        sys.exit(record_startup() if scenario == "measure" else exercise_sidebar_pin(scenario))
+        if scenario in ("measure", "expand"):
+            sys.exit(record_startup(expand=scenario == "expand"))
+        if scenario == "navigation":
+            sys.exit(exercise_navigation())
+        sys.exit(exercise_sidebar_pin(scenario))
     unittest.main()

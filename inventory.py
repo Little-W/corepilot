@@ -45,7 +45,7 @@ def system_info():
         os_info = platform.freedesktop_os_release()
     except (OSError, ValueError):
         os_info = {}
-    return dict(
+    info = dict(
         name=os_info.get("PRETTY_NAME") or os_info.get("NAME"),
         kernel=f"{platform.system()} {platform.release()}",
         machine=platform.machine(),
@@ -54,6 +54,52 @@ def system_info():
         boot="UEFI" if Path("/sys/firmware/efi").is_dir() else None,
         page_size=os.sysconf("SC_PAGE_SIZE"),
     )
+    for key, value in (
+        ("os_version", os_info.get("VERSION_ID")),
+        ("os_id", os_info.get("ID")),
+        ("os_like", os_info.get("ID_LIKE")),
+        ("kernel_version", platform.version()),
+        ("terminal", os.environ.get("XDG_VTNR")),
+    ):
+        if isinstance(value, str) and value:
+            info[key] = value
+    return info
+
+
+def system_details(info):
+    """Collect optional desktop and package manager versions on the inventory worker."""
+
+    def version(path):
+        try:
+            if not path.is_file() or not os.access(path, os.X_OK):
+                return None
+            result = subprocess.run(
+                [str(path), "--version"], capture_output=True, text=True, timeout=2, check=True
+            )
+            return next(
+                (line.strip()[:200] for line in result.stdout.splitlines() if line.strip()), None
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    result = {}
+    if "kde" in (info.get("desktop") or "").lower():
+        desktop = version(Path("/usr/bin/plasmashell"))
+        if desktop:
+            result["desktop_version"] = desktop
+    distro = " ".join(filter(None, (info.get("os_id"), info.get("os_like")))).lower().split()
+    for ids, program, name in (
+        (("opensuse", "suse", "opensuse-tumbleweed", "opensuse-leap"), "zypper", "Zypper"),
+        (("debian", "ubuntu"), "apt", "APT"),
+        (("fedora", "rhel"), "dnf", "DNF"),
+        (("arch", "manjaro"), "pacman", "Pacman"),
+    ):
+        if any(item in distro for item in ids):
+            package_version = version(Path("/usr/bin") / program)
+            if package_version:
+                result.update(package_manager=name, package_manager_version=package_version)
+            break
+    return result
 
 
 def usage():
@@ -174,11 +220,16 @@ class Inventory:
         self.cpu = {}
         self.gpus = GPUInventory()
         self.system = system_info()
+        self.system_detail = None
         self.board = None
         self.online = None
         self.expiry = 0
 
     def sample(self, gpus, need_board, refresh=False):
+        if refresh:
+            self.system = system_info()
+        if self.system_detail is None or refresh:
+            self.system_detail = system_details(self.system)
         online = _read(_CPU_ONLINE)
         now = time.monotonic()
         if refresh or now >= self.expiry or self.online != online:
@@ -191,7 +242,6 @@ class Inventory:
                 self.cpu = {}
             self.board = None
             if refresh:
-                self.system = system_info()
                 self.gpus.invalidate()
         if need_board and self.board is None:
             try:
@@ -203,7 +253,11 @@ class Inventory:
         except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
             graphics = {}
         return dict(
-            cpu=self.cpu, system=self.system, board=self.board or {}, graphics=graphics, usage=usage()
+            cpu=self.cpu,
+            system={**self.system, **self.system_detail},
+            board=self.board or {},
+            graphics=graphics,
+            usage=usage(),
         )
 
 

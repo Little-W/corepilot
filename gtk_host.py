@@ -2,13 +2,12 @@
 """Load the native Mission Center application into the same GTK main context."""
 
 import ctypes
-import locale
 import os
 from pathlib import Path
 
 import gi
 
-from i18n import is_english, tr
+from i18n import apply_locale, is_english, tr
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -48,13 +47,7 @@ def application():
         PATH=str(assets) + ":" + os.environ.get("PATH", os.defpath),
     )
     os.environ.setdefault("COREPILOT_BIN", str(Path.home() / ".local/bin/corepilot"))
-    os.environ["LANGUAGE"] = tr("zh_CN:zh", "en_US:en")
-    for loc in (tr("zh_CN.UTF-8", "en_US.UTF-8"), "C.UTF-8", ""):
-        try:
-            locale.setlocale(locale.LC_MESSAGES, loc)
-            break
-        except locale.Error:
-            pass
+    apply_locale()
     GLib.set_application_name("CorePilot")
     GLib.set_prgname(APP_ID)
     lib = ctypes.CDLL(str(assets / "libcorepilot_monitor.so"))

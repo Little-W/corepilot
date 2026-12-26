@@ -356,6 +356,78 @@ class SpecsTests(unittest.TestCase):
         self.assertNotIn("已安装", [value for _, rows in page.sections for _, value in rows])
         self.check_page(specs.memory(data, occupied, {}), "DIMM B", "\t已安装", "4 GiB")
 
+    def test_memory_timings_distinguish_controller_readings_and_bios_settings(self):
+        data = {
+            "memory_timing": {
+                "source": "intel_memory_controller",
+                "channels": [
+                    {
+                        "controller": 0,
+                        "channel": 0,
+                        "tcl": 22,
+                        "trcd": 22,
+                        "trp": 22,
+                        "tras": 52,
+                        "tcwl": 20,
+                    },
+                    {
+                        "controller": 1,
+                        "channel": 0,
+                        "tcl": 20,
+                        "trcd": 21,
+                        "trp": 21,
+                        "tras": 48,
+                        "tcwl": 18,
+                    },
+                ],
+            },
+            "firmware_memory": {
+                "status": "matched",
+                "values": {"tcl": 22, "trcd_rp": 22, "tras": 52, "tcwl": 0},
+            },
+        }
+        text = self.check_page(
+            specs.memory(data, {}, {}),
+            "内存控制器",
+            "22-22-22-52",
+            "20-21-21-48",
+            "BIOS 保存的时序",
+            "tCWL\t自动",
+        )
+        self.assertIn("tCWL\t20", text)
+        unavailable = self.check_page(specs.memory({}, {}, {}), "运行时序", "当前无法读取")
+        self.assertNotIn("BIOS 保存的时序", unavailable)
+
+        import i18n
+
+        with patch.object(i18n, "_language", "en"):
+            text = specs.memory(data, {}, {}).text()
+            self.assertIn("Current timings", text)
+            self.assertIn("Intel memory controller", text)
+            self.assertIn("Timings saved in BIOS", text)
+            self.assertIn("tCWL\tAutomatic", text)
+
+    def test_system_information_keeps_optional_desktop_and_package_details(self):
+        details = dict(
+            name="Test OS",
+            os_version="1",
+            package_manager="Zypper",
+            package_manager_version="zypper 1.0",
+            kernel_version="build 42",
+            desktop="KDE",
+            desktop_version="plasmashell 6.0",
+            terminal="2",
+        )
+        self.check_page(
+            specs.operating(details, {}),
+            "Test OS",
+            "Zypper",
+            "zypper 1.0",
+            "build 42",
+            "plasmashell 6.0",
+            "虚拟终端\t2",
+        )
+
     def test_system_sessions_uptime_load_and_zero_swap(self):
         for code, label in (("wayland", "Wayland"), ("x11", "X11"), ("tty", "文本终端")):
             with self.subTest(code=code):

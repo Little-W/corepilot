@@ -26,6 +26,22 @@ FAN_CPU = "dell_fan_cpu"
 FAN_GPU = "dell_fan_gpu"
 
 
+class MemoryInventoryTests(unittest.TestCase):
+    def test_board_read_preserves_available_information(self):
+        timing = {"source": "intel_memory_controller", "channels": [{"tcl": 22}]}
+        with (
+            patch.object(service.board_inventory, "read", return_value={"modules": []}),
+            patch.object(service.memory_timing, "read", return_value=timing),
+        ):
+            self.assertEqual(service.read_board(), {"modules": [], "memory_timing": timing})
+        with (
+            patch.object(service.board_inventory, "read", return_value={"modules": []}),
+            patch.object(service.memory_timing, "read", side_effect=OSError("unavailable")),
+            self.assertLogs(level="ERROR"),
+        ):
+            self.assertEqual(service.read_board(), {"modules": []})
+
+
 def policy(*rules, fallback=""):
     return dict(
         enabled=True,

@@ -177,6 +177,27 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(current.get_label(), "—")
         self.assertIn("14:16:59", past.get_label())
 
+    def test_nvidia_clock_limits_and_session_history(self):
+        i = self.view
+        gpu = dict(
+            pci="0000:01:00.0", name="NVIDIA RTX", vendor="NVIDIA", state="active", clock_reasons=0x44
+        )
+        i.feed({"time": "14:00:01"}, devices={"gpus": [gpu]})
+        i.select(2)
+        _, raw, current, past = i.nvidia_rows["0000:01:00.0"]
+        self.assertEqual(raw.get_label(), "0x44")
+        self.assertIn("功率上限", current.get_label())
+        self.assertIn("硬件温度限制", current.get_label())
+        self.assertIn("14:00:01", past.get_label())
+        i.feed({"time": "14:00:02"}, devices={"gpus": [dict(gpu, clock_reasons=0)]})
+        self.assertEqual(current.get_label(), "无")
+        self.assertIn("14:00:01", past.get_label())
+        i.feed({"time": "14:00:03"}, devices={"gpus": [dict(gpu, state="suspended")]})
+        self.assertEqual(raw.get_label(), "无法读取")
+        self.assertEqual(current.get_label(), "暂无数据")
+        i.feed({}, devices={"gpus": []})
+        self.assertEqual(i.nvidia_rows, {})
+
     def test_states(self):
         i = self.view
         i.select(1)
