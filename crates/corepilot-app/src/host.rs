@@ -20,6 +20,13 @@ static MONITOR_LIB: OnceLock<libloading::Library> = OnceLock::new();
 static LAYER_SHELL_LIB: OnceLock<libloading::Library> = OnceLock::new();
 
 pub fn project_root() -> PathBuf {
+    // An explicit dynamic loader can be the executable reported by /proc/self/exe.
+    if let Some(dir) = env::var_os("COREPILOT_CLIENT_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+        && dir.join("monitor/libcorepilot_monitor.so").is_file()
+    {
+        return dir;
+    }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {

@@ -19,6 +19,7 @@ for root in "$scratch"/{archive,rpm,deb}; do
     app="$root/opt/corepilot"
     [[ $(readlink "$root/usr/bin/corepilot") == /opt/corepilot/corepilot ]]
     [[ $("$app/corepilot" --version) == "$version" ]]
+    [[ $("$app/corepilot-service" --version) == "$version" ]]
     gpu_version=$("$app/corepilot-gpu" --version)
     [[ $gpu_version == "CorePilot GPU $version "* ]] || {
         echo "Expected CorePilot GPU $version, found $gpu_version" >&2

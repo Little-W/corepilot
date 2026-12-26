@@ -1920,7 +1920,10 @@ fn main() {
     let _status = app.run_with_args::<&str>(&["corepilot"]);
 
     if *restart_flag.borrow()
-        && let Ok(exe) = env::current_exe()
+        && let Some(exe) = env::var_os("COREPILOT_RELAUNCH")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .or_else(|| env::current_exe().ok())
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;

@@ -573,6 +573,7 @@ fn main() {
     let sub = args.get(1).map(String::as_str).unwrap_or("run");
 
     match sub {
+        "--version" => println!("{}", env!("CARGO_PKG_VERSION")),
         "init-lock" => {
             if let Err(e) = init_lock_file() {
                 eprintln!("{e}");
