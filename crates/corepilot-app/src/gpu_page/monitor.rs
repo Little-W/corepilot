@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use std::collections::VecDeque;
+use std::f64::consts::TAU;
+
+pub(super) fn color(c: &cairo::Context, rgb: gdk::RGBA, a: f64) {
+    c.set_source_rgba(rgb.red().into(), rgb.green().into(), rgb.blue().into(), a);
+}
+pub(super) fn text(c: &cairo::Context, x: f64, y: f64, s: &str, align: f64) {
+    let w = c.text_extents(s).map(|e| e.width()).unwrap_or_default();
+    c.move_to(x - align * w, y);
+    let _ = c.show_text(s);
+}
+pub(super) fn line(c: &cairo::Context, x: f64, y: f64, end_x: f64, end_y: f64) {
+    c.move_to(x, y);
+    c.line_to(end_x, end_y);
+    let _ = c.stroke();
+}
+pub(super) fn dot(c: &cairo::Context, x: f64, y: f64, r: f64) {
+    c.arc(x, y, r, 0., TAU);
+    let _ = c.fill();
+}
+
+struct Reading {
+    at: f64,
+    time: String,
+    values: [Option<f64>; 4],
+}
+
+#[derive(Default)]
+struct Plot {
+    history: VecDeque<Reading>,
+    hover: Option<f64>,
+    fraction: f64,
+    metric: usize,
+}
+
+impl Plot {
+    fn draw(&self, area: &gtk::DrawingArea, c: &cairo::Context, w: f64, h: f64) {
+        let Some(last) = self.history.back() else {
+            return;
+        };
+        let (unit, max) = [("%", 100.), ("°C", 100.), ("GHz", 3.), ("W", 150.)][self.metric];
+        let span = self
+            .history
+            .front()
+            .map(|s| (last.at - s.at).max(4.))
+            .unwrap_or(4.);
+        let mut data: Vec<_> = self.history.iter().map(|s| s.values[self.metric]).collect();
+        let n = data.len();
+        if n > 1
+            && let (Some(a), Some(b)) = (data[n - 2], data[n - 1])
+        {
+            data[n - 1] = Some(a + (b - a) * self.fraction);
+        }
+        let max = data.iter().flatten().copied().fold(max, f64::max);
+        let ink = area.color();
+        let accent = adw::StyleManager::default().accent_color_rgba();
+        c.set_font_size(11.);
+        c.set_line_width(1.);
+        let width = w - 72.;
+        let height = h - 46.;
+        for i in 0..5 {
+            let f = i as f64 / 4.;
+            let (x, y) = (48. + width * f, 14. + height * (1. - f));
+            color(c, ink, 0.12);
+            line(c, 48., y, w - 24., y);
+            line(c, x, 14., x, h - 32.);
+            color(c, ink, 0.76);
+            text(
+                c,
+                41.,
+                y + 4.,
+                &((max * f * 100.).round() / 100.).to_string(),
+                1.,
+            );
+            text(
+                c,
+                x,
+                h - 11.,
+                &format!("{} s", ((f - 1.) * span).round() as i32),
+                0.5,
+            );
+        }
+        let gradient = cairo::LinearGradient::new(0., 14., 0., h - 32.);
+        for (t, a) in [(0., 0.29), (1., 0.02)] {
+            gradient.add_color_stop_rgba(
+                t,
+                accent.red().into(),
+                accent.green().into(),
+                accent.blue().into(),
+                a,
+            );
+        }
+        let segment = |start: f64, end: f64| {
+            color(c, accent, 1.);
+            c.set_line_width(2.4);
+            c.set_line_join(cairo::LineJoin::Round);
+            let _ = c.stroke_preserve();
+            c.line_to(end, h - 32.);
+            c.line_to(start, h - 32.);
+            let _ = c.set_source(&gradient);
+            let _ = c.fill();
+        };
+        let mut nearest = None;
+        let mut distance = f64::MAX;
+        let mut selected = None;
+        let mut start = None;
+        for (s, v) in self.history.iter().zip(data) {
+            if let Some(y) = v {
+                let (x, py) = (
+                    48. + width * (1. + (s.at - last.at) / span),
+                    14. + height * (1. - y / max),
+                );
+                if start.is_none() {
+                    start = Some(x);
+                    c.move_to(x, py)
+                } else {
+                    c.line_to(x, py)
+                }
+                selected = Some((x, py));
+                if let Some(hover) = self.hover
+                    && (x - hover).abs() < distance
+                {
+                    distance = (x - hover).abs();
+                    nearest = Some((x, py, s.time.as_str(), y));
+                }
+            } else if let (Some(x), Some((end, _))) = (start.take(), selected) {
+                segment(x, end);
+            }
+        }
+        if let (Some(x), Some((end, _))) = (start, selected) {
+            segment(x, end);
+        }
+        if let Some((x, y, time, v)) = nearest {
+            color(c, ink, 0.4);
+            c.set_line_width(1.);
+            line(c, x, 14., x, h - 32.);
+            dot(c, x, y, 4.);
+            area.set_tooltip_text(Some(&format!(
+                "{time}    {} {unit}",
+                (v * 1000.).round() / 1000.
+            )));
+        }
+        if let Some((x, y)) = selected {
+            for (r, a) in [(10., 0.2), (5., 1.)] {
+                color(c, accent, a);
+                dot(c, x, y, r)
+            }
+        }
+    }
+}
+
+pub(super) struct Monitor {
+    pub root: gtk::Box,
+    values: Vec<gtk::Label>,
+    more: gtk::Label,
+    plot: Rc<RefCell<Plot>>,
+    animation: adw::TimedAnimation,
+}
+
+impl Monitor {
+    pub fn new() -> Self {
+        let root = vbox(16);
+        let line = hbox(8);
+        line.append(&label(tr("最近 60 秒", "Last 60 seconds"), &["heading"]));
+        let select = choice(&[
+            tr("显卡负载（%）", "GPU load (%)"),
+            tr("温度（°C）", "Temperature (°C)"),
+            tr("核心频率（GHz）", "Core clock (GHz)"),
+            tr("功耗（W）", "Power (W)"),
+        ]);
+        line.append(&select);
+        root.append(&line);
+        let area = gtk::DrawingArea::builder()
+            .content_height(202)
+            .hexpand(true)
+            .build();
+        root.append(&area);
+        let plot = Rc::new(RefCell::new(Plot::default()));
+        let data = plot.clone();
+        area.set_draw_func(move |a, c, w, h| data.borrow().draw(a, c, w as f64, h as f64));
+        let data = plot.clone();
+        let a = area.clone();
+        select.connect_selected_notify(move |dd| {
+            data.borrow_mut().metric = (dd.selected() as usize).min(3);
+            a.queue_draw();
+        });
+        let motion = gtk::EventControllerMotion::new();
+        let data = plot.clone();
+        motion.connect_motion(move |m, x, _| {
+            data.borrow_mut().hover = Some(x);
+            if let Some(a) = m.widget() {
+                a.queue_draw()
+            }
+        });
+        let data = plot.clone();
+        motion.connect_leave(move |m| {
+            data.borrow_mut().hover = None;
+            if let Some(a) = m.widget() {
+                a.set_tooltip_text(None);
+                a.queue_draw()
+            }
+        });
+        area.add_controller(motion);
+        let data = plot.clone();
+        let a = area.downgrade();
+        let target = adw::CallbackAnimationTarget::new(move |f| {
+            data.borrow_mut().fraction = f;
+            if let Some(a) = a.upgrade() {
+                a.queue_draw()
+            }
+        });
+        let animation = adw::TimedAnimation::new(&area, 0., 1., 260, target);
+        let grid = gtk::Grid::builder()
+            .column_homogeneous(true)
+            .row_spacing(15)
+            .css_classes(["card"])
+            .build();
+        let mut values = vec![];
+        for (i, title) in [
+            tr("显卡负载", "GPU load"),
+            tr("核心频率", "Core clock"),
+            tr("显存频率", "VRAM clock"),
+            tr("显存用量", "VRAM usage"),
+            tr("核心电压", "Core voltage"),
+            tr("温度", "Temperature"),
+            tr("功耗", "Power"),
+            tr("风扇转速", "Fan speed"),
+            tr("风扇占空比", "Fan duty cycle"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let item = vbox(4);
+            item.set_margin_start(16);
+            if i < 3 {
+                item.set_margin_top(14)
+            } else if i >= 6 {
+                item.set_margin_bottom(14)
+            }
+            item.append(&label(title, &["caption", "dim-label"]));
+            let value = label("", &["numeric", "heading", "accent"]);
+            item.append(&value);
+            values.push(value);
+            grid.attach(&item, (i % 3) as i32, (i / 3) as i32, 1, 1);
+        }
+        root.append(&grid);
+        let more = label("", &[]);
+        root.append(&more);
+        Self {
+            root,
+            values,
+            more,
+            plot,
+            animation,
+        }
+    }
+
+    pub fn feed(&self, s: &Value) {
+        let clocks = &s["clockspeed"];
+        let vram = &s["vram"];
+        let fan = &s["fan"];
+        let load = s["busy_percent"].as_f64();
+        let mhz = clocks["gpu_clockspeed"].as_f64();
+        let watts = s["power"]["current"]
+            .as_f64()
+            .or(s["power"]["average"].as_f64());
+        let temp = s["temps"]
+            .as_object()
+            .into_iter()
+            .flat_map(|t| t.values())
+            .filter(|s| s["primary"] != false)
+            .find_map(|t| t["current"].as_f64());
+        let at = glib::monotonic_time() as f64 / 1e6;
+        let time = glib::DateTime::now_local()
+            .and_then(|t| t.format("%H:%M:%S"))
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        {
+            let mut data = self.plot.borrow_mut();
+            while data.history.len() >= 120 || data.history.front().is_some_and(|s| at - s.at > 60.)
+            {
+                data.history.pop_front();
+            }
+            data.history.push_back(Reading {
+                at,
+                time,
+                values: [load, temp, mhz.map(|v| v / 1000.), watts],
+            });
+        }
+        let mib = |key: &str| fmt_opt(vram[key].as_f64().map(|v| v / 1048576.), 0);
+        let readings = [
+            format!("{} %", fmt_opt(load, 0)),
+            format!("{} MHz", fmt_opt(mhz, 0)),
+            format!("{} MHz", fmt_opt(clocks["vram_clockspeed"].as_f64(), 0)),
+            format!("{} / {} MiB", mib("used"), mib("total")),
+            format!("{} mV", fmt_opt(s["voltage"]["gpu"].as_f64(), 0)),
+            format!("{} °C", fmt_opt(temp, 1)),
+            format!("{} W", fmt_opt(watts, 2)),
+            format!("{} RPM", fmt_opt(fan["speed_current"].as_f64(), 0)),
+            format!(
+                "{} %",
+                fmt_opt(fan["pwm_current"].as_f64().map(|f| f / 2.55), 1)
+            ),
+        ];
+        for (l, t) in self.values.iter().zip(readings) {
+            l.set_text(if t.starts_with('—') { "—" } else { &t });
+        }
+        let mut extra = vec![];
+        if let Some(temps) = s["temps"].as_object() {
+            for (name, t) in temps {
+                if let Some(v) = t["current"].as_f64() {
+                    extra.push(format!("{}  {v:.1} °C", sensor(&name.to_lowercase())));
+                }
+            }
+        }
+        if let Some(limits) = s["throttle_info"].as_object() {
+            let list = limits
+                .keys()
+                .map(|k| throttle(k))
+                .collect::<Vec<_>>()
+                .join(tr("、", ", "));
+            extra.push(format!(
+                "{}  {}",
+                tr("当前限制", "Active limits"),
+                if list.is_empty() {
+                    tr("无", "None")
+                } else {
+                    &list
+                }
+            ));
+        }
+        if let Some(states) = s["active_power_states"].as_object() {
+            for (key, state) in states {
+                if let Some(v) = state["Index"].as_u64() {
+                    let title = match key.as_str() {
+                        "core" => tr("核心", "Core"),
+                        "memory" => tr("显存", "VRAM"),
+                        _ => key.as_str(),
+                    };
+                    extra.push(format!("{title}  P{v}"))
+                }
+            }
+        }
+        self.more.set_text(&extra.join("     "));
+        self.more.set_visible(!extra.is_empty());
+        self.animation.reset();
+        self.animation.play();
+    }
+}
+fn sensor(key: &str) -> &str {
+    match key {
+        "edge" => tr("核心边缘", "GPU edge"),
+        "junction" => tr("核心热点", "GPU hotspot"),
+        "gpu" => tr("GPU 核心", "GPU core"),
+        "gpu hotspot" => tr("GPU 热点", "GPU hotspot"),
+        "hotspot" => tr("GPU 热点", "GPU hotspot"),
+        "mem" => tr("显存", "VRAM"),
+        "vram" => tr("显存", "VRAM"),
+        "mctrl" => tr("显存控制器", "VRAM controller"),
+        "pcie" => "PCIe",
+        "pkg" => tr("封装", "Package"),
+        "skin" => tr("外壳", "Case"),
+        "soc" => "SoC",
+        "northbridge" => tr("北桥", "Northbridge"),
+        "vrgfx" => tr("核心供电", "GPU voltage regulator"),
+        "vrmem" => tr("显存供电", "VRAM voltage regulator"),
+        "vrsoc" => tr("SoC 供电", "SoC voltage regulator"),
+        "display" => tr("显示引擎", "Display engine"),
+        "video" => tr("视频引擎", "Video engine"),
+        "host" => tr("主机接口", "Host interface"),
+        "sm" => tr("流式多处理器（SM）", "Streaming multiprocessor (SM)"),
+        _ => key,
+    }
+}
+fn throttle(key: &str) -> &str {
+    match key {
+        "SW_POWER_CAP" => tr("软件功率限制", "Software power limit"),
+        "SW_THERMAL_SLOWDOWN" => tr("软件温度限制", "Software thermal limit"),
+        "HW_SLOWDOWN" => tr("硬件降频", "Hardware slowdown"),
+        "HW_THERMAL_SLOWDOWN" => tr("硬件温度限制", "Hardware thermal limit"),
+        "HW_POWER_BRAKE_SLOWDOWN" => tr("外部供电限制", "External power limit"),
+        "APPLICATIONS_CLOCKS_SETTING" => tr("应用频率设置", "Application clock settings"),
+        "SYNC_BOOST" => tr("同步加速", "Sync Boost"),
+        "DISPLAY_CLOCK_SETTING" => tr("显示频率设置", "Display clock settings"),
+        "pl1" => tr("持续功率限制（PL1）", "Sustained power limit (PL1)"),
+        "pl2" => tr("短时功率限制（PL2）", "Short-term power limit (PL2)"),
+        "pl4" => tr("瞬时功率限制（PL4）", "Peak power limit (PL4)"),
+        "thermal" => tr("温度限制", "Thermal limit"),
+        "prochot" => tr("处理器高温", "Processor overheating"),
+        "vr_thermalert" => tr("供电模块温度限制", "Voltage regulator thermal limit"),
+        _ => key,
+    }
+}
