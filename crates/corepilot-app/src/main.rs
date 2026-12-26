@@ -1194,7 +1194,7 @@ fn main() {
                             sh.toast(tr("此位置尚未保存方案。", "No profile saved here."));
                         }
                     }
-                    _ => sh.win.present(),
+                    _ => present_window(&sh.win, None),
                 })
             };
             dispatcher.replace(Some(dispatch.clone()));
@@ -1216,11 +1216,12 @@ fn main() {
             // System tray icons
             let sh_tray_act = sh.clone();
             let tray_state = state.clone();
-            let main_tray = Tray::new(app_ref.dbus_connection(), false, move |_, _| {
-                if sh_tray_act.win.is_visible() && can_hide(&tray_state.borrow()) {
-                    sh_tray_act.win.set_visible(false);
+            let main_tray = Tray::new(app_ref.dbus_connection(), false, move |click| {
+                let win = &sh_tray_act.win;
+                if click.secondary && win.is_active() && can_hide(&tray_state.borrow()) {
+                    win.set_visible(false);
                 } else {
-                    sh_tray_act.win.present();
+                    present_window(win, click.startup_id.as_deref());
                 }
             });
             *tray_slot_c.borrow_mut() = Some((main_tray.clone(), None));
@@ -1859,7 +1860,7 @@ fn main() {
                             .unwrap_or(true);
                         if enabled && power.is_none() {
                             let panel = quick_action.clone();
-                            *power = Some(Tray::new(None, true, move |x, y| panel(x, y)));
+                            *power = Some(Tray::new(None, true, move |click| panel(click.x, click.y)));
                         } else if !enabled && let Some(t) = power.take() {
                             t.close();
                         }
@@ -2126,6 +2127,14 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         can_capture(&st),
         available && !st.startup.is_empty(),
     );
+}
+
+fn present_window(win: &adw::ApplicationWindow, startup_id: Option<&str>) {
+    if let Some(id) = startup_id {
+        win.set_startup_id(id);
+    }
+    win.unminimize();
+    win.present();
 }
 
 fn can_hide(st: &AppState) -> bool {

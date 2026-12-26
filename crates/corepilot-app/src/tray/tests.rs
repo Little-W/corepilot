@@ -146,10 +146,14 @@ fn session_menus_items_and_host() {
             };
             let owner = own_watcher();
             let coordinates = Rc::new(Cell::new(None));
-            let main = Tray::new(Some(app.clone()), false, |_, _| {});
+            let activations = Rc::new(RefCell::new(Vec::new()));
+            let main = Tray::new(Some(app.clone()), false, {
+                let activations = activations.clone();
+                move |click| activations.borrow_mut().push((click.secondary, click.startup_id))
+            });
             let power = Tray::new(None, true, {
                 let coordinates = coordinates.clone();
-                move |x, y| coordinates.set(Some((x, y)))
+                move |click| coordinates.set(Some((click.x, click.y)))
             });
             wait_for(|| main.0.host.borrow().registered && power.0.host.borrow().registered);
             assert!(!main.available() && !power.available());
@@ -351,6 +355,23 @@ fn session_menus_items_and_host() {
             .unwrap();
             wait_for(|| coordinates.get().is_some());
             assert_eq!(coordinates.get(), Some((-250, 350)));
+            call(
+                &watcher,
+                &ordinary,
+                ITEM_PATH,
+                ITEM_IFACE,
+                "ProvideXdgActivationToken",
+                ("plasma-test",).to_variant(),
+            )
+            .unwrap();
+            for method in ["Activate", "Activate", "SecondaryActivate"] {
+                call(&watcher, &ordinary, ITEM_PATH, ITEM_IFACE, method, (3, 4).to_variant())
+                    .unwrap();
+            }
+            assert_eq!(
+                *activations.borrow(),
+                [(false, Some("plasma-test".into())), (false, None), (true, None)]
+            );
             let power_properties = get_items(&energy);
             assert_eq!(power_properties["IconName"].str(), Some(POWER_ICON));
             assert_eq!(power_properties["IconPixmap"].n_children(), 0);

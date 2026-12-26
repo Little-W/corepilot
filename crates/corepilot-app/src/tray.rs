@@ -48,6 +48,7 @@ const SNI_XML: &str = r#"
     <property name="ItemIsMenu" type="b" access="read"/>
     <property name="Menu" type="o" access="read"/>
     <method name="ContextMenu"><arg type="i"/><arg type="i"/></method>
+    <method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
     <method name="Activate"><arg type="i"/><arg type="i"/></method>
     <method name="SecondaryActivate"><arg type="i"/><arg type="i"/></method>
     <method name="Scroll"><arg type="i"/><arg type="s"/></method>
@@ -118,6 +119,7 @@ struct TrayInner {
     icon_state: Cell<(Option<i32>, bool)>,
     properties: RefCell<BTreeMap<String, glib::Variant>>,
     menu: RefCell<Menu>,
+    activation: RefCell<Option<(String, String, std::time::Instant)>>,
     host: RefCell<Host>,
     registrations: RefCell<Vec<gio::RegistrationId>>,
     owner: RefCell<Option<gio::OwnerId>>,
@@ -126,6 +128,13 @@ struct TrayInner {
 
 #[derive(Clone)]
 pub struct Tray(Rc<TrayInner>);
+
+pub struct TrayClick {
+    pub x: i32,
+    pub y: i32,
+    pub secondary: bool,
+    pub startup_id: Option<String>,
+}
 
 fn render_badge_pixmap(number: Option<i32>, alert: bool) -> glib::Variant {
     let ty = glib::VariantTy::new("(iiay)").unwrap();
@@ -197,7 +206,7 @@ impl Tray {
     pub fn new(
         app_bus: Option<gio::DBusConnection>,
         power: bool,
-        on_activate: impl Fn(i32, i32) + 'static,
+        on_activate: impl Fn(TrayClick) + 'static,
     ) -> Self {
         let title = if power {
             tr("CorePilot 电源管理", "CorePilot Power")
@@ -215,6 +224,7 @@ impl Tray {
             power,
             bus,
             closed: Cell::new(false),
+            activation: RefCell::new(None),
             icon_state: Cell::new((None, false)),
             properties: RefCell::new(BTreeMap::from([
                 (
@@ -269,7 +279,7 @@ impl Tray {
     fn register(
         &self,
         bus: &gio::DBusConnection,
-        on_activate: impl Fn(i32, i32) + 'static,
+        on_activate: impl Fn(TrayClick) + 'static,
     ) -> Result<(), glib::Error> {
         let info = gio::DBusNodeInfo::for_xml(SNI_XML)?;
         let item = info.lookup_interface(ITEM_IFACE).unwrap();
@@ -278,13 +288,28 @@ impl Tray {
         let properties = inner.clone();
         let registration = bus
             .register_object(ITEM_PATH, &item)
-            .method_call(move |_, _, _, _, method, params, invocation| {
+            .method_call(move |_, sender, _, _, method, params, invocation| {
                 invocation.return_value(None);
-                if matches!(method, "Activate" | "SecondaryActivate")
-                    && inner.upgrade().is_some_and(|tray| !tray.closed.get())
-                {
+                let Some(tray) = inner.upgrade().filter(|t| !t.closed.get()) else {
+                    return;
+                };
+                let sender = sender.unwrap_or_default();
+                if method == "ProvideXdgActivationToken" {
+                    let (id,) = params.get::<(String,)>().unwrap();
+                    tray.activation.replace((!id.is_empty()).then(|| {
+                        (sender.to_owned(), id, std::time::Instant::now())
+                    }));
+                } else if matches!(method, "Activate" | "SecondaryActivate") {
                     let (x, y) = params.get::<(i32, i32)>().unwrap();
-                    on_activate(x, y);
+                    let startup_id = tray.activation.take().and_then(|(from, id, time)| {
+                        (sender == from && time.elapsed().as_secs() < 5).then_some(id)
+                    });
+                    on_activate(TrayClick {
+                        x,
+                        y,
+                        secondary: method == "SecondaryActivate",
+                        startup_id,
+                    });
                 }
             })
             .property(move |_, _, _, _, property| {
@@ -308,6 +333,9 @@ impl Tray {
                 match result {
                     Ok((reply, callbacks)) => {
                         invocation.return_value(reply.as_ref());
+                        if !callbacks.is_empty() {
+                            tray.activation.take();
+                        }
                         for action in callbacks {
                             if tray.closed.get() {
                                 break;

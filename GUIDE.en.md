@@ -100,7 +100,7 @@ Turn on `Enable rules` again after editing the rules. Switching continues in the
 
 ## System tray and quick settings
 
-Click the CorePilot tray icon to show or hide the window. Right-click for profiles and recording. In Preferences, use `Tray icon` to display a live reading and `Show power icon` to add a second icon.
+Left-click the CorePilot tray icon to open the main window or bring it to the front. Middle-click the icon to hide the active window in the tray. Right-click for profiles and recording. In Preferences, use `Tray icon` to display a live reading and `Show power icon` to add a second icon.
 
 Click the power icon, press `Ctrl+Shift+P` or run `corepilot --quick`. Select a profile card or choose a profile from `Custom profiles` to apply it immediately. On KDE Plasma, the pin keeps the panel open.
 
