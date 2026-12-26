@@ -15,6 +15,7 @@ mod inspector_page;
 mod modes_page;
 mod plasma;
 mod prefs_page;
+mod scroll;
 mod shell;
 mod style;
 mod tray;
@@ -778,6 +779,7 @@ fn main() {
             return;
         };
 
+        scroll::install(&win, &sh.stack);
         prefs_page
             .sidebar_pinned
             .bind_property("active", &sh.pin, "active")

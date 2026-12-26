@@ -26,10 +26,12 @@ pub fn project_root() -> PathBuf {
         if dir.join("monitor/libcorepilot_monitor.so").is_file() {
             return dir.to_path_buf();
         }
-        if let Some(p) = dir.parent().and_then(|p| p.parent())
-            && p.join("build/gtk/out/libcorepilot_monitor.so").is_file()
-        {
-            return p.to_path_buf();
+        for p in dir.ancestors().take(4) {
+            if p.join("crates/corepilot-app/Cargo.toml").is_file()
+                && p.join("build/gtk/out/libcorepilot_monitor.so").is_file()
+            {
+                return p.to_path_buf();
+            }
         }
     }
     if let Ok(home) = env::var("HOME") {
