@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const VERSION: &str = "3.7.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_ID: &str = "io.corepilot.CorePilot";
 
 static MONITOR_LIB: OnceLock<libloading::Library> = OnceLock::new();

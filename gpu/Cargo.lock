@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-gpu"
-version = "2.1.0"
+version = "3.8.0"
 dependencies = [
  "anyhow",
  "lact-daemon",

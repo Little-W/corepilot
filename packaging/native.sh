@@ -23,7 +23,7 @@ case "$format" in
 esac
 case "$4" in
     ''|[!0-9]*|*[!a-zA-Z0-9.+~]*)
-        fail 'Use a DEB/RPM version such as 3.7.0 or 3.8.0~rc1.' ;;
+        fail 'Use a DEB/RPM version such as 3.8.0 or 3.8.0~rc1.' ;;
 esac
 version=$4
 command -v "$builder" >/dev/null 2>&1 || fail "Missing build tool: $builder"

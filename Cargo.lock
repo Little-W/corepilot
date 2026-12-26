@@ -141,7 +141,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "corepilot-app"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "corepilot-automation",
  "corepilot-client",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-automation"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "corepilot-protocol",
  "serde_json",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-client"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "corepilot-automation",
  "corepilot-hw",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-hw"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "corepilot-protocol",
  "libc",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-protocol"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "corepilot-service"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "corepilot-automation",
  "corepilot-hw",
