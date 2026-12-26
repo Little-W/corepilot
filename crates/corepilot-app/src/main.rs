@@ -1217,11 +1217,11 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         .unwrap_or(tr("正在连接服务", "Connecting…"));
     shell.owner_lbl.set_text(msg);
     shell.retry_btn.set_visible(!active && ready);
-    shell.power_icon.set_icon_name(Some(if active {
-        "power-profile-performance-symbolic"
+    if active {
+        shell.power_icon.add_css_class("status-active")
     } else {
-        "power-profile-balanced-symbolic"
-    }));
+        shell.power_icon.remove_css_class("status-active")
+    }
 
     let cur_prof = st.service.get("active").and_then(Value::as_str).unwrap_or("");
     let saved = st
@@ -1281,56 +1281,13 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
     shell.keep_btn.set_visible(st.pending && !st.temporary_fans);
     shell.keep_btn.set_sensitive(!st.working);
 
-    let st_sel = state.clone();
-    let sh_sel = shell.clone();
-    let sh_mgr = shell.clone();
-    let st_rst = state.clone();
     shell.update_profiles(
         &saved,
         cur_prof,
+        &title,
         available,
-        Rc::new(move |name| {
-            let mut st_r = st_sel.borrow_mut();
-            let desired = st_r
-                .config
-                .borrow()
-                .get("profiles")
-                .and_then(|p| p.get(name))
-                .and_then(Value::as_object)
-                .cloned();
-            if let Some(d) = desired
-                && let Ok(changes) = mode_diff(&st_r.settings, &d)
-                && !changes.is_empty()
-            {
-                let patch = mode_patch(&st_r.settings, &d, &changes);
-                let exp = expected(&st_r.settings, &patch);
-                st_r.working = st_r.bridge.send_json(json!({
-                    "op": "activate_profile",
-                    "name": name,
-                    "patch": patch,
-                    "expected": exp,
-                }));
-            } else {
-                sh_sel.toast(tr("当前参数已符合所选方案。", "This profile is already active."));
-            }
-        }),
-        Rc::new(move || sh_mgr.go("profiles")),
-        Rc::new(move || {
-            let mut st_r = st_rst.borrow_mut();
-            if !st_r.startup.is_empty()
-                && let Ok(changes) = mode_diff(&st_r.settings, &st_r.startup)
-                && !changes.is_empty()
-            {
-                let patch = mode_patch(&st_r.settings, &st_r.startup, &changes);
-                let exp = expected(&st_r.settings, &patch);
-                st_r.working = st_r.bridge.send_json(json!({
-                    "op": "apply",
-                    "name": "",
-                    "patch": patch,
-                    "expected": exp,
-                }));
-            }
-        }),
+        available && !st.settings.is_empty(),
+        available && !st.startup.is_empty(),
     );
 }
 

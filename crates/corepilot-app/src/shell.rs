@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! CorePilot main window shell wrapping Mission Center's AdwApplicationWindow & AdwViewStack.
 
+mod icons;
+
 use crate::host::{collect_widgets, data_file, find_view_stack};
-use crate::style::{BASE_CSS, hbox, make_label, plan_icon, vbox};
+use crate::style::{BASE_CSS, hbox, make_label, menu_item, plan_icon, vbox};
 use corepilot_client::i18n::{is_english, profile_name, tr};
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gdk, gio, pango};
+use icons::Icon;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use serde_json::{Map, Value};
@@ -17,39 +20,59 @@ pub const RESOURCES: &str = "performance-page";
 pub const APPS: &str = "apps-page";
 pub const SERVICES: &str = "services-page";
 
-pub fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str, &'static str)>)> {
+fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str, Icon)>)> {
     vec![
         (
             tr("系统", "System"),
             vec![
-                ("dashboard", tr("概览", "Overview"), "view-grid-symbolic"),
-                (APPS, tr("应用与进程", "Processes"), "view-list-symbolic"),
-                (SERVICES, tr("系统服务", "Services"), "system-run-symbolic"),
-                ("devices", tr("设备信息", "Device information"), "computer-symbolic"),
-                (RESOURCES, tr("资源监测", "Resources"), "drive-harddisk-symbolic"),
+                ("dashboard", tr("概览", "Overview"), Icon::OVERVIEW),
+                (APPS, tr("应用与进程", "Processes"), Icon::PROCESSES),
+                (SERVICES, tr("系统服务", "Services"), Icon::SERVICES),
+                (
+                    "devices",
+                    tr("设备信息", "Device information"),
+                    Icon::DEVICES,
+                ),
+                (RESOURCES, tr("资源监测", "Resources"), Icon::RESOURCES),
             ],
         ),
         (
             tr("性能调校", "Performance"),
             vec![
-                ("profiles", tr("性能方案", "Profiles"), "power-profile-performance-symbolic"),
-                ("rules", tr("自动切换", "Automatic switching"), "media-playlist-repeat-symbolic"),
-                ("frequency", tr("处理器频率", "Processor speed"), "speedometer-symbolic"),
-                ("power", tr("功耗与温度", "Power and heat"), "battery-symbolic"),
-                ("voltage", tr("电压调节", "Voltage"), "weather-storm-symbolic"),
-                ("gpu", tr("显卡调校", "Graphics"), "video-display-symbolic"),
-                ("cooling", tr("风扇与散热", "Cooling"), "weather-windy-symbolic"),
-                ("dell", tr("键盘灯效", "Keyboard lighting"), "input-keyboard-symbolic"),
-                ("firmware", tr("固件设置", "Firmware"), "preferences-system-symbolic"),
+                ("profiles", tr("性能方案", "Profiles"), Icon::PROFILES),
+                ("rules", tr("自动切换", "Automatic switching"), Icon::RULES),
+                (
+                    "frequency",
+                    tr("处理器频率", "Processor speed"),
+                    Icon::FREQUENCY,
+                ),
+                ("power", tr("功耗与温度", "Power and heat"), Icon::POWER),
+                ("voltage", tr("电压调节", "Voltage"), Icon::VOLTAGE),
+                ("gpu", tr("显卡调校", "Graphics"), Icon::GPU),
+                ("cooling", tr("风扇与散热", "Cooling"), Icon::COOLING),
+                ("dell", tr("键盘灯效", "Keyboard lighting"), Icon::KEYBOARD),
+                ("firmware", tr("固件设置", "Firmware"), Icon::FIRMWARE),
             ],
         ),
         (
             tr("诊断", "Diagnostics"),
             vec![
-                ("inspector", tr("线程与限制", "Threads and limits"), "view-reveal-symbolic"),
-                ("bios_regs", tr("BIOS 寄存器", "BIOS registers"), "application-x-firmware-symbolic"),
-                ("bench", tr("压力测试", "Stress test"), "system-run-symbolic"),
-                ("preferences", tr("偏好设置", "Preferences"), "preferences-system-symbolic"),
+                (
+                    "inspector",
+                    tr("线程与限制", "Threads and limits"),
+                    Icon::THREADS,
+                ),
+                (
+                    "bios_regs",
+                    tr("BIOS 寄存器", "BIOS registers"),
+                    Icon::REGISTERS,
+                ),
+                ("bench", tr("压力测试", "Stress test"), Icon::BENCH),
+                (
+                    "preferences",
+                    tr("偏好设置", "Preferences"),
+                    Icon::PREFERENCES,
+                ),
             ],
         ),
     ]
@@ -68,7 +91,10 @@ pub fn page_title(key: &str) -> &'static str {
 
 fn translate_english_menu(menu: &gio::Menu) {
     for i in 0..menu.n_items() {
-        if let Some(sub) = menu.item_link(i, gio::MENU_LINK_SECTION).and_then(|m| m.downcast::<gio::Menu>().ok()) {
+        if let Some(sub) = menu
+            .item_link(i, gio::MENU_LINK_SECTION)
+            .and_then(|m| m.downcast::<gio::Menu>().ok())
+        {
             translate_english_menu(&sub);
         }
         if let Some(act) = menu
@@ -142,6 +168,10 @@ pub struct Shell {
     pub keep_btn: gtk::Button,
     profile_list_box: gtk::Box,
     header_profile_box: gtk::Box,
+    pub mode_btn: gtk::MenuButton,
+    about_btn: Option<gtk::Widget>,
+    callbacks: Rc<ShellCallbacks>,
+    profile_state: Rc<RefCell<Option<(Map<String, Value>, String, String, bool, bool, bool)>>>,
     mode_popover: gtk::Popover,
     header_popover: gtk::Popover,
     on_page_changed: Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>,
@@ -168,12 +198,19 @@ impl Shell {
         cb: ShellCallbacks,
     ) -> Result<Self, String> {
         let root_w: gtk::Widget = win.clone().upcast();
-        let stack = find_view_stack(&root_w)
-            .ok_or_else(|| tr("系统监测组件与当前客户端版本不匹配", "The system monitor and client versions do not match").to_string())?;
+        let stack = find_view_stack(&root_w).ok_or_else(|| {
+            tr(
+                "系统监测组件与当前客户端版本不匹配",
+                "The system monitor and client versions do not match",
+            )
+            .to_string()
+        })?;
         let parts = collect_widgets(&root_w);
 
         if is_english()
-            && let Some(mb) = parts.get("menu_button").and_then(|w| w.downcast_ref::<gtk::MenuButton>())
+            && let Some(mb) = parts
+                .get("menu_button")
+                .and_then(|w| w.downcast_ref::<gtk::MenuButton>())
             && let Some(menu) = mb.menu_model().and_then(|m| m.downcast::<gio::Menu>().ok())
         {
             translate_english_menu(&menu);
@@ -189,7 +226,10 @@ impl Shell {
         split.set_sidebar_width_fraction(0.184);
         split.set_sidebar_width_unit(adw::LengthUnit::Sp);
 
-        if let Some(about_btn) = parts.get("system_about").and_then(|w| w.downcast_ref::<gtk::Button>()) {
+        if let Some(about_btn) = parts
+            .get("system_about")
+            .and_then(|w| w.downcast_ref::<gtk::Button>())
+        {
             about_btn.set_action_name(Some("app.about-corepilot"));
             about_btn.set_tooltip_text(Some(tr("关于 CorePilot", "About CorePilot")));
             about_btn.set_sensitive(true);
@@ -220,7 +260,7 @@ impl Shell {
         details.connect_reveal_child_notify(d_vis);
         details.connect_child_revealed_notify(d_vis);
 
-        let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+        let arrow = Icon::NEXT.image();
         arrow.add_css_class("group-arrow");
 
         let editor = parts
@@ -241,11 +281,14 @@ impl Shell {
         brand.append(&make_label("CorePilot", &["title-4"]));
 
         let pin = gtk::ToggleButton::builder()
-            .icon_name("view-pin-symbolic")
+            .child(&Icon::PIN.image())
             .tooltip_text(tr("固定显示侧边栏", "Pin the sidebar"))
             .build();
-        pin.add_css_class("flat");
-        if let Some(hdr) = editor.ancestor(adw::HeaderBar::static_type()).and_then(|w| w.downcast::<adw::HeaderBar>().ok()) {
+        pin.set_css_classes(&["flat"]);
+        if let Some(hdr) = editor
+            .ancestor(adw::HeaderBar::static_type())
+            .and_then(|w| w.downcast::<adw::HeaderBar>().ok())
+        {
             hdr.set_title_widget(Some(&brand));
             hdr.pack_start(&pin);
         }
@@ -263,8 +306,14 @@ impl Shell {
 
         // Mount custom pages into stack
         let page_map: HashMap<&str, gtk::Widget> = pages.into_iter().collect();
-        let nav_top = parts.get("nav_top").and_then(|w| w.downcast_ref::<gtk::Box>()).cloned();
-        let nav_bottom = parts.get("nav_bottom").and_then(|w| w.downcast_ref::<gtk::Box>()).cloned();
+        let nav_top = parts
+            .get("nav_top")
+            .and_then(|w| w.downcast_ref::<gtk::Box>())
+            .cloned();
+        let nav_bottom = parts
+            .get("nav_bottom")
+            .and_then(|w| w.downcast_ref::<gtk::Box>())
+            .cloned();
         let mut buttons = HashMap::new();
 
         for (sec_idx, (sec_title, items)) in sections().into_iter().enumerate() {
@@ -283,8 +332,7 @@ impl Shell {
                 let btn = gtk::Button::new();
                 btn.add_css_class("flat");
                 let row = hbox(12);
-                let img = gtk::Image::from_icon_name(icon);
-                img.set_pixel_size(17);
+                let img = icon.image();
                 let lbl = make_label(title, &[]);
                 lbl.set_xalign(0.0);
                 lbl.set_hexpand(true);
@@ -306,6 +354,49 @@ impl Shell {
             }
         }
 
+        if let Some(services) = stack.child_by_name(SERVICES) {
+            let btn = buttons[SERVICES].clone();
+            btn.set_tooltip_text(Some(tr(
+                "查看系统服务和用户服务",
+                "View system and user services",
+            )));
+            let page = stack.page(&services);
+            page.connect_visible_notify(move |p| btn.set_sensitive(p.is_visible()));
+        }
+        if let Some(sidebar) = parts
+            .get("sidebar")
+            .and_then(|w| w.downcast_ref::<gtk::ListBox>())
+        {
+            let split = split.clone();
+            sidebar.connect_row_activated(move |_, _| {
+                if split.is_collapsed() {
+                    split.set_show_sidebar(false)
+                }
+            });
+            let fit = |rows: &gtk::gio::ListModel, start: u32, n: u32| {
+                for i in start..start + n {
+                    let Some(summary) = rows
+                        .item(i)
+                        .and_downcast::<gtk::ListBoxRow>()
+                        .and_then(|r| r.child())
+                    else {
+                        continue;
+                    };
+                    let parts = collect_widgets(&summary);
+                    if let Some(g) = parts.get("graph_widget") {
+                        g.set_width_request(52);
+                    }
+                    if let Some(col) = parts.get("label_heading").and_then(|l| l.parent()) {
+                        col.set_width_request(-1);
+                        col.set_hexpand(true);
+                    }
+                }
+            };
+            let rows = sidebar.observe_children();
+            fit(&rows, 0, rows.n_items());
+            rows.connect_items_changed(move |r, start, _, n| fit(r, start, n));
+            sidebar.connect_map(move |_| fit(&rows, 0, rows.n_items()));
+        }
         for k in [APPS, SERVICES] {
             if let Some(child) = stack.child_by_name(k) {
                 style_monitor_tables(&child);
@@ -322,7 +413,16 @@ impl Shell {
         mode_popover.add_css_class("choice-menu");
         let profile_list_box = vbox(2);
         profile_list_box.set_width_request(216);
-        mode_popover.set_child(Some(&profile_list_box));
+        profile_list_box.add_css_class("profile-list");
+        mode_popover.set_child(Some(
+            &gtk::ScrolledWindow::builder()
+                .child(&profile_list_box)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_width(true)
+                .propagate_natural_height(true)
+                .max_content_height(390)
+                .build(),
+        ));
 
         let mode_btn = gtk::MenuButton::builder()
             .direction(gtk::ArrowType::Up)
@@ -332,8 +432,7 @@ impl Shell {
             .build();
         mode_btn.add_css_class("flat");
 
-        let power_icon = gtk::Image::from_icon_name("power-profile-balanced-symbolic");
-        power_icon.set_pixel_size(17);
+        let power_icon = Icon::BALANCED.image();
         let mode_lbl = make_label("", &["profile-label"]);
         mode_lbl.set_xalign(0.0);
         mode_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -345,24 +444,29 @@ impl Shell {
         col.set_hexpand(true);
         col.append(&mode_lbl);
         col.append(&owner_lbl);
-        let m_inner = hbox(10);
+        let m_inner = hbox(12);
         m_inner.append(&power_icon);
         m_inner.append(&col);
-        m_inner.append(&gtk::Image::from_icon_name("pan-up-symbolic"));
+        let up = Icon::UP.image();
+        up.add_css_class("dim-label");
+        m_inner.append(&up);
         mode_btn.set_child(Some(&m_inner));
 
         let retry_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
+            .child(&Icon::RETRY.image())
             .tooltip_text(tr("重新接管系统电源管理", "Take over power management"))
             .valign(gtk::Align::Center)
             .build();
-        retry_btn.add_css_class("flat");
+        retry_btn.set_css_classes(&["flat"]);
         let cb_rec = cb.on_reconnect.clone();
         retry_btn.connect_clicked(move |_| cb_rec());
 
         status_row.append(&mode_btn);
         status_row.append(&retry_btn);
-        if let Some(ps) = parts.get("power_state").and_then(|w| w.downcast_ref::<gtk::Box>()) {
+        if let Some(ps) = parts
+            .get("power_state")
+            .and_then(|w| w.downcast_ref::<gtk::Box>())
+        {
             ps.append(&status_row);
         }
 
@@ -371,23 +475,35 @@ impl Shell {
         header_popover.add_css_class("choice-menu");
         let header_profile_box = vbox(2);
         header_profile_box.set_width_request(216);
-        header_popover.set_child(Some(&header_profile_box));
+        header_profile_box.add_css_class("profile-list");
+        header_popover.set_child(Some(
+            &gtk::ScrolledWindow::builder()
+                .child(&header_profile_box)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_width(true)
+                .propagate_natural_height(true)
+                .max_content_height(390)
+                .build(),
+        ));
         let hdr_menu = gtk::MenuButton::builder()
             .icon_name("power-profile-performance-symbolic")
             .tooltip_text(tr("切换性能方案", "Switch profiles"))
             .popover(&header_popover)
             .build();
-        hdr_menu.add_css_class("flat");
+        hdr_menu.set_css_classes(&["flat"]);
         let rec_btn = gtk::Button::builder()
             .icon_name("media-record-symbolic")
             .tooltip_text(tr("开始记录 CSV", "Record sensor readings"))
             .valign(gtk::Align::Center)
             .build();
-        rec_btn.add_css_class("flat");
+        rec_btn.set_css_classes(&["flat"]);
         let cb_log = cb.on_record.clone();
         rec_btn.connect_clicked(move |_| cb_log());
 
-        if let Some(ma) = parts.get("main_actions").and_then(|w| w.downcast_ref::<gtk::Box>()) {
+        if let Some(ma) = parts
+            .get("main_actions")
+            .and_then(|w| w.downcast_ref::<gtk::Box>())
+        {
             ma.append(&hdr_menu);
             ma.append(&rec_btn);
         }
@@ -408,17 +524,17 @@ impl Shell {
             .icon_name("view-refresh-symbolic")
             .tooltip_text(tr("重新读取硬件设置", "Reload hardware settings"))
             .build();
-        reload_btn.add_css_class("flat");
+        reload_btn.set_css_classes(&["flat"]);
         let undo_btn = gtk::Button::builder()
             .icon_name("edit-undo-symbolic")
             .tooltip_text(tr("撤销上一次调整", "Undo last change"))
             .build();
-        undo_btn.add_css_class("flat");
+        undo_btn.set_css_classes(&["flat"]);
         let store_btn = gtk::Button::builder()
             .icon_name("document-save-as-symbolic")
             .tooltip_text(tr("将编辑后的参数保存为方案", "Save edits to a profile"))
             .build();
-        store_btn.add_css_class("flat");
+        store_btn.set_css_classes(&["flat"]);
         let apply_btn = gtk::Button::with_label(tr("应用修改", "Apply"));
         apply_btn.add_css_class("suggested-action");
         apply_btn.add_css_class("pill");
@@ -464,7 +580,10 @@ impl Shell {
             foot.append(&w);
         }
         bar.set_child(Some(&foot));
-        if let Some(footer) = parts.get("footer").and_then(|w| w.downcast_ref::<gtk::Box>()) {
+        if let Some(footer) = parts
+            .get("footer")
+            .and_then(|w| w.downcast_ref::<gtk::Box>())
+        {
             footer.append(&bar);
         }
 
@@ -494,6 +613,10 @@ impl Shell {
             keep_btn,
             profile_list_box,
             header_profile_box,
+            callbacks: Rc::new(cb),
+            profile_state: Rc::default(),
+            mode_btn,
+            about_btn: parts.get("system_about").cloned(),
             mode_popover,
             header_popover,
             on_page_changed: Rc::new(RefCell::new(None)),
@@ -513,20 +636,17 @@ impl Shell {
         pin.connect_toggled(move |_| sh_pin.update_sidebar_layout());
 
         let sh_col = shell.clone();
-        let about_w = parts.get("system_about").cloned();
-        split.connect_collapsed_notify(move |sp| {
-            if sh_pin_check(&sh_col.pin) && sp.is_collapsed() {
-                sp.set_collapsed(false);
-            }
-            sp.set_show_sidebar(!sp.is_collapsed());
-            if let Some(ref ab) = about_w {
-                ab.set_visible(!sp.is_collapsed());
+        split.connect_collapsed_notify(move |_| sh_col.resize());
+        let sh_summary = shell.clone();
+        win.connect_notify_local(Some("summary-mode"), move |_, _| {
+            sh_summary.update_sidebar_layout()
+        });
+        let sh_narrow = shell.clone();
+        win.connect_current_breakpoint_notify(move |_| {
+            if sh_narrow.pin.is_active() {
+                sh_narrow.update_sidebar_layout();
             }
         });
-
-        // Initial profile menu actions (populated dynamically via update_profiles)
-        let _ = (cb.on_select_profile, cb.on_capture_profile, cb.on_restore_startup);
-
         shell.update_sidebar_layout();
         shell.go("dashboard");
         Ok(shell)
@@ -544,8 +664,11 @@ impl Shell {
     }
 
     pub fn go(&self, key: &str) {
-        if !self.buttons.contains_key(key) {
+        if !self.buttons.get(key).is_some_and(|b| b.is_sensitive()) {
             return;
+        }
+        if self.summary() && key != RESOURCES {
+            self.toggle_summary();
         }
         if key == RESOURCES && self.current() == RESOURCES {
             self.expand(!self.details.reveals_child());
@@ -573,6 +696,7 @@ impl Shell {
     fn on_selected(&self) {
         let key = self.current();
         for (k, btn) in self.buttons.iter() {
+            btn.update_state(&[gtk::accessible::State::Selected(Some(k == &key))]);
             if k == &key {
                 btn.add_css_class("active");
             } else {
@@ -580,6 +704,14 @@ impl Shell {
             }
         }
         self.expand(key == RESOURCES);
+        if let Some(button) = self.buttons.get(&key)
+            && button.is_mapped()
+            && let Some(viewport) = button
+                .ancestor(gtk::Viewport::static_type())
+                .and_downcast::<gtk::Viewport>()
+        {
+            viewport.scroll_to(button, None);
+        }
         self.page_title_w.set_title(page_title(&key));
         if let Some(ref f) = *self.on_page_changed.borrow() {
             f(&key);
@@ -593,83 +725,169 @@ impl Shell {
         } else {
             tr("固定显示侧边栏", "Pin the sidebar")
         }));
-        self.win.set_size_request(if pinned { 862 } else { 660 }, 480);
-        if pinned {
-            self.split.set_collapsed(false);
-            self.split.set_show_sidebar(true);
+        let summary = self.summary();
+        self.win
+            .set_size_request(if pinned && !summary { 862 } else { 660 }, 480);
+        self.split
+            .set_collapsed(summary || (!pinned && self.win.current_breakpoint().is_some()));
+        self.resize();
+    }
+
+    pub fn summary(&self) -> bool {
+        self.win.property::<bool>("summary-mode")
+    }
+    pub fn toggle_summary(&self) {
+        self.win.present();
+        if !self.summary() && self.current() != RESOURCES {
+            self.go(RESOURCES);
+        }
+        if let Some(graph) = self.stack.child_by_name(RESOURCES) {
+            let _ = graph.activate_action("graph.summary", None);
+        }
+    }
+    fn resize(&self) {
+        if !self.summary() {
+            if self.pin.is_active() && self.split.is_collapsed() {
+                self.split.set_collapsed(false);
+            }
+            self.split.set_show_sidebar(!self.split.is_collapsed());
+        }
+        if let Some(btn) = &self.about_btn {
+            btn.set_visible(!self.split.is_collapsed());
         }
     }
 
+    pub fn capture(&self) {
+        (self.callbacks.on_capture_profile)()
+    }
+    pub fn profile(&self, name: &str) {
+        (self.callbacks.on_select_profile)(name)
+    }
     pub fn update_profiles(
         &self,
         saved: &Map<String, Value>,
         selected: &str,
+        title: &str,
         available: bool,
-        on_select: Rc<dyn Fn(&str)>,
-        on_manage: Rc<dyn Fn()>,
-        on_restore: Rc<dyn Fn()>,
+        capture: bool,
+        restore: bool,
     ) {
-        let saved_names: HashSet<String> = saved.keys().cloned().collect();
+        let mut prior = self.profile_state.borrow_mut();
+        if let Some((items, key, label, a, c, r)) = prior.as_ref()
+            && items == saved
+            && items.keys().eq(saved.keys())
+            && key == selected
+            && label == title
+            && *a == available
+            && *c == capture
+            && *r == restore
+        {
+            return;
+        }
+        *prior = Some((
+            saved.clone(),
+            selected.into(),
+            title.into(),
+            available,
+            capture,
+            restore,
+        ));
+        let icon = plan_icon(
+            selected,
+            saved
+                .get(selected)
+                .and_then(Value::as_object)
+                .unwrap_or(&Map::new()),
+        );
+        self.power_icon
+            .set_paintable(Some(&Icon::profile(icon).paintable()));
+        let names = saved.keys().cloned().collect::<HashSet<_>>();
         for (container, pop) in [
             (&self.profile_list_box, &self.mode_popover),
             (&self.header_profile_box, &self.header_popover),
         ] {
-            while let Some(c) = container.first_child() {
-                container.remove(&c);
+            while let Some(child) = container.first_child() {
+                container.remove(&child)
             }
-            let cap = make_label(tr("切换性能方案", "Switch profiles"), &["caption", "dim-label"]);
-            cap.set_xalign(0.0);
-            cap.set_margin_start(10);
-            cap.set_margin_top(4);
-            container.append(&cap);
-
-            for (name, vals) in saved {
-                let title = profile_name(name, &saved_names);
-                let icon = plan_icon(name, vals.as_object().unwrap_or(&Map::new()));
-                let row = hbox(10);
-                row.append(&gtk::Image::from_icon_name(icon));
-                let l = make_label(&title, &[]);
-                l.set_xalign(0.0);
-                l.set_hexpand(true);
-                row.append(&l);
-                if name == selected {
-                    row.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+            let caption = make_label(
+                tr("切换性能方案", "Switch profiles"),
+                &["caption", "dim-label", "menu-caption"],
+            );
+            caption.set_xalign(0.);
+            container.append(&caption);
+            if !saved.contains_key(selected) {
+                let current = menu_item(title, Some(plan_icon("", &Map::new())), Some(true));
+                current.add_css_class("current-state");
+                container.append(&current);
+            }
+            let append = |title: &str,
+                          icon: &str,
+                          checked: Option<bool>,
+                          enabled: bool,
+                          action: Rc<dyn Fn()>| {
+                let b = gtk::Button::builder()
+                    .sensitive(enabled)
+                    .tooltip_text(title)
+                    .valign(gtk::Align::Center)
+                    .child(&menu_item(title, Some(icon), checked))
+                    .build();
+                b.add_css_class("flat");
+                if checked == Some(true) {
+                    b.add_css_class("selected");
                 }
-                let btn = gtk::Button::builder().child(&row).sensitive(available).build();
-                btn.add_css_class("flat");
-                if name == selected {
-                    btn.add_css_class("selected");
-                }
-                let nm = name.clone();
-                let sel_cb = on_select.clone();
-                let pop_c = pop.clone();
-                btn.connect_clicked(move |_| {
-                    pop_c.popdown();
-                    sel_cb(&nm);
+                let pop = pop.downgrade();
+                let split = self.split.downgrade();
+                b.connect_clicked(move |_| {
+                    if let Some(pop) = pop.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(split) = split.upgrade()
+                        && split.is_collapsed()
+                    {
+                        split.set_show_sidebar(false);
+                    }
+                    action();
                 });
-                container.append(&btn);
+                container.append(&b);
+            };
+            for (name, values) in saved {
+                let key = name.clone();
+                let action = self.callbacks.on_select_profile.clone();
+                append(
+                    &profile_name(name, &names),
+                    plan_icon(name, values.as_object().unwrap_or(&Map::new())),
+                    Some(selected == name),
+                    available,
+                    Rc::new(move || action(&key)),
+                );
             }
             container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-            let m_btn = gtk::Button::with_label(tr("管理方案", "Manage profiles"));
-            m_btn.add_css_class("flat");
-            let m_cb = on_manage.clone();
-            let pop_m = pop.clone();
-            m_btn.connect_clicked(move |_| {
-                pop_m.popdown();
-                m_cb();
-            });
-            container.append(&m_btn);
-
-            let r_btn = gtk::Button::with_label(tr("恢复启动参数", "Restore startup settings"));
-            r_btn.add_css_class("flat");
-            r_btn.set_sensitive(available);
-            let r_cb = on_restore.clone();
-            let pop_r = pop.clone();
-            r_btn.connect_clicked(move |_| {
-                pop_r.popdown();
-                r_cb();
-            });
-            container.append(&r_btn);
+            append(
+                tr("保存当前配置为方案", "Save current settings as a profile"),
+                "document-save-as-symbolic",
+                None,
+                capture,
+                self.callbacks.on_capture_profile.clone(),
+            );
+            let manage = self.buttons["profiles"].downgrade();
+            append(
+                tr("管理方案", "Manage profiles"),
+                "preferences-system-symbolic",
+                None,
+                true,
+                Rc::new(move || {
+                    if let Some(b) = manage.upgrade() {
+                        b.emit_clicked()
+                    }
+                }),
+            );
+            append(
+                tr("恢复启动参数", "Restore startup settings"),
+                "edit-undo-symbolic",
+                None,
+                restore,
+                self.callbacks.on_restore_startup.clone(),
+            );
         }
     }
 
@@ -699,8 +917,4 @@ impl Shell {
         });
         dlg.present(Some(&self.win));
     }
-}
-
-fn sh_pin_check(pin: &gtk::ToggleButton) -> bool {
-    pin.is_active()
 }
