@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+set -euo pipefail
+cd "${1:?usage: verify.sh PACKAGE_DIRECTORY VERSION}"
+version=${2:?missing version}
+sha256sum --check SHA256SUMS
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch"/{deb,rpm,archive}
+deb="corepilot_${version}_amd64.deb"
+rpm="corepilot-$version-1.x86_64.rpm"
+name="CorePilot-$version-linux-x86_64"
+[[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
+[[ $(rpm -qp --qf '%{VERSION}' "$rpm") == "$version" ]]
+dpkg-deb -x "$deb" "$scratch/deb"
+rpm2cpio "$rpm" | (cd "$scratch/rpm" && cpio -idm --quiet --no-absolute-filenames)
+tar -xzf "$name.tar.gz" -C "$scratch/archive"
+for root in "$scratch"/{archive,rpm,deb}; do
+    app="$root/opt/corepilot"
+    [[ $(readlink "$root/usr/bin/corepilot") == /opt/corepilot/corepilot ]]
+    [[ $("$app/corepilot" --version) == "$version" ]]
+    "$app/corepilot-gpu" --version
+    "$root/usr/bin/corepilot-setup" --help >/dev/null
+    for f in corepilot-service plasma/corepilot-plasma monitor/missioncenter-magpie cpuid_tool; do
+        test -x "$app/$f"
+    done
+    for f in monitor/{libcorepilot_monitor.so,hw.db,missioncenter.gresource,gschemas.compiled,locale/zh/LC_MESSAGES/missioncenter.mo}; do
+        test -s "$app/$f"
+    done
+    for service in corepilot corepilot-gpu; do
+        unit="$root/usr/lib/systemd/system/$service.service"
+        grep -Fxq 'EnvironmentFile=/etc/corepilot/owner' "$unit"
+        grep -Fxq 'ConditionPathExists=/etc/corepilot/owner' "$unit"
+        if grep -q '@uid@' "$unit"; then exit 1; fi
+    done
+    test ! -e "$root/etc/corepilot/owner"
+done
+image="$PWD/$name.AppImage"
+[[ $("$image" --appimage-extract-and-run --version) == "$version" ]]
+(
+    cd "$scratch"
+    "$image" --appimage-extract >/dev/null
+    test -x squashfs-root/AppRun
+    test -s squashfs-root/opt/corepilot/monitor/libcorepilot_monitor.so
+    test ! -e squashfs-root/opt/corepilot/corepilot-service
+    test ! -e squashfs-root/opt/corepilot/corepilot-gpu
+)
