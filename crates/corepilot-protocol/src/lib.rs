@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use tempfile::NamedTempFile;
 
@@ -409,8 +409,7 @@ pub fn encode_line(value: &Value) -> Result<Vec<u8>, String> {
 
 pub fn store_json_atomic(path: &Path, data: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
@@ -505,6 +504,20 @@ mod tests {
         let offsets = changes.get("offsets").unwrap().as_object().unwrap();
         assert!(!offsets.contains_key("core"));
         assert_eq!(offsets.get("cache"), Some(&json!(-60.0)));
+    }
+
+    #[test]
+    fn atomic_storage_preserves_existing_directory_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["program.json", "private/profile.json"] {
+            let path = root.path().join(name);
+            store_json_atomic(&path, &json!({"active": "Game Mode"})).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(fs::metadata(root.path()).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(root.path().join("private")).unwrap().permissions().mode() & 0o077, 0);
     }
 
     #[test]
