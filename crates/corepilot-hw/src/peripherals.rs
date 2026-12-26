@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Read-only GPU, fan, battery, and CPU peripheral sampler.
 
+mod intel;
+
 use crate::pci_names;
 use corepilot_protocol::round_digits;
 use serde_json::{Map, Value, json};
@@ -282,6 +284,9 @@ fn discover_gpus() -> BTreeMap<String, Map<String, Value>> {
             gpu.insert(k.into(), Value::Null);
         }
         gpu.insert("pci".into(), Value::String(pci.clone()));
+        if intel::integrated(&pci, driver.as_deref()) && company == "Intel" {
+            gpu.insert("shared_memory".into(), Value::Bool(true));
+        }
         gpu.insert("vendor".into(), Value::String(company));
         gpu.insert("driver".into(), driver.map(Value::String).unwrap_or(Value::Null));
         gpu.insert("name".into(), Value::String(name));
@@ -440,6 +445,7 @@ fn read_fans(hw: &Path) -> Vec<(String, Value)> {
 
 pub struct Peripherals {
     origin: Instant,
+    shared: intel::SharedMemory,
     counters: HashMap<PathBuf, (f64, Option<f64>)>,
     previous: HashMap<PathBuf, (f64, Option<f64>)>,
     retry: f64,
@@ -457,6 +463,7 @@ impl Peripherals {
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
+            shared: intel::SharedMemory::default(),
             counters: HashMap::new(),
             previous: HashMap::new(),
             retry: 0.0,
@@ -531,6 +538,16 @@ impl Peripherals {
     }
 
     pub fn sample(&mut self) -> Value {
+        self.sample_devices(true)
+    }
+
+    /// Automation uses GPU load and temperature only. Leave the per-client
+    /// memory inventory to the desktop user.
+    pub fn sample_for_rules(&mut self) -> Value {
+        self.sample_devices(false)
+    }
+
+    fn sample_devices(&mut self, include_shared_memory: bool) -> Value {
         self.previous = std::mem::take(&mut self.counters);
         let mut devices = discover_gpus();
         let mut fans = Vec::new();
@@ -593,7 +610,6 @@ impl Peripherals {
                 .unwrap_or("")
                 .to_string();
             let mut intel_active = None;
-            let mut intel_mhz = None;
             if vendor == "Intel" {
                 let mut cards: Vec<PathBuf> = fs::read_dir(dev.join("drm"))
                     .into_iter()
@@ -603,27 +619,19 @@ impl Peripherals {
                     .filter(|p| {
                         p.file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("card"))
+                            .and_then(|n| n.strip_prefix("card"))
+                            .is_some_and(|n| n.parse::<u32>().is_ok())
                     })
                     .collect();
                 cards.sort();
+                intel::clocks(&dev, cards.first().map(PathBuf::as_path), devices.get_mut(&pci).unwrap());
                 for card in cards {
-                    if let Some(f) = first_num(
-                        &card,
-                        &["gt_act_freq_mhz", "gt/gt0/rps_act_freq_mhz", "gt_cur_freq_mhz"],
-                        1.0,
-                    ) {
-                        intel_mhz = Some(f);
-                    }
                     let gt = card.join("gt/gt0");
                     if read_int(&gt.join("rc6_enable")).is_some_and(|v| v != 0)
                         && let Some(r) = self.rate(gt.join("rc6_residency_ms"))
                     {
                         intel_active = Some(round_digits((100.0 - r / 10.0).clamp(0.0, 100.0), 2));
                     }
-                }
-                if intel_mhz.is_none() {
-                    intel_mhz = first_num(&dev, &["tile0/gt0/freq0/act_freq", "tile0/gt0/freq0/cur_freq"], 1.0);
                 }
             }
             let gpu = devices.get_mut(&pci).unwrap();
@@ -633,11 +641,17 @@ impl Peripherals {
             if let Some(v) = read_num(&dev.join("mem_busy_percent"), 1.0) {
                 gpu.insert("memory_load".into(), Value::from(v));
             }
-            if let Some(v) = read_num(&dev.join("mem_info_vram_used"), MIB) {
-                gpu.insert("memory_used".into(), Value::from(v));
-            }
-            if let Some(v) = read_num(&dev.join("mem_info_vram_total"), MIB) {
-                gpu.insert("memory_total".into(), Value::from(v));
+            if gpu.get("shared_memory") == Some(&Value::Bool(true)) {
+                if include_shared_memory {
+                    gpu.insert("memory_used".into(), Value::from(self.shared.sample(&pci, &dev)));
+                }
+            } else {
+                if let Some(v) = read_num(&dev.join("mem_info_vram_used"), MIB) {
+                    gpu.insert("memory_used".into(), Value::from(v));
+                }
+                if let Some(v) = read_num(&dev.join("mem_info_vram_total"), MIB) {
+                    gpu.insert("memory_total".into(), Value::from(v));
+                }
             }
             if vendor == "AMD" {
                 for &(k, name) in &[("mhz", "pp_dpm_sclk"), ("memory_mhz", "pp_dpm_mclk")] {
@@ -648,9 +662,7 @@ impl Peripherals {
                     }
                 }
             }
-            if let Some(f) = intel_mhz {
-                gpu.insert("mhz".into(), Value::from(f));
-            }
+
             if let Some(a) = intel_active {
                 gpu.insert("active_pct".into(), Value::from(a));
             }

@@ -154,6 +154,8 @@ fn gpu_cols() -> Vec<(String, String)> {
         ("memory_used_mib".into(), "memory_used".into()),
         ("memory_total_mib".into(), "memory_total".into()),
         ("memory_load_pct".into(), "memory_load".into()),
+        ("requested_mhz".into(), "requested_mhz".into()),
+        ("shared_memory".into(), "shared_memory".into()),
     ]
 }
 

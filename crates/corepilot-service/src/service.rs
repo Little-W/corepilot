@@ -817,7 +817,7 @@ impl Service {
             .iter()
             .any(|r| matches!(r.get("metric").and_then(Value::as_str), Some("gpu" | "gpu_load")));
         if needs_gpu {
-            let devs = self.devices.sample();
+            let devs = self.devices.sample_for_rules();
             if let Some(gpus) = devs.get("gpus").and_then(Value::as_array) {
                 for (k, src) in [("gpu", "temp"), ("gpu_load", "load")] {
                     let max_val = gpus
