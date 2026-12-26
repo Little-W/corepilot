@@ -1,6 +1,6 @@
 # CorePilot
 
-[English](README.en.md) · [使用指南](GUIDE.md) · [构建与测试](BUILD.md)
+[English](README.en.md) · [下载最新版](https://github.com/Little-W/corepilot/releases/latest) · [使用指南](GUIDE.md) · [构建与测试](BUILD.md)
 
 CorePilot 是一款 Linux 桌面应用，用于监测电脑的运行状态和调整性能。你可以把处理器、显卡、风扇和键盘灯效保存在同一个方案中。设置自动切换规则后，启动游戏时可以切换到游戏方案，拔掉电源时可以切换到省电方案。
 
@@ -10,11 +10,13 @@ CorePilot 是一款 Linux 桌面应用，用于监测电脑的运行状态和调
 
 [浅色界面](docs/light.png) · [窄窗口](docs/narrow.png) · [精简视图](docs/compact.png) · [KDE 电源快捷面板](docs/quick-plasma.png)
 
+截图使用示例方案，部分传感器读数和负载曲线采用模拟数据。
+
 ## 安装
 
 ### 下载 Linux x86-64 安装包
 
-在 [GitHub Actions](https://github.com/Little-W/corepilot/actions/workflows/linux.yml) 打开一次成功的构建，下载并解压 `CorePilot-linux-x86_64`。在解压目录运行 `sha256sum -c SHA256SUMS` 核对文件，然后选择适合系统的格式。
+从 [GitHub Releases](https://github.com/Little-W/corepilot/releases/latest) 下载适合系统的安装包和同一版本的 `SHA256SUMS`。在下载目录中运行 `sha256sum --ignore-missing -c SHA256SUMS`，确认所选文件的校验结果为 `OK`。
 
 | 格式 | 使用方式 |
 | --- | --- |
@@ -26,6 +28,8 @@ CorePilot 是一款 Linux 桌面应用，用于监测电脑的运行状态和调
 DEB 和 RPM 含桌面程序及两项系统服务。首次安装后，使用日常登录桌面的账户运行 `sudo corepilot-setup` 授权并启用服务。该命令将硬件管理权限授予一个本地账户。已有独立 LACT 服务或源代码安装的系统服务时，请先查看[部署说明](BUILD.md#安装包与系统服务)。
 
 AppImage 包含桌面程序和监测组件。硬件调校需配套的系统服务。请将 AppImage 放在固定目录后再启用登录启动。
+
+开发版可从 [GitHub Actions](https://github.com/Little-W/corepilot/actions/workflows/linux.yml) 的成功构建中下载，四种格式和校验文件都在 `CorePilot-linux-x86_64` 压缩包内。
 
 ### 从源代码安装
 
@@ -61,7 +65,7 @@ CorePilot 连接系统服务后会接管电源管理，在托盘运行时继续�
 
 ## 硬件监测与调校
 
-概览页的图表和进度条随标签切换。“性能”显示各核心的负载、频率和温度，“散热”显示风扇转速和核心温度距最高结温的余量。“显卡”显示显卡负载、显存占用和功耗，“系统”汇总内存、交换空间和根文件系统的用量。已用内存按总量减去可用内存计算。
+概览页的图表和进度条随标签切换。“性能”显示各核心的负载、频率和温度，[散热](docs/thermals.png)显示风扇转速和核心温度距最高结温的余量。“显卡”显示显卡负载、显存占用和功耗，[系统](docs/system.png)汇总内存、交换空间和根文件系统的用量。已用内存按总量减去可用内存计算。
 
 - **处理器调校**通过 `intel_pstate` 和 CPUFreq 控制睿频、性能范围和能效偏好（EPP）。功耗页分别显示 MSR 和 MMIO 中的长期功耗上限（PL1）与短期功耗上限（PL2）。固件允许时，可通过 Intel OC Mailbox（MSR `0x150`）调节各电压域的偏移量。
 - **显卡服务**基于 LACT，提供显卡监测和曲线调节。每个方案都可以单独启用 NVIDIA 动态加速，由 `nvidia-powerd` 管理功率分配。可在[显卡信息](docs/gpu-info.png)中查看当前生效的功率上限。
@@ -77,7 +81,7 @@ CorePilot 连接系统服务后会接管电源管理，在托盘运行时继续�
 | 运行时序 | CorePilot 通过 Intel 核显的 MCHBAR 镜像读取内存控制器寄存器，按通道解析 `tCL`、`tRCD`、`tRP`、`tRAS` 和 `tCWL`。各通道时序相同时，页面只显示一组数值。 |
 | BIOS 保存的配置 | UEFI 变量 `SaSetup` 保存整机的速率上限、控制器分频和时序设置。选择“自动”时，固件在启动时训练内存，实际采用的数值可在运行时序中查看。 |
 
-从侧边栏打开 **诊断 → BIOS 寄存器**（`Ctrl+B`），可查看寄存器地址、原始值、各位域的含义以及电压和频率调校条件。选择 **UEFI 表单 · IFR**，可解析本机固件，也可导入 Setup 模块、HII 包或 IFRExtractor 详细文本，按设置名称查找所属表单、变量内偏移、可选值和显示条件。
+从侧边栏打开 [诊断 → BIOS 寄存器](docs/bios-registers.png)（`Ctrl+B`），可查看寄存器地址、原始值、各位域的含义以及电压和频率调校条件。选择 [UEFI 表单 · IFR](docs/ifr.png)，可解析本机固件，也可导入 Setup 模块、HII 包或 IFRExtractor 详细文本，按设置名称查找所属表单、变量内偏移、可选值和显示条件。
 
 在[固件设置](docs/firmware.png)中保存[内存草稿](docs/memory-editor.png)后，点击“导出 RU 指引”。CorePilot 会[核对机型、主板、BIOS 版本和内存设置表](BUILD.md#核对内存设置)，逐项列出 `SaSetup` 的字节偏移、原值和目标值，供你在 RU.EFI 中核对并手动修改。
 

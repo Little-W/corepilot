@@ -1,6 +1,6 @@
 # CorePilot
 
-[简体中文](README.md) · [User guide](GUIDE.en.md) · [Build and test instructions in Chinese](BUILD.md)
+[简体中文](README.md) · [Download the latest release](https://github.com/Little-W/corepilot/releases/latest) · [User guide](GUIDE.en.md) · [Build and test instructions in Chinese](BUILD.md)
 
 CorePilot lets you monitor and tune your Linux computer. Save processor, graphics, fan and keyboard lighting settings in one profile. Set up rules to switch automatically to a gaming profile when you launch a game or to a battery saver profile when you unplug your laptop.
 
@@ -10,11 +10,13 @@ CorePilot lets you monitor and tune your Linux computer. Save processor, graphic
 
 [Light theme](docs/light.en.png) · [Narrow window](docs/narrow.en.png) · [Compact view](docs/compact.en.png) · [KDE Plasma quick settings](docs/quick-plasma.en.png)
 
+Screenshots show example profiles and include simulated sensor readings and workload graphs.
+
 ## Install
 
 ### Linux x86-64 packages
 
-Open a successful [GitHub Actions run](https://github.com/Little-W/corepilot/actions/workflows/linux.yml), download and extract `CorePilot-linux-x86_64`, then run `sha256sum -c SHA256SUMS` in the extracted directory.
+Download a package for your system and the matching `SHA256SUMS` file from [GitHub Releases](https://github.com/Little-W/corepilot/releases/latest). In the download directory, run `sha256sum --ignore-missing -c SHA256SUMS` and check that it reports `OK` for your package.
 
 | Format | How to install or run |
 | --- | --- |
@@ -26,6 +28,8 @@ Open a successful [GitHub Actions run](https://github.com/Little-W/corepilot/act
 DEB and RPM packages include both system services. After installing, run `sudo corepilot-setup` from the desktop account that will control the hardware. The setup command grants access to one user and enables both services. Resolve any existing local CorePilot units or standalone `lactd.service` before setup.
 
 AppImage provides the desktop client and monitor. Hardware tuning requires the system services. Move the image to a permanent location before enabling automatic startup.
+
+For development builds, download the `CorePilot-linux-x86_64` archive from a successful [GitHub Actions run](https://github.com/Little-W/corepilot/actions/workflows/linux.yml). It contains all four formats and their checksums.
 
 ### Build from source
 
@@ -61,7 +65,7 @@ CorePilot manages power while connected to its system service, including while r
 
 ## Hardware monitoring and tuning
 
-The overview charts and meters change with the selected tab. **Performance** shows load, clock speed and temperature for each core. **Cooling** shows fan speeds and how far each core is from its maximum junction temperature. **Graphics** tracks GPU load, video memory usage and power draw. **System** tracks memory, swap and root filesystem usage. Used memory is total memory minus available memory.
+The overview charts and meters change with the selected tab. **Performance** shows load, clock speed and temperature for each core. [Cooling](docs/thermals.en.png) shows fan speeds and how far each core is from its maximum junction temperature. **Graphics** tracks GPU load, video memory usage and power draw. [System](docs/system.en.png) tracks memory, swap and root filesystem usage. Used memory is total memory minus available memory.
 
 - **Processor controls** use `intel_pstate` and CPUFreq to manage Turbo Boost, performance limits and energy performance preference (EPP). The power page shows the long-term (PL1) and short-term (PL2) limits for MSR and MMIO separately. When firmware permits, CorePilot uses the Intel OC Mailbox (MSR `0x150`) to adjust voltage offsets for individual domains.
 - **The graphics service** uses LACT for GPU monitoring and curve editing. You can enable NVIDIA Dynamic Boost per profile to let `nvidia-powerd` manage power allocation. Check the active power limit in [GPU details](docs/gpu-info.en.png).
@@ -77,7 +81,7 @@ Select a DIMM slot in [Memory](docs/modules.en.png) to compare module specificat
 | Current timings | CorePilot reads the memory controller registers through the Intel integrated GPU’s MCHBAR mirror and decodes `tCL`, `tRCD`, `tRP`, `tRAS` and `tCWL` per channel. If the timings match across channels, the page shows one set of values. |
 | Saved BIOS settings | The UEFI variable `SaSetup` stores the system-wide memory speed limit, gear mode and timings. With automatic settings, firmware selects values during memory training at boot. Check current timings to see the result. |
 
-Open **Diagnostics → BIOS registers** (`Ctrl+B`) for register addresses, raw values, bit field descriptions and the requirements for voltage and frequency tuning. Select **UEFI forms · IFR** to inspect local firmware or import a Setup module, HII packages or an IFRExtractor verbose dump. Search for a setting to find its form, offset within the variable store, available values and visibility conditions.
+Open [Diagnostics → BIOS registers](docs/bios-registers.en.png) (`Ctrl+B`) for register addresses, raw values, bit field descriptions and the requirements for voltage and frequency tuning. Select [UEFI forms · IFR](docs/ifr.en.png) to inspect local firmware or import a Setup module, HII packages or an IFRExtractor verbose dump. Search for a setting to find its form, offset within the variable store, available values and visibility conditions.
 
 Save a [memory draft](docs/memory-editor.en.png) in [Firmware](docs/firmware.en.png) and click **Export RU guide**. CorePilot [checks the model, motherboard, BIOS version and memory settings table](GUIDE.en.md#memory-settings) and lists the byte offsets, original values and target values in `SaSetup`. Use the guide to verify and apply the changes manually in RU.EFI.
 
