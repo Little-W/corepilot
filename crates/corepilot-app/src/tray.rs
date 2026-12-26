@@ -87,7 +87,6 @@ pub struct TrayMenuItem {
 
 struct TrayState {
     power: bool,
-    service: String,
     available: bool,
     title: String,
     tooltip_body: String,
@@ -213,7 +212,6 @@ impl Tray {
         };
         let state = Rc::new(RefCell::new(TrayState {
             power,
-            service: service.clone(),
             available: false,
             title: title.clone(),
             tooltip_body: String::new(),

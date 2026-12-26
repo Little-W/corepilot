@@ -15,12 +15,14 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct DevicesPage {
     pub root: gtk::ScrolledWindow,
+    #[allow(dead_code)]
     stack: gtk::Stack,
     system_box: gtk::Box,
     cpu_box: gtk::Box,
     memory_box: gtk::Box,
     board_box: gtk::Box,
     graphics_box: gtk::Box,
+    #[allow(dead_code)]
     tabs: Vec<(String, gtk::ToggleButton)>,
     last_report: Rc<RefCell<Map<String, Value>>>,
     on_open_bios_regs: Rc<dyn Fn()>,
@@ -106,6 +108,7 @@ impl DevicesPage {
         }
     }
 
+    #[allow(dead_code)]
     pub fn select(&self, section: &str) {
         for (k, btn) in &self.tabs {
             if k == section {
