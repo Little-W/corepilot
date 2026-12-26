@@ -182,9 +182,9 @@ pub fn load_application() -> Result<adw::Application, String> {
         env::set_var("MC_MAGPIE_HW_DB", &hw_db_str);
         env::set_var("PATH", format!("{assets_str}:{cur_path}"));
         if env::var_os("COREPILOT_BIN").is_none()
-            && let Ok(home) = env::var("HOME")
+            && let Ok(exe) = env::current_exe()
         {
-            env::set_var("COREPILOT_BIN", format!("{home}/.local/bin/corepilot"));
+            env::set_var("COREPILOT_BIN", exe);
         }
     }
     apply_locale();

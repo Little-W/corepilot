@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+usage() {
+    echo "Usage: sudo corepilot-setup [DESKTOP_USER]"
+    echo "Grant one local desktop account access to CorePilot and enable both system services."
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
+if [ "$#" -gt 1 ] || [ "$(id -u)" != 0 ]; then usage >&2; exit 2; fi
+user=${1:-${SUDO_UID:-}}
+uid=$(id -u -- "$user") || { usage >&2; exit 2; }
+if [ "$uid" = 0 ] || [ "$(id -g -- "$user")" = 0 ]; then
+    echo 'Select a non-root desktop account.' >&2
+    exit 2
+fi
+for unit in corepilot.service corepilot-gpu.service; do
+    if [ -e "/etc/systemd/system/$unit" ] || [ -L "/etc/systemd/system/$unit" ]; then
+        echo "Resolve the local unit /etc/systemd/system/$unit before configuring the packaged service." >&2
+        exit 1
+    fi
+done
+if systemctl is-active --quiet lactd.service || systemctl is-enabled --quiet lactd.service 2>/dev/null; then
+    echo 'CorePilot GPU conflicts with lactd.service. Stop and disable lactd first.' >&2
+    exit 1
+fi
+dir=/etc/corepilot
+if [ ! -e "$dir" ]; then install -d -m755 "$dir"; fi
+if [ -L "$dir" ] || [ ! -d "$dir" ] || [ "$(stat -c %u "$dir")" != 0 ] ||
+   [ $((0$(stat -c %a "$dir") & 022)) -ne 0 ]; then
+    echo 'The configuration directory must be controlled by root.' >&2
+    exit 1
+fi
+umask 077
+tmp=$(mktemp "$dir/owner.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+printf 'COREPILOT_UID=%s\n' "$uid" > "$tmp"
+mv -fT "$tmp" "$dir/owner"
+systemctl daemon-reload
+systemctl restart corepilot-gpu.service
+systemctl restart corepilot.service
+systemctl enable corepilot-gpu.service corepilot.service
+printf 'CorePilot services enabled for UID %s.\n' "$uid"
