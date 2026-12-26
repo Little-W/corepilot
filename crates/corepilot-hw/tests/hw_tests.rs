@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Integration and parity tests for corepilot-hw.
 
-use corepilot_hw::{board_inventory, dell, hardware, memory_ifr, memory_timing, pci_names, peripherals, telemetry};
+use corepilot_hw::{bios_registers, board_inventory, dell, hardware, memory_ifr, memory_timing, pci_names, peripherals, telemetry};
 use serde_json::{Map, Value, json};
 
 #[test]
@@ -98,6 +98,30 @@ fn test_memory_ifr_multiplier_and_decode() {
     assert_eq!(vals["rate"], 3200);
     assert_eq!(vals["ratio"], 24);
     assert_eq!(vals["tcl"], 22);
+}
+
+#[test]
+fn test_bios_rapl_register_decode() {
+    let (entry, locked) = bios_registers::decode_rapl_limit_reg(
+        "MSR_PKG_POWER_LIMIT",
+        "MSR",
+        "0x610",
+        0x0042_8368_00DF_8368,
+        0.125,
+        1.0 / 1024.0,
+    );
+    assert!(!locked);
+    assert_eq!(entry["locked"], serde_json::json!(false));
+    assert!(entry["summary_en"].as_str().unwrap().contains("109.0 W"));
+    let (_, locked2) = bios_registers::decode_rapl_limit_reg(
+        "MSR_PKG_POWER_LIMIT",
+        "MSR",
+        "0x610",
+        0x8042_8368_00DF_8368,
+        0.125,
+        1.0 / 1024.0,
+    );
+    assert!(locked2);
 }
 
 #[test]

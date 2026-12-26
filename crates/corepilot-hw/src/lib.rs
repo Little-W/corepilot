@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native Linux hardware inventory, telemetry, and tuning controls for CorePilot.
 
+pub mod bios_registers;
 pub mod board_inventory;
 pub mod controller;
 pub mod dell;

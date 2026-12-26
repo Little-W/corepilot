@@ -6,7 +6,7 @@ use corepilot_automation::{Engine, check_policy, check_string, idle_policy, runn
 use corepilot_hw::peripherals::Peripherals;
 use corepilot_hw::power_owner::PowerOwner;
 use corepilot_hw::telemetry::Telemetry;
-use corepilot_hw::{board_inventory, controller, dell, firmware, gpu_boost, gpu_target, memory_rom, memory_timing};
+use corepilot_hw::{bios_registers, board_inventory, controller, dell, firmware, gpu_boost, gpu_target, memory_rom, memory_timing};
 use corepilot_protocol::{
     MAX_LINE_BYTES, encode_line, expected, field_name_zh, is_mode_control, json_eq, mode_diff,
     mode_patch, overlay_map, snapshot, store_json_atomic,
@@ -414,6 +414,14 @@ impl Service {
                     return Err("只能从已验证的连接核对本机 BIOS，不能指定路径或偏移。".into());
                 }
                 return memory_rom::live();
+            }
+            "bios_registers" => {
+                if msg.len() != 1 || !self.clients.contains(&client_id) {
+                    return Err("只能从已验证的连接读取本机 BIOS 寄存器".into());
+                }
+                let mut m = Map::new();
+                m.insert("registers".into(), Value::Object(bios_registers::read()));
+                return Ok(m);
             }
             "read" => {
                 let mut m = Map::new();

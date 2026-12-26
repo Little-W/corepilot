@@ -16,7 +16,7 @@ mod session;
 use corepilot_hw::board_inventory;
 use corepilot_hw::power_owner::PowerOwner;
 use corepilot_hw::telemetry::Telemetry;
-use corepilot_hw::{gpu_boost, gpu_target, lact_client, memory_rom};
+use corepilot_hw::{bios_registers, gpu_boost, gpu_target, lact_client, memory_rom};
 use corepilot_protocol::{LOCK_PATH, MAX_LINE_BYTES, PROTOCOL_VERSION, SOCKET_PATH, encode_line};
 use serde_json::{Map, Value, json};
 use service::{OutgoingEvent, Service, read_board};
@@ -253,16 +253,16 @@ async fn handle_client(
                                 encode_line(&Value::Object(out))
                             }
                         }
-                    } else if op == "inventory" || op == "ru_guide" {
+                    } else if op == "inventory" || op == "ru_guide" || op == "bios_registers" {
                         let valid = {
                             let s = svc.lock().await;
                             if s.stopping {
                                 Err("服务正在退出".to_string())
                             } else if msg.len() != 1 || !s.clients.contains(&client_id) {
-                                Err(if op == "inventory" {
-                                    "只能从已验证的连接读取本机设备信息".to_string()
-                                } else {
-                                    "只能从已验证的连接核对本机 BIOS，不能指定路径或偏移。".to_string()
+                                Err(match op.as_str() {
+                                    "inventory" => "只能从已验证的连接读取本机设备信息".to_string(),
+                                    "bios_registers" => "只能从已验证的连接读取本机 BIOS 寄存器".to_string(),
+                                    _ => "只能从已验证的连接核对本机 BIOS，不能指定路径或偏移。".to_string(),
                                 })
                             } else {
                                 Ok(())
@@ -273,6 +273,14 @@ async fn handle_client(
                                 let b = tokio::task::spawn_blocking(read_board).await.unwrap_or_default();
                                 let mut m = Map::new();
                                 m.insert("board".into(), Value::Object(b));
+                                Ok(m)
+                            }
+                            Ok(()) if op == "bios_registers" => {
+                                let r = tokio::task::spawn_blocking(bios_registers::read)
+                                    .await
+                                    .unwrap_or_default();
+                                let mut m = Map::new();
+                                m.insert("registers".into(), Value::Object(r));
                                 Ok(m)
                             }
                             Ok(()) => tokio::task::spawn_blocking(memory_rom::live)
@@ -636,6 +644,10 @@ fn main() {
                 eprintln!("连接服务失败。请查看 journalctl -u corepilot.service");
                 std::process::exit(1);
             }
+        }
+        "bios-registers" => {
+            let regs = bios_registers::read();
+            println!("{}", serde_json::to_string_pretty(&regs).unwrap());
         }
         "probe" => {
             let board = read_board();
