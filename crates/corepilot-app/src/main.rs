@@ -16,6 +16,8 @@ mod inspector_page;
 mod modes_page;
 mod plasma;
 mod prefs_page;
+mod quick;
+mod screen_idle;
 mod scroll;
 mod shell;
 mod style;
@@ -25,9 +27,7 @@ use bench_page::BenchPage;
 use bios_regs_page::BiosRegsPage;
 use controls_page::ControlsPages;
 use corepilot_client::bridge::{Bridge, BridgeEvent};
-use corepilot_client::config::{
-    compile_policy, default_profiles, default_settings_path, load_config, save_config,
-};
+use corepilot_client::config::{default_profiles, default_settings_path, load_config, save_config};
 use corepilot_client::i18n::{configure as configure_i18n, language, profile_name, tr};
 use corepilot_client::recorder::Recorder;
 use corepilot_protocol::{expected, field_name_zh, mode_diff, mode_patch, snapshot};
@@ -51,7 +51,8 @@ use std::collections::HashSet;
 use std::env;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tray::{Tray, TrayMenuItem};
+use tray::{MainTrayMenu, PowerTrayMenu, Tray, TrayNotification, TrayProfiles};
+type Dispatch = Rc<dyn Fn(&str)>;
 
 struct AppState {
     config: Rc<RefCell<Map<String, Value>>>,
@@ -71,10 +72,19 @@ struct AppState {
     pending: bool,
     temporary_fans: bool,
     fan_duration: u64,
+    fan_sequence: u64,
+    recovery: bool,
+    panel_message: Option<(Instant, String)>,
+    game_previous: Map<String, Value>,
+    bench_running: bool,
+    gpu_busy: bool,
+    edited: bool,
+    quick_editing: bool,
+    revision: Option<u64>,
     deadline: Option<Instant>,
     next_sample: Instant,
     next_devices: Instant,
-    bios_loaded: bool,
+    paused: bool,
 }
 
 fn run_cli_args() -> String {
@@ -110,6 +120,10 @@ fn run_cli_args() -> String {
     cmd
 }
 
+fn has_control_changes(controls: &ControlsPages, dell: &DellPages, gpu: &GpuPage) -> bool {
+    dell.has_changes() || !controls.changes().is_empty() || !gpu.changes().is_empty()
+}
+
 fn collect_all_changes(
     controls: &ControlsPages,
     dell: &DellPages,
@@ -125,11 +139,54 @@ fn collect_all_changes(
     out
 }
 
+// Dispatch secondary invocations without creating another GTK application.
+fn forward_to_desktop(command: &str) -> bool {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    let args = (
+        "control",
+        vec![command.to_variant()],
+        std::collections::HashMap::<String, glib::Variant>::new(),
+    )
+        .to_variant();
+    match bus.call_sync(
+        Some(host::APP_ID),
+        "/io/corepilot/CorePilot",
+        "org.gtk.Actions",
+        "Activate",
+        Some(&args),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        5000,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(_) => true,
+        Err(err)
+            if err.matches(gio::DBusError::ServiceUnknown)
+                || err.matches(gio::DBusError::NameHasNoOwner)
+                || err.matches(gio::DBusError::UnknownMethod) =>
+        {
+            false
+        }
+        // A delayed reply does not mean the command was never delivered.
+        Err(err) => {
+            eprintln!("{err}");
+            true
+        }
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     select_runtime();
+    let inherited = Rc::new(RefCell::new(Bridge::inherited_power_connection()));
+    unsafe { env::remove_var("COREPILOT_RESTART_FD") };
     configure_i18n();
     let initial_cmd = run_cli_args();
+    if forward_to_desktop(&initial_cmd) {
+        return;
+    }
     preload_layer_shell_and_wayland();
 
     let app = match load_application() {
@@ -160,6 +217,7 @@ fn main() {
     let bench_slot: Rc<RefCell<Option<BenchPage>>> = Rc::new(RefCell::new(None));
     let prefs_slot: Rc<RefCell<Option<PrefsPage>>> = Rc::new(RefCell::new(None));
 
+    let dispatcher: Rc<RefCell<Option<Dispatch>>> = Rc::default();
     // Register core application actions & keyboard shortcuts
     {
         let act = gio::SimpleAction::new("about-corepilot", None);
@@ -208,24 +266,45 @@ fn main() {
     }
     {
         let act = gio::SimpleAction::new("control", Some(glib::VariantTy::STRING));
-        let sh = shell_slot.clone();
+        let dispatcher = dispatcher.clone();
         act.connect_activate(move |_, arg| {
-            let cmd = arg.and_then(|v| v.get::<String>()).unwrap_or_default();
-            if let Some(ref s) = *sh.borrow() {
-                if let Some(page) = cmd.strip_prefix("page:") {
-                    s.win.present();
-                    s.go(page);
-                } else if cmd != "tray" {
-                    s.win.present();
-                }
+            if let Some(f) = dispatcher.borrow().as_ref() {
+                f(&arg.and_then(|v| v.get::<String>()).unwrap_or_default());
             }
         });
         app.add_action(&act);
     }
+    for (name, key, cmd) in [
+        ("compact", "<Control>m", "compact"),
+        ("reload", "F5", "reload"),
+        ("log", "<Control>l", "record"),
+        ("quick-power", "<Control><Shift>p", "quick"),
+        ("show", "", "show"),
+        ("profile1", "<Control><Shift>1", "1"),
+        ("profile2", "<Control><Shift>2", "2"),
+        ("profile3", "<Control><Shift>3", "3"),
+        ("profile4", "<Control><Shift>4", "4"),
+    ] {
+        let act = gio::SimpleAction::new(name, None);
+        let cb = dispatcher.clone();
+        act.connect_activate(move |_, _| {
+            if let Some(f) = cb.borrow().as_ref() {
+                f(cmd)
+            }
+        });
+        app.add_action(&act);
+        if !key.is_empty() {
+            app.set_accels_for_action(&format!("app.{name}"), &[key]);
+        }
+    }
     {
         let act = gio::SimpleAction::new("quit", None);
-        let app_c = app.clone();
-        act.connect_activate(move |_, _| app_c.quit());
+        let cb = dispatcher.clone();
+        act.connect_activate(move |_, _| {
+            if let Some(f) = cb.borrow().as_ref() {
+                f("quit")
+            }
+        });
         app.add_action(&act);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
     }
@@ -236,6 +315,7 @@ fn main() {
         ("modes", "profiles", "<Control>6"),
         ("panel-inspector", "inspector", "<Control>7"),
         ("panel-devices", "devices", "<Control>8"),
+        ("panel-preferences", "preferences", "<Control>9"),
         ("panel-bios-regs", "bios_regs", "<Control>b"),
     ] {
         let act = gio::SimpleAction::new(name, None);
@@ -251,6 +331,7 @@ fn main() {
         app.set_accels_for_action(&format!("app.{name}"), &[accel]);
     }
 
+    app.set_accels_for_action("app.dashboard", &["<Control>4", "<Alt>4"]);
     let init_flag = initialized.clone();
     let restart_c = restart_flag.clone();
     let shell_slot_c = shell_slot.clone();
@@ -280,897 +361,1538 @@ fn main() {
             };
             *init_flag.borrow_mut() = true;
 
-        let cfg_path = default_settings_path();
-        let mut cfg = load_config(&cfg_path).unwrap_or_default();
-        if !cfg.contains_key("profiles") {
-            cfg.insert("profiles".into(), Value::Object(default_profiles()));
-        }
-        let cfg_rc = Rc::new(RefCell::new(cfg));
-
-        let mut plasma = PlasmaHost::new();
-        if plasma.is_supported() {
-            plasma.prepare();
-        }
-
-        let state = Rc::new(RefCell::new(AppState {
-            config: cfg_rc.clone(),
-            bridge: Bridge::new(None),
-            plasma,
-            settings: Map::new(),
-            startup: Map::new(),
-            undo: Map::new(),
-            previous: Map::new(),
-            service: Map::new(),
-            power_owner: Map::new(),
-            latest_sample: Map::new(),
-            latest_devices: Map::new(),
-            latest_report: Map::new(),
-            recorder: None,
-            working: false,
-            pending: false,
-            temporary_fans: false,
-            fan_duration: 0,
-            deadline: None,
-            next_sample: Instant::now(),
-            next_devices: Instant::now(),
-            bios_loaded: false,
-        }));
-        *state_slot_c.borrow_mut() = Some(state.clone());
-
-        // Forward references for edit-bar sync
-        let controls_slot: Rc<RefCell<Option<ControlsPages>>> = Rc::new(RefCell::new(None));
-        let dell_slot: Rc<RefCell<Option<DellPages>>> = Rc::new(RefCell::new(None));
-        let gpu_slot: Rc<RefCell<Option<GpuPage>>> = Rc::new(RefCell::new(None));
-        let modes_slot: Rc<RefCell<Option<ModesPages>>> = Rc::new(RefCell::new(None));
-
-        let sync_now: Rc<dyn Fn()> = {
-            let st_s = state.clone();
-            let sh_s = shell_slot_c.clone();
-            let ct_s = controls_slot.clone();
-            let dl_s = dell_slot.clone();
-            let gp_s = gpu_slot.clone();
-            Rc::new(move || {
-                if let Some(ref sh) = *sh_s.borrow() {
-                    let has_edits = match (
-                        ct_s.borrow().as_ref(),
-                        dl_s.borrow().as_ref(),
-                        gp_s.borrow().as_ref(),
-                    ) {
-                        (Some(c), Some(d), Some(g)) => !collect_all_changes(c, d, g).is_empty(),
-                        _ => false,
-                    };
-                    sync_shell_status(&st_s, sh, has_edits);
-                }
-            })
-        };
-
-        // Pages
-        let st_bios = state.clone();
-        let sh_bios_toast = shell_slot_c.clone();
-        let bios_page = BiosRegsPage::new(
-            move || {
-                st_bios.borrow().bridge.request_bios_registers();
-            },
-            move |msg| {
-                if let Some(ref s) = *sh_bios_toast.borrow() {
-                    s.toast(msg);
-                }
-            },
-        );
-
-        let inspector_page = InspectorPage::new();
-
-        let sh_dash = shell_slot_c.clone();
-        let insp_dash = inspector_page.clone();
-        let dash_reset_ref: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
-        let dr_c = dash_reset_ref.clone();
-        let sh_dr = shell_slot_c.clone();
-        let insp_dr = inspector_page.clone();
-        let dashboard_page = DashboardPage::new(
-            move || {
-                if let Some(ref dp) = *dr_c.borrow() {
-                    dp.reset();
-                }
-                insp_dr.reset();
-                if let Some(ref s) = *sh_dr.borrow() {
-                    s.toast(tr("已重置本次监测的峰值和限制记录。", "Peak readings and limit history cleared."));
-                }
-            },
-            move || {
-                insp_dash.select(2);
-                if let Some(ref s) = *sh_dash.borrow() {
-                    s.go("inspector");
-                }
-            },
-        );
-        *dash_reset_ref.borrow_mut() = Some(dashboard_page.clone());
-
-        let st_dev = state.clone();
-        let sh_dev_bios = shell_slot_c.clone();
-        let devices_page = DevicesPage::new(
-            move || {
-                st_dev.borrow().bridge.refresh_inventory();
-            },
-            move || {
-                if let Some(ref s) = *sh_dev_bios.borrow() {
-                    s.go("bios_regs");
-                }
-            },
-        );
-
-        let sh_bench = shell_slot_c.clone();
-        let bench_page = BenchPage::new(move |msg| {
-            if let Some(ref s) = *sh_bench.borrow() {
-                s.toast(msg);
+            let cfg_path = default_settings_path();
+            let mut cfg = load_config(&cfg_path).unwrap_or_default();
+            let fresh_profiles = !cfg.contains_key("profiles");
+            if fresh_profiles {
+                cfg.insert("profiles".into(), Value::Object(default_profiles()));
             }
-        });
-        *bench_slot_c.borrow_mut() = Some(bench_page.clone());
+            if modes_page::normalize_sleep_profiles(&mut cfg) {
+                let _ = save_config(&cfg_path, &cfg);
+            }
+            let cfg_rc = Rc::new(RefCell::new(cfg));
 
-        let push_policy: Rc<dyn Fn()> = {
-            let st_p = state.clone();
-            Rc::new(move || {
-                let st = st_p.borrow();
-                let cfg = st.config.borrow().clone();
-                let _ = save_config(&default_settings_path(), &cfg);
-                let saved = cfg
-                    .get("profiles")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_else(default_profiles);
-                let policy = compile_policy(&cfg, &saved);
-                st.bridge.send_json(json!({"op": "configure", "policy": policy}));
-            })
-        };
+            let bridge = Bridge::with_connection(None, inherited.borrow_mut().take());
+            let mut plasma = PlasmaHost::new();
+            if plasma.is_supported() {
+                plasma.prepare();
+            }
 
-        let pp_pref = push_policy.clone();
-        let sh_pref_nt = shell_slot_c.clone();
-        let app_restart = app_ref.clone();
-        let rf_pref = restart_c.clone();
-        let st_pref_rst = state.clone();
-        let prefs_page = PrefsPage::new(
-            cfg_rc.clone(),
-            move || pp_pref(),
-            move |msg| {
-                if let Some(ref s) = *sh_pref_nt.borrow() {
+            let state = Rc::new(RefCell::new(AppState {
+                config: cfg_rc.clone(),
+                bridge,
+                plasma,
+                settings: Map::new(),
+                startup: Map::new(),
+                undo: Map::new(),
+                previous: Map::new(),
+                service: Map::new(),
+                power_owner: Map::new(),
+                latest_sample: Map::new(),
+                latest_devices: Map::new(),
+                latest_report: Map::new(),
+                recorder: None,
+                working: false,
+                pending: false,
+                temporary_fans: false,
+                fan_duration: 0,
+                fan_sequence: 0,
+                panel_message: None,
+                recovery: false,
+                game_previous: Map::new(),
+                bench_running: false,
+                gpu_busy: false,
+                edited: false,
+                quick_editing: false,
+                revision: None,
+                deadline: None,
+                next_sample: Instant::now(),
+                next_devices: Instant::now(),
+                paused: false,
+            }));
+            *state_slot_c.borrow_mut() = Some(state.clone());
+
+            // Forward references for edit-bar sync
+            let controls_slot: Rc<RefCell<Option<ControlsPages>>> = Rc::new(RefCell::new(None));
+            let dell_slot: Rc<RefCell<Option<DellPages>>> = Rc::new(RefCell::new(None));
+            let gpu_slot: Rc<RefCell<Option<GpuPage>>> = Rc::new(RefCell::new(None));
+            let modes_slot: Rc<RefCell<Option<ModesPages>>> = Rc::new(RefCell::new(None));
+
+            let sync_now: Rc<dyn Fn()> = {
+                let st_s = state.clone();
+                let sh_s = shell_slot_c.clone();
+                let ct_s = controls_slot.clone();
+                let dl_s = dell_slot.clone();
+                let gp_s = gpu_slot.clone();
+                Rc::new(move || {
+                    if let Some(ref sh) = *sh_s.borrow() {
+                        let has_edits = match (
+                            ct_s.borrow().as_ref(),
+                            dl_s.borrow().as_ref(),
+                            gp_s.borrow().as_ref(),
+                        ) {
+                            (Some(c), Some(d), Some(g)) => has_control_changes(c, d, g),
+                            _ => false,
+                        };
+                        sync_shell_status(&st_s, sh, has_edits);
+                    }
+                })
+            };
+
+            // Pages
+            let st_bios = state.clone();
+            let sh_bios_toast = shell_slot_c.clone();
+            let bios_page = BiosRegsPage::new(
+                move || {
+                    st_bios.borrow().bridge.request_bios_registers();
+                },
+                move |msg| {
+                    if let Some(ref s) = *sh_bios_toast.borrow() {
+                        s.toast(msg);
+                    }
+                },
+            );
+
+            let inspector_page = InspectorPage::new();
+
+            let st_dev = state.clone();
+            let sh_dev_bios = shell_slot_c.clone();
+            let devices_page = DevicesPage::new(
+                move || {
+                    st_dev.borrow().bridge.refresh_inventory();
+                },
+                move || {
+                    if let Some(ref s) = *sh_dev_bios.borrow() {
+                        s.go("bios_regs");
+                    }
+                },
+            );
+
+            let devices_dr = devices_page.clone();
+            let sh_dash = shell_slot_c.clone();
+            let insp_dash = inspector_page.clone();
+            let dash_reset_ref: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
+            let dr_c = dash_reset_ref.clone();
+            let sh_dr = shell_slot_c.clone();
+            let insp_dr = inspector_page.clone();
+            let dashboard_page = DashboardPage::new(
+                move || {
+                    if let Some(ref dp) = *dr_c.borrow() {
+                        dp.reset();
+                    }
+                    insp_dr.reset();
+                    devices_dr.reset_peaks();
+                    if let Some(ref s) = *sh_dr.borrow() {
+                        s.toast(tr(
+                            "已重置本次监测的峰值和限制记录。",
+                            "Peak readings and limit history cleared.",
+                        ));
+                    }
+                },
+                move || {
+                    insp_dash.select(2);
+                    if let Some(ref s) = *sh_dash.borrow() {
+                        s.go("inspector");
+                    }
+                },
+            );
+            *dash_reset_ref.borrow_mut() = Some(dashboard_page.clone());
+
+            let sh_bench = shell_slot_c.clone();
+            let bench_page = BenchPage::new(move |msg| {
+                if let Some(ref s) = *sh_bench.borrow() {
                     s.toast(msg);
                 }
-            },
-            move || {
-                let st = st_pref_rst.borrow();
-                let _ = save_config(&default_settings_path(), &st.config.borrow());
-                *rf_pref.borrow_mut() = true;
-                app_restart.quit();
-            },
-        );
-        *prefs_slot_c.borrow_mut() = Some(prefs_page.clone());
+            });
+            let history_config = cfg_rc.clone();
+            let records = cfg_rc
+                .borrow()
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            bench_page.bind_history(records, move |records| {
+                let mut cfg = history_config.borrow_mut();
+                cfg.insert("records".into(), Value::Array(records.to_vec()));
+                let _ = save_config(&default_settings_path(), &cfg);
+            });
+            *bench_slot_c.borrow_mut() = Some(bench_page.clone());
 
-        // Tuning pages
-        let sn_ctrl = sync_now.clone();
-        let controls_pages = ControlsPages::new(move || sn_ctrl());
-        *controls_slot.borrow_mut() = Some(controls_pages.clone());
+            let push_policy: Rc<dyn Fn()> = {
+                let st_p = state.clone();
+                let policy = |cfg: &Map<String, Value>| {
+                    let saved = cfg
+                        .get("profiles")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_else(default_profiles);
+                    modes_page::compile_switching_policy(cfg, &saved)
+                };
+                let last = RefCell::new(policy(&cfg_rc.borrow()));
+                Rc::new(move || {
+                    let st = st_p.borrow();
+                    let mut cfg = st.config.borrow_mut();
+                    let next = policy(&cfg);
+                    if *last.borrow() != next {
+                        last.replace(next.clone());
+                        cfg.insert("sync_policy".into(), Value::Bool(true));
+                    }
+                    let _ = save_config(&default_settings_path(), &cfg);
+                    if cfg.get("sync_policy") == Some(&Value::Bool(true)) && st.bridge.is_ready() {
+                        st.bridge
+                            .send_json(json!({"op": "configure", "policy": next}));
+                    }
+                })
+            };
 
-        let sn_dell = sync_now.clone();
-        let st_fov = state.clone();
-        let sh_fov = shell_slot_c.clone();
-        let st_rgb = state.clone();
-        let sh_rgb = shell_slot_c.clone();
-        let dell_pages = DellPages::new(
-            move || sn_dell(),
-            move |patch, seconds| {
-                let mut st = st_fov.borrow_mut();
-                let exp = expected(&st.settings, &patch);
-                if st.bridge.send_json(json!({
-                    "op": "fan_override",
-                    "patch": patch,
-                    "expected": exp,
-                    "seconds": seconds,
-                })) {
-                    st.working = true;
-                } else if let Some(ref s) = *sh_fov.borrow() {
-                    s.toast(tr("请等待硬件服务连接。", "Waiting for hardware service."));
+            let pp_pref = push_policy.clone();
+            let sh_pref_nt = shell_slot_c.clone();
+            let app_restart = app_ref.clone();
+            let rf_pref = restart_c.clone();
+            let st_pref_rst = state.clone();
+            let sh_restart = shell_slot_c.clone();
+            let prefs_page = PrefsPage::new(
+                cfg_rc.clone(),
+                move || pp_pref(),
+                move |msg| {
+                    if let Some(ref s) = *sh_pref_nt.borrow() {
+                        s.toast(msg);
+                    }
+                },
+                move || {
+                    let st = st_pref_rst.borrow();
+                    if let Some(sh) = sh_restart.borrow().as_ref()
+                        && (st.pending
+                            || st.working
+                            || st.edited
+                            || st.gpu_busy
+                            || st.quick_editing
+                            || st.bench_running
+                            || st.recorder.is_some()
+                            || libadwaita::prelude::AdwApplicationWindowExt::visible_dialog(
+                                &sh.win,
+                            )
+                            .is_some())
+                    {
+                        sh.toast(tr(
+                            "请先完成或取消修改、测试和记录，再重新启动。",
+                            "Finish pending changes, tests or recording before restarting.",
+                        ));
+                        return;
+                    }
+                    let _ = save_config(&default_settings_path(), &st.config.borrow());
+                    *rf_pref.borrow_mut() = true;
+                    app_restart.quit();
+                },
+            );
+            *prefs_slot_c.borrow_mut() = Some(prefs_page.clone());
+            if let Some(action) = win.lookup_action("interface-style") {
+                let cfg = cfg_rc.clone();
+                let prefs = prefs_page.clone();
+                action.connect_local("activate", true, move |args| {
+                    let value = args.get(1)?.get::<glib::Variant>().ok()?;
+                    let theme = match value.str()? {
+                        "force-light" => "light",
+                        "force-dark" => "dark",
+                        _ => "system",
+                    };
+                    cfg.borrow_mut().insert("theme".into(), json!(theme));
+                    prefs.refresh();
+                    let _ = save_config(&default_settings_path(), &cfg.borrow());
+                    None
+                });
+            }
+
+            // Tuning pages
+            let sn_ctrl = sync_now.clone();
+            let controls_pages = ControlsPages::new(move || sn_ctrl());
+            *controls_slot.borrow_mut() = Some(controls_pages.clone());
+
+            let sn_dell = sync_now.clone();
+            let st_fov = state.clone();
+            let sh_fov = shell_slot_c.clone();
+            let st_rgb = state.clone();
+            let sh_rgb = shell_slot_c.clone();
+            let dell_pages = DellPages::new(
+                move || sn_dell(),
+                move |patch, seconds| {
+                    let mut st = st_fov.borrow_mut();
+                    let exp = expected(&st.settings, &patch);
+                    if st.bridge.send_json(json!({
+                        "op": "fan_override",
+                        "patch": patch,
+                        "expected": exp,
+                        "seconds": seconds,
+                    })) {
+                        st.working = true;
+                    } else if let Some(ref s) = *sh_fov.borrow() {
+                        s.toast(tr("请等待硬件服务连接。", "Waiting for hardware service."));
+                    }
+                },
+                move |rgb| {
+                    let st_inner = st_rgb.clone();
+                    if let Some(ref s) = *sh_rgb.borrow() {
+                        s.confirm(
+                            tr("首次初始化键盘灯效", "Initialize Keyboard Lighting"),
+                            tr(
+                                "确认向 AlienFX 控制器发送四区灯效设置？",
+                                "Send initial 4-zone lighting configuration to AlienFX controller?",
+                            ),
+                            tr("确认发送", "Send"),
+                            move || {
+                                let mut st = st_inner.borrow_mut();
+                                st.working = st.bridge.send_json(json!({
+                                    "op": "initialize_rgb",
+                                    "confirmed": true,
+                                    "rgb": rgb,
+                                }));
+                            },
+                        );
+                    }
+                },
+            );
+            let st_resend = state.clone();
+            dell_pages.set_on_resend_rgb(move |rgb| {
+                let mut st = st_resend.borrow_mut();
+                if available(&st) {
+                    st.working = st
+                        .bridge
+                        .send_json(json!({"op":"initialize_rgb","confirmed":true,"rgb":rgb}));
                 }
-            },
-            move |rgb| {
-                let st_inner = st_rgb.clone();
-                if let Some(ref s) = *sh_rgb.borrow() {
-                    s.confirm(
-                        tr("首次初始化键盘灯效", "Initialize Keyboard Lighting"),
-                        tr("确认向 AlienFX 控制器发送四区灯效设置？", "Send initial 4-zone lighting configuration to AlienFX controller?"),
-                        tr("确认发送", "Send"),
-                        move || {
-                            let mut st = st_inner.borrow_mut();
-                            st.working = st.bridge.send_json(json!({
-                                "op": "initialize_rgb",
-                                "confirmed": true,
-                                "rgb": rgb,
-                            }));
-                        },
+            });
+            *dell_slot.borrow_mut() = Some(dell_pages.clone());
+
+            let sn_gpu = sync_now.clone();
+            let gpu_page = GpuPage::new(move || sn_gpu());
+            let gpu_dev = devices_page.clone();
+            let gpu_nav = shell_slot_c.clone();
+            gpu_page.set_on_device(move |pci| {
+                gpu_dev.select_device("graphics", Some(pci));
+                if let Some(sh) = gpu_nav.borrow().as_ref() {
+                    sh.go("devices")
+                }
+            });
+            *gpu_slot.borrow_mut() = Some(gpu_page.clone());
+
+            let st_fw = state.clone();
+            let sh_fw = shell_slot_c.clone();
+            let sh_fw_nt = shell_slot_c.clone();
+            let sh_fw_bios = shell_slot_c.clone();
+            let edits_fw = (controls_pages.clone(), dell_pages.clone(), gpu_page.clone());
+            let firmware_page = FirmwarePage::new(
+                win.clone(),
+                move |patch| {
+                    let mut st = st_fw.borrow_mut();
+                    if !available(&st) {
+                        return;
+                    }
+                    if has_control_changes(&edits_fw.0, &edits_fw.1, &edits_fw.2) {
+                        if let Some(s) = sh_fw.borrow().as_ref() {
+                            s.toast(tr(
+                                "请先应用已编辑的处理器、风扇或键盘设置。",
+                                "Apply your processor, fan or keyboard changes first.",
+                            ));
+                        }
+                        return;
+                    }
+                    if !patch.keys().all(|k| st.settings.contains_key(k)) {
+                        if let Some(s) = sh_fw.borrow().as_ref() {
+                            s.toast(tr("请重新读取固件设置。", "Reload the firmware settings."));
+                        }
+                        return;
+                    }
+                    let exp = expected(&st.settings, &patch);
+                    st.working = st.bridge.send_json(
+                        json!({"op":"firmware","confirmed":true,"patch":patch,"expected":exp}),
                     );
-                }
-            },
-        );
-        *dell_slot.borrow_mut() = Some(dell_pages.clone());
+                },
+                move |msg| {
+                    if let Some(ref s) = *sh_fw_nt.borrow() {
+                        s.toast(msg);
+                    }
+                },
+                move || {
+                    if let Some(ref s) = *sh_fw_bios.borrow() {
+                        s.go("bios_regs");
+                    }
+                },
+            );
 
-        let sn_gpu = sync_now.clone();
-        let gpu_page = GpuPage::new(move || sn_gpu());
-        *gpu_slot.borrow_mut() = Some(gpu_page.clone());
-
-        let st_fw = state.clone();
-        let sh_fw = shell_slot_c.clone();
-        let sh_fw_nt = shell_slot_c.clone();
-        let sh_fw_bios = shell_slot_c.clone();
-        let firmware_page = FirmwarePage::new(
-            win.clone(),
-            move |patch| {
-                let st_inner = st_fw.clone();
-                if let Some(ref s) = *sh_fw.borrow() {
-                    let keys: Vec<String> = patch.keys().cloned().collect();
-                    s.confirm(
-                        tr("写入 Dell BIOS 固件属性", "Write Dell BIOS Firmware Settings"),
-                        &format!("{} {}", tr("确认修改以下固件项：", "Confirm modifying:"), keys.join(", ")),
-                        tr("确认写入", "Write"),
-                        move || {
-                            let mut st = st_inner.borrow_mut();
+            let open_fw = devices_page.clone();
+            let fw_nav = shell_slot_c.clone();
+            let fw_read = state.clone();
+            firmware_page.connect_navigation(
+                move |section| {
+                    open_fw.select(section);
+                    if let Some(s) = fw_nav.borrow().as_ref() {
+                        s.go("devices")
+                    }
+                },
+                move || {
+                    fw_read.borrow().bridge.send_op("read");
+                },
+            );
+            let activate_profile_fn: Rc<dyn Fn(&str)> = {
+                let st_ap = state.clone();
+                let sh_ap = shell_slot_c.clone();
+                Rc::new(move |name| {
+                    let mut st = st_ap.borrow_mut();
+                    if !available(&st) {
+                        return;
+                    }
+                    let desired = st
+                        .config
+                        .borrow()
+                        .get("profiles")
+                        .and_then(|p| p.get(name))
+                        .and_then(Value::as_object)
+                        .cloned();
+                    let Some(d) = desired else { return };
+                    match mode_diff(&st.settings, &d) {
+                        Ok(changes) if !changes.is_empty() => {
+                            let patch = mode_patch(&st.settings, &d, &changes);
                             let exp = expected(&st.settings, &patch);
                             st.working = st.bridge.send_json(json!({
-                                "op": "firmware",
-                                "confirmed": true,
+                                "op": "activate_profile",
+                                "name": name,
                                 "patch": patch,
                                 "expected": exp,
                             }));
-                        },
-                    );
-                }
-            },
-            move |msg| {
-                if let Some(ref s) = *sh_fw_nt.borrow() {
-                    s.toast(msg);
-                }
-            },
-            move || {
-                if let Some(ref s) = *sh_fw_bios.borrow() {
-                    s.go("bios_regs");
-                }
-            },
-        );
-
-        let activate_profile_fn: Rc<dyn Fn(&str)> = {
-            let st_ap = state.clone();
-            let sh_ap = shell_slot_c.clone();
-            Rc::new(move |name| {
-                let mut st = st_ap.borrow_mut();
-                let desired = st
-                    .config
-                    .borrow()
-                    .get("profiles")
-                    .and_then(|p| p.get(name))
-                    .and_then(Value::as_object)
-                    .cloned();
-                let Some(d) = desired else { return };
-                match mode_diff(&st.settings, &d) {
-                    Ok(changes) if !changes.is_empty() => {
-                        let patch = mode_patch(&st.settings, &d, &changes);
-                        let exp = expected(&st.settings, &patch);
-                        st.working = st.bridge.send_json(json!({
-                            "op": "activate_profile",
-                            "name": name,
-                            "patch": patch,
-                            "expected": exp,
-                        }));
-                    }
-                    Ok(_) => {
-                        if let Some(ref s) = *sh_ap.borrow() {
-                            s.toast(tr("当前参数已符合所选方案。", "This profile is already active."));
                         }
-                    }
-                    Err(e) => {
-                        if let Some(ref s) = *sh_ap.borrow() {
-                            s.toast(&e);
-                        }
-                    }
-                }
-            })
-        };
-
-        let ap_modes = activate_profile_fn.clone();
-        let pp_modes = push_policy.clone();
-        let sh_modes_nt = shell_slot_c.clone();
-        let st_cap = state.clone();
-        let win_cap = win.clone();
-        let modes_cap_slot = modes_slot.clone();
-        let modes_pages = ModesPages::new(
-            cfg_rc.clone(),
-            move |name| ap_modes(name),
-            move || pp_modes(),
-            move |msg| {
-                if let Some(ref s) = *sh_modes_nt.borrow() {
-                    s.toast(msg);
-                }
-            },
-            move || {
-                let cur = st_cap.borrow().settings.clone();
-                if let Some(ref mp) = *modes_cap_slot.borrow() {
-                    mp.capture_dialog(&win_cap, &cur);
-                }
-            },
-        );
-        *modes_slot.borrow_mut() = Some(modes_pages.clone());
-
-        let pages: Vec<(&str, gtk::Widget)> = vec![
-            ("dashboard", dashboard_page.root.clone().upcast()),
-            ("inspector", inspector_page.root.clone().upcast()),
-            ("devices", devices_page.root.clone().upcast()),
-            ("bios_regs", bios_page.root.clone().upcast()),
-            ("bench", bench_page.root.clone().upcast()),
-            ("preferences", prefs_page.root.clone().upcast()),
-            ("profiles", modes_pages.profiles_root.clone().upcast()),
-            ("rules", modes_pages.rules_root.clone().upcast()),
-            ("frequency", controls_pages.frequency_root.clone().upcast()),
-            ("power", controls_pages.power_root.clone().upcast()),
-            ("voltage", controls_pages.voltage_root.clone().upcast()),
-            ("gpu", gpu_page.root.clone().upcast()),
-            ("cooling", dell_pages.cooling_root.clone().upcast()),
-            ("dell", dell_pages.lighting_root.clone().upcast()),
-            ("firmware", firmware_page.root.clone().upcast()),
-        ];
-
-        // Shell callbacks
-        let st_reconn = state.clone();
-        let st_rec = state.clone();
-        let sh_rec = shell_slot_c.clone();
-        let st_rel = state.clone();
-        let st_undo = state.clone();
-        let sh_undo = shell_slot_c.clone();
-        let st_draft = state.clone();
-        let ct_draft = controls_pages.clone();
-        let dl_draft = dell_pages.clone();
-        let gp_draft = gpu_page.clone();
-        let mp_draft = modes_pages.clone();
-        let win_draft = win.clone();
-        let st_apply = state.clone();
-        let sh_apply = shell_slot_c.clone();
-        let ct_apply = controls_pages.clone();
-        let dl_apply = dell_pages.clone();
-        let gp_apply = gpu_page.clone();
-        let st_keep = state.clone();
-        let st_rev = state.clone();
-        let st_rest = state.clone();
-
-        let shell_cb = ShellCallbacks {
-            on_reconnect: Rc::new(move || {
-                let st = st_reconn.borrow();
-                st.bridge.send_op("take_power");
-                st.bridge.send_op("read");
-            }),
-            on_record: Rc::new(move || {
-                let mut st = st_rec.borrow_mut();
-                if st.recorder.is_some() {
-                    st.recorder = None;
-                    if let Some(ref s) = *sh_rec.borrow() {
-                        s.rec_btn.remove_css_class("destructive-action");
-                        s.toast(tr("已停止记录 CSV。", "CSV recording stopped."));
-                    }
-                } else {
-                    let ts = unsafe { libc::time(std::ptr::null_mut()) };
-                    let path = env::var("HOME")
-                        .map(|h| std::path::PathBuf::from(h).join(format!("corepilot-{ts}.csv")))
-                        .unwrap_or_else(|_| std::path::PathBuf::from(format!("/tmp/corepilot-{ts}.csv")));
-                    let sample = st.latest_sample.clone();
-                    let devs = st.latest_devices.clone();
-                    match Recorder::new(&path, &sample, Some(&devs)) {
-                        Ok(rec) => {
-                            st.recorder = Some(rec);
-                            if let Some(ref s) = *sh_rec.borrow() {
-                                s.rec_btn.add_css_class("destructive-action");
-                                s.toast(&format!("{} {}", tr("开始记录到", "Recording to"), path.display()));
+                        Ok(_) => {
+                            remember(&st, name);
+                            if let Some(ref s) = *sh_ap.borrow() {
+                                s.toast(tr(
+                                    "当前参数已符合所选方案。",
+                                    "This profile is already active.",
+                                ));
                             }
                         }
                         Err(e) => {
-                            if let Some(ref s) = *sh_rec.borrow() {
+                            if let Some(ref s) = *sh_ap.borrow() {
                                 s.toast(&e);
                             }
                         }
                     }
-                }
-            }),
-            on_reload: Rc::new(move || {
-                st_rel.borrow().bridge.send_op("read");
-            }),
-            on_undo: Rc::new(move || {
-                let mut st = st_undo.borrow_mut();
-                if st.undo.is_empty() {
+                })
+            };
+
+            let ap_modes = activate_profile_fn.clone();
+            let pp_modes = push_policy.clone();
+            let sh_modes_nt = shell_slot_c.clone();
+            let st_cap = state.clone();
+            let win_cap = win.clone();
+            let modes_cap_slot = modes_slot.clone();
+            let alert_tick = Rc::new(std::cell::Cell::new(false));
+            let alert_notify = alert_tick.clone();
+            let alert_app = app_ref.clone();
+            let alert_config = cfg_rc.clone();
+            let modes_pages = ModesPages::new(
+                cfg_rc.clone(),
+                move |name| ap_modes(name),
+                move || pp_modes(),
+                move |msg| {
+                    if let Some(ref s) = *sh_modes_nt.borrow() {
+                        notify(
+                            &alert_app,
+                            s,
+                            &alert_config.borrow(),
+                            msg,
+                            false,
+                            alert_notify.get(),
+                        );
+                    }
+                },
+                move || {
+                    let st = st_cap.borrow();
+                    if can_capture(&st)
+                        && let Some(ref mp) = *modes_cap_slot.borrow()
+                    {
+                        if st.temporary_fans {
+                            mp.capture_settings(&win_cap, &committed_settings(&st), true);
+                        } else {
+                            mp.capture_dialog(&win_cap, &st.settings);
+                        }
+                    }
+                },
+            );
+            *modes_slot.borrow_mut() = Some(modes_pages.clone());
+            modes_pages.set_fresh_profiles(fresh_profiles);
+            let gpu_status = state.clone();
+            let gpu_modes = modes_pages.clone();
+            gpu_page.set_on_profiles(move |fields| {
+                let mut st = gpu_status.borrow_mut();
+                if st.pending || st.working || !st.settings.contains_key("lact_profile") {
                     return;
                 }
-                let target = st.undo.clone();
-                if let Ok(changes) = mode_diff(&st.settings, &target)
-                    && !changes.is_empty()
-                {
-                    let patch = mode_patch(&st.settings, &target, &changes);
-                    let exp = expected(&st.settings, &patch);
-                    st.working = st.bridge.send_json(json!({
-                        "op": "apply",
-                        "name": "",
-                        "patch": patch,
-                        "expected": exp,
-                    }));
-                } else if let Some(ref s) = *sh_undo.borrow() {
-                    s.toast(tr("当前已是上一次的参数。", "Already at previous settings."));
-                }
-            }),
-            on_save_draft: Rc::new(move || {
-                let mut merged = st_draft.borrow().settings.clone();
-                for (k, v) in collect_all_changes(&ct_draft, &dl_draft, &gp_draft) {
-                    merged.insert(k, v);
-                }
-                mp_draft.capture_dialog(&win_draft, &merged);
-            }),
-            on_apply: Rc::new(move || {
-                let desired = collect_all_changes(&ct_apply, &dl_apply, &gp_apply);
-                if desired.is_empty() {
-                    return;
-                }
-                let (patch, exp, summary_lines) = {
-                    let st = st_apply.borrow();
-                    let patch = mode_patch(&st.settings, &desired, &desired);
-                    let exp = expected(&st.settings, &patch);
-                    let mut lines: Vec<String> = patch
-                        .iter()
-                        .map(|(k, v)| {
-                            let old = exp.get(k).map(|x| x.to_string()).unwrap_or_else(|| "—".into());
-                            format!("{}  {old} → {v}", field_name_zh(k))
-                        })
-                        .collect();
-                    lines.push(
+                st.settings.extend(fields.clone());
+                let settings = st.settings.clone();
+                drop(st);
+                gpu_modes.load(&settings);
+            });
+
+            let pages: Vec<(&str, gtk::Widget)> = vec![
+                ("dashboard", dashboard_page.root.clone().upcast()),
+                ("inspector", inspector_page.root.clone().upcast()),
+                ("devices", devices_page.root.clone().upcast()),
+                ("bios_regs", bios_page.root.clone().upcast()),
+                ("bench", bench_page.root.clone().upcast()),
+                ("preferences", prefs_page.root.clone().upcast()),
+                ("profiles", modes_pages.profiles_root.clone().upcast()),
+                ("rules", modes_pages.rules_root.clone().upcast()),
+                ("frequency", controls_pages.frequency_root.clone().upcast()),
+                ("power", controls_pages.power_root.clone().upcast()),
+                ("voltage", controls_pages.voltage_root.clone().upcast()),
+                ("gpu", gpu_page.root.clone().upcast()),
+                ("cooling", dell_pages.cooling_root.clone().upcast()),
+                ("dell", dell_pages.lighting_root.clone().upcast()),
+                ("firmware", firmware_page.root.clone().upcast()),
+            ];
+
+            // Shell callbacks
+            let st_reconn = state.clone();
+            let st_rec = state.clone();
+            let sh_rec = shell_slot_c.clone();
+            let st_rel = state.clone();
+            let st_undo = state.clone();
+            let sh_undo = shell_slot_c.clone();
+            let st_draft = state.clone();
+            let ct_draft = controls_pages.clone();
+            let dl_draft = dell_pages.clone();
+            let gp_draft = gpu_page.clone();
+            let mp_draft = modes_pages.clone();
+            let win_draft = win.clone();
+            let st_apply = state.clone();
+            let sh_apply = shell_slot_c.clone();
+            let ct_apply = controls_pages.clone();
+            let dl_apply = dell_pages.clone();
+            let gp_apply = gpu_page.clone();
+            let st_keep = state.clone();
+            let st_rev = state.clone();
+            let st_rest = state.clone();
+
+            let mp_capture = modes_pages.clone();
+            let w_capture = win.clone();
+            let st_capture = state.clone();
+            let shell_cb = ShellCallbacks {
+                on_reconnect: Rc::new(move || {
+                    let st = st_reconn.borrow();
+                    st.bridge.send_op("take_power");
+                    st.bridge.send_op("read");
+                }),
+                on_record: Rc::new(move || {
+                    if let Some(sh) = sh_rec.borrow().as_ref() {
+                        record(&st_rec, sh);
+                    }
+                }),
+                on_reload: Rc::new(move || {
+                    st_rel.borrow().bridge.send_op("read");
+                }),
+                on_undo: Rc::new(move || {
+                    let mut st = st_undo.borrow_mut();
+                    if st.undo.is_empty() {
+                        return;
+                    }
+                    let target = st.undo.clone();
+                    if let Ok(changes) = mode_diff(&st.settings, &target)
+                        && !changes.is_empty()
+                    {
+                        let patch = mode_patch(&st.settings, &target, &changes);
+                        let exp = expected(&st.settings, &patch);
+                        st.working = st.bridge.send_json(json!({
+                            "op": "apply",
+                            "name": "",
+                            "patch": patch,
+                            "expected": exp,
+                        }));
+                    } else if let Some(ref s) = *sh_undo.borrow() {
+                        s.toast(tr(
+                            "当前已是上一次的参数。",
+                            "Already at previous settings.",
+                        ));
+                    }
+                }),
+                on_save_draft: Rc::new(move || {
+                    mp_draft.save_draft(
+                        &win_draft,
+                        &st_draft.borrow().settings,
+                        &collect_all_changes(&ct_draft, &dl_draft, &gp_draft),
+                    );
+                }),
+                on_apply: Rc::new(move || {
+                    let desired = collect_all_changes(&ct_apply, &dl_apply, &gp_apply);
+                    if desired.is_empty() {
+                        return;
+                    }
+                    let (patch, exp, summary_lines) = {
+                        let st = st_apply.borrow();
+                        let patch = mode_patch(&st.settings, &desired, &desired);
+                        let exp = expected(&st.settings, &patch);
+                        let mut lines: Vec<String> = patch
+                            .iter()
+                            .map(|(k, v)| {
+                                let old = exp
+                                    .get(k)
+                                    .map(|x| x.to_string())
+                                    .unwrap_or_else(|| "—".into());
+                                format!("{}  {old} → {v}", field_name_zh(k))
+                            })
+                            .collect();
+                        lines.push(
                         tr(
                             "\n请先保存工作。应用后需在 25 秒内确认，否则自动恢复原参数。",
                             "\nSave your work first. Confirm within 25 seconds to keep changes.",
                         )
                         .to_string(),
                     );
-                    (patch, exp, lines.join("\n"))
-                };
-                if let Some(ref s) = *sh_apply.borrow() {
-                    let st_send = st_apply.clone();
-                    s.confirm(
-                        tr("应用硬件设置", "Apply hardware settings"),
-                        &summary_lines,
-                        tr("临时应用", "Try changes"),
-                        move || {
-                            let mut st = st_send.borrow_mut();
-                            st.working = st.bridge.send_json(json!({
-                                "op": "apply",
-                                "name": "",
-                                "patch": patch,
-                                "expected": exp,
-                            }));
-                        },
-                    );
-                }
-            }),
-            on_keep: Rc::new(move || {
-                let mut st = st_keep.borrow_mut();
-                st.working = st.bridge.send_op("keep");
-            }),
-            on_revert: Rc::new(move || {
-                let mut st = st_rev.borrow_mut();
-                st.working = st.bridge.send_op("revert");
-            }),
-            on_select_profile: activate_profile_fn.clone(),
-            on_capture_profile: Rc::new(|| {}),
-            on_restore_startup: Rc::new(move || {
-                let mut st = st_rest.borrow_mut();
-                if !st.startup.is_empty()
-                    && let Ok(changes) = mode_diff(&st.settings, &st.startup)
-                    && !changes.is_empty()
-                {
-                    let patch = mode_patch(&st.settings, &st.startup, &changes);
-                    let exp = expected(&st.settings, &patch);
-                    st.working = st.bridge.send_json(json!({
-                        "op": "apply",
-                        "name": "",
-                        "patch": patch,
-                        "expected": exp,
-                    }));
-                }
-            }),
-        };
+                        (patch, exp, lines.join("\n"))
+                    };
+                    if let Some(ref s) = *sh_apply.borrow() {
+                        let st_send = st_apply.clone();
+                        s.confirm(
+                            tr("应用硬件设置", "Apply hardware settings"),
+                            &summary_lines,
+                            tr("临时应用", "Try changes"),
+                            move || {
+                                let mut st = st_send.borrow_mut();
+                                st.working = st.bridge.send_json(json!({
+                                    "op": "apply",
+                                    "name": "",
+                                    "patch": patch,
+                                    "expected": exp,
+                                }));
+                            },
+                        );
+                    }
+                }),
+                on_keep: Rc::new(move || {
+                    let mut st = st_keep.borrow_mut();
+                    st.working = st.bridge.send_op("keep");
+                }),
+                on_revert: Rc::new(move || {
+                    let mut st = st_rev.borrow_mut();
+                    st.working = st.bridge.send_op("revert");
+                }),
+                on_select_profile: activate_profile_fn.clone(),
+                on_capture_profile: Rc::new(move || {
+                    let st = st_capture.borrow();
+                    if can_capture(&st) {
+                        mp_capture.capture_settings(
+                            &w_capture,
+                            &committed_settings(&st),
+                            st.temporary_fans,
+                        );
+                    }
+                }),
+                on_restore_startup: Rc::new(move || {
+                    let mut st = st_rest.borrow_mut();
+                    if !st.startup.is_empty()
+                        && let Ok(changes) = mode_diff(&st.settings, &st.startup)
+                        && !changes.is_empty()
+                    {
+                        let patch = mode_patch(&st.settings, &st.startup, &changes);
+                        let exp = expected(&st.settings, &patch);
+                        st.working = st.bridge.send_json(json!({
+                            "op": "apply",
+                            "name": "",
+                            "patch": patch,
+                            "expected": exp,
+                        }));
+                    }
+                }),
+            };
 
-        let Ok(sh) = Shell::new(win.clone(), pages, shell_cb) else {
-            app_ref.quit();
-            return;
-        };
+            let Ok(sh) = Shell::new(win.clone(), pages, shell_cb) else {
+                app_ref.quit();
+                return;
+            };
 
-        scroll::install(&win, &sh.stack);
-        prefs_page
-            .sidebar_pinned
-            .bind_property("active", &sh.pin, "active")
-            .bidirectional()
-            .sync_create()
-            .build();
+            scroll::install(&win, &sh.stack);
+            let idle_sh = sh.clone();
+            let screen_idle =
+                screen_idle::ScreenIdle::new(move |msg| idle_sh.toast(msg));
+            let idle_shutdown = screen_idle.clone();
+            app_ref.connect_shutdown(move |_| idle_shutdown.set_active(false));
+            prefs_page
+                .sidebar_pinned
+                .bind_property("active", &sh.pin, "active")
+                .bidirectional()
+                .sync_create()
+                .build();
 
-        // Trigger BIOS registers read when user opens bios_regs page
-        {
-            let st_p = state.clone();
-            sh.set_on_page_changed(move |key| {
-                if key == "bios_regs" {
-                    st_p.borrow().bridge.request_bios_registers();
-                }
-            });
-        }
-
-        // System tray icons
-        let sh_tray_act = sh.clone();
-        let main_tray = Tray::new(app_ref.dbus_connection(), false, move |_, _| {
-            if sh_tray_act.win.is_visible() {
-                sh_tray_act.win.set_visible(false);
-            } else {
-                sh_tray_act.win.present();
+            // Trigger BIOS registers read when user opens bios_regs page
+            {
+                let st_p = state.clone();
+                sh.set_on_page_changed(move |key| {
+                    if key == "bios_regs" {
+                        st_p.borrow().bridge.request_bios_registers();
+                    }
+                });
             }
-        });
-        let sh_t1 = sh.clone();
-        let app_t_q = app_ref.clone();
-        main_tray.set_menu(vec![
-            TrayMenuItem {
-                id: 1,
-                label: tr("打开 CorePilot", "Open CorePilot").into(),
-                separator: false,
-                enabled: true,
-                action: Some(Rc::new(move || sh_t1.win.present())),
-            },
-            TrayMenuItem { id: 2, label: String::new(), separator: true, enabled: true, action: None },
-            TrayMenuItem {
-                id: 3,
-                label: tr("退出", "Quit").into(),
-                separator: false,
-                enabled: true,
-                action: Some(Rc::new(move || app_t_q.quit())),
-            },
-        ]);
 
-        let st_pt = state.clone();
-        let sh_pt = sh.clone();
-        let power_tray = if cfg_rc.borrow().get("power_tray").and_then(Value::as_bool).unwrap_or(true) {
-            Some(Tray::new(None, true, move |x, y| {
-                let mut st = st_pt.borrow_mut();
-                if st.plasma.is_supported() {
-                    let p_state = build_plasma_state(&st);
-                    st.plasma.toggle(x, y, p_state);
-                } else {
-                    sh_pt.win.present();
-                    sh_pt.go("profiles");
-                }
-            }))
-        } else {
-            None
-        };
-        *tray_slot_c.borrow_mut() = Some((main_tray.clone(), power_tray.clone()));
-
-        if init_cmd == "tray"
-            || (init_cmd.is_empty() && cfg_rc.borrow().get("start_hidden").and_then(Value::as_bool).unwrap_or(false))
-        {
-            win.set_visible(false);
-        } else if let Some(page) = init_cmd.strip_prefix("page:") {
-            sh.go(page);
-        }
-
-        // Window close -> minimize to tray if configured
-        {
-            let cfg_cl = cfg_rc.clone();
-            let tr_cl = main_tray.clone();
-            let app_cl = app_ref.clone();
-            win.connect_close_request(move |w| {
-                let to_tray = cfg_cl.borrow().get("tray").and_then(Value::as_bool).unwrap_or(false);
-                if to_tray && tr_cl.available() {
-                    w.set_visible(false);
+            let (sender, quick_commands) = std::sync::mpsc::channel();
+            let gtk_panel = Rc::new(quick::QuickPanel::new(&win, move |op, value| {
+                let _ = sender.send(plasma::PlasmaCommand {
+                    op: op.to_string(),
+                    value: value.to_string(),
+                });
+            }));
+            let quick_action: Rc<dyn Fn(i32, i32)> = {
+                let state = state.clone();
+                let gtk_panel = gtk_panel.clone();
+                Rc::new(move |x, y| {
+                    let mut st = state.borrow_mut();
+                    let panel = build_plasma_state(&st);
+                    if st.plasma.is_supported() {
+                        st.plasma.toggle(x, y, panel)
+                    } else {
+                        drop(st);
+                        gtk_panel.toggle(x, y, &panel);
+                    }
+                })
+            };
+            let dispatch: Dispatch = {
+                let sh = sh.clone();
+                let prefs = prefs_page.clone();
+                let dash = dashboard_page.clone();
+                let inspector = inspector_page.clone();
+                let devices = devices_page.clone();
+                let app = app_ref.clone();
+                let state = state.clone();
+                let cfg = cfg_rc.clone();
+                let modes = modes_pages.clone();
+                let pp = push_policy.clone();
+                let quit_bench = bench_page.clone();
+                let quit_fw = firmware_page.clone();
+                let quick = quick_action.clone();
+                let (cpu, dell, gpu) =
+                    (controls_pages.clone(), dell_pages.clone(), gpu_page.clone());
+                Rc::new(move |cmd| match cmd {
+                    "tray" => {}
+                    "g" => {
+                        sh.win.present();
+                        if has_control_changes(&cpu, &dell, &gpu) {
+                            sh.toast(tr(
+                                "请先应用当前修改，或重新读取硬件设置。",
+                                "Apply your changes or reload the hardware settings first.",
+                            ));
+                            return;
+                        }
+                        game(&state, &sh);
+                    }
+                    "quick" => quick(0, 0),
+                    "quit" => {
+                        if state.borrow().pending
+                            || quit_bench.is_running()
+                            || gpu.busy()
+                            || gpu.has_edits()
+                            || quit_fw.has_edits()
+                            || has_control_changes(&cpu, &dell, &gpu)
+                        {
+                            sh.win.present();
+                            let app = app.clone();
+                            sh.confirm(tr("退出 CorePilot","Quit CorePilot"),tr("停止正在执行的测试，放弃尚未提交的编辑，并恢复未确认的调校参数。","This stops any tests, discards unsaved edits and restores unconfirmed settings."),tr("退出","Quit"),move ||app.quit());
+                        } else {
+                            app.quit();
+                        }
+                    }
+                    "record" => sh.rec_btn.emit_clicked(),
+                    "reload" => {
+                        if sh.current() == "devices" {
+                            state.borrow().bridge.refresh_inventory()
+                        } else if sh.current() == "bios_regs" {
+                            state.borrow().bridge.request_bios_registers();
+                        } else {
+                            sh.reload_btn.emit_clicked()
+                        }
+                    }
+                    "pause" => prefs.toggle_pause(),
+                    "reset" => {
+                        dash.reset();
+                        inspector.reset();
+                        devices.reset_peaks();
+                        sh.toast(tr(
+                            "已重置本次监测的峰值和限制记录。",
+                            "Peak readings and limit history cleared.",
+                        ));
+                    }
+                    "compact" => sh.toggle_summary(),
+                    "capture-profile" => {
+                        sh.win.present();
+                        sh.capture()
+                    }
+                    "restore" => {
+                        if state.borrow().pending {
+                            sh.revert_btn.emit_clicked()
+                        }
+                    }
+                    "pause-auto" => {
+                        if state.borrow().pending
+                            || cfg.borrow().get("monitor") == Some(&Value::Bool(true))
+                        {
+                            return;
+                        }
+                        let resume = cfg.borrow().get("auto_paused") == Some(&Value::Bool(true));
+                        let (cfg, modes, pp) = (cfg.clone(), modes.clone(), pp.clone());
+                        let apply = move || {
+                            cfg.borrow_mut()
+                                .insert("auto_paused".into(), json!(!resume));
+                            pp();
+                            modes.refresh("");
+                        };
+                        if resume {
+                            sh.win.present();
+                            sh.confirm(
+                                tr("恢复自动切换", "Resume automatic switching"),
+                                tr(
+                                    "条件满足时会立即应用对应方案。",
+                                    "Matching rules will apply their profiles immediately.",
+                                ),
+                                tr("恢复", "Resume"),
+                                apply,
+                            );
+                        } else {
+                            apply()
+                        }
+                    }
+                    s if s.starts_with("page:") => {
+                        sh.win.present();
+                        sh.go(&s[5..]);
+                    }
+                    s if s.starts_with("profile:") => sh.profile(&s[8..]),
+                    s if s.starts_with("name:") => {
+                        sh.win.present();
+                        let names: HashSet<String> = cfg
+                            .borrow()
+                            .get("profiles")
+                            .and_then(Value::as_object)
+                            .map(|o| o.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let name = &s[5..];
+                        let key = if names.contains(name) {
+                            name
+                        } else {
+                            names
+                                .iter()
+                                .find(|k| profile_name(k, &names) == name)
+                                .map(|s| s.as_str())
+                                .unwrap_or(name)
+                        };
+                        sh.profile(key);
+                    }
+                    "1" | "2" | "3" | "4" => {
+                        sh.win.present();
+                        let name = cfg
+                            .borrow()
+                            .get("profiles")
+                            .and_then(Value::as_object)
+                            .and_then(|p| p.keys().nth((cmd.as_bytes()[0] - b'1') as usize))
+                            .cloned();
+                        if let Some(name) = name {
+                            sh.profile(&name)
+                        } else {
+                            sh.toast(tr("此位置尚未保存方案。", "No profile saved here."));
+                        }
+                    }
+                    _ => sh.win.present(),
+                })
+            };
+            dispatcher.replace(Some(dispatch.clone()));
+            let escape = gtk::EventControllerKey::new();
+            let st_esc = state.clone();
+            let sh_esc = sh.clone();
+            escape.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape
+                    && st_esc.borrow().pending
+                    && libadwaita::prelude::AdwApplicationWindowExt::visible_dialog(&sh_esc.win)
+                        .is_none()
+                {
+                    sh_esc.revert_btn.emit_clicked();
                     return glib::Propagation::Stop;
                 }
-                app_cl.quit();
-                glib::Propagation::Stop
+                glib::Propagation::Proceed
             });
-        }
+            win.add_controller(escape);
+            // System tray icons
+            let sh_tray_act = sh.clone();
+            let tray_state = state.clone();
+            let main_tray = Tray::new(app_ref.dbus_connection(), false, move |_, _| {
+                if sh_tray_act.win.is_visible() && can_hide(&tray_state.borrow()) {
+                    sh_tray_act.win.set_visible(false);
+                } else {
+                    sh_tray_act.win.present();
+                }
+            });
+            *tray_slot_c.borrow_mut() = Some((main_tray.clone(), None));
+            let mut startup_command =
+                (!init_cmd.is_empty() && init_cmd != "tray" && !init_cmd.starts_with("page:"))
+                    .then(|| init_cmd.clone());
+            if init_cmd == "tray"
+                || (init_cmd.is_empty()
+                    && cfg_rc
+                        .borrow()
+                        .get("start_hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+            {
+                win.set_visible(false);
+            } else if let Some(page) = init_cmd.strip_prefix("page:") {
+                sh.go(page);
+            }
 
-        *shell_slot_c.borrow_mut() = Some(sh.clone());
-
-        // Main 125ms UI tick loop
-        let st_tick = state.clone();
-        let sh_tick = sh.clone();
-        let dash_t = dashboard_page.clone();
-        let insp_t = inspector_page.clone();
-        let dev_t = devices_page.clone();
-        let bios_t = bios_page.clone();
-        let bench_t = bench_page.clone();
-        let pref_t = prefs_page.clone();
-        let ctrl_t = controls_pages.clone();
-        let dell_t = dell_pages.clone();
-        let gpu_t = gpu_page.clone();
-        let fw_t = firmware_page.clone();
-        let modes_t = modes_pages.clone();
-        let tray_t = main_tray.clone();
-
-        glib::timeout_add_local(Duration::from_millis(125), move || {
-            let events = st_tick.borrow().bridge.drain_events();
-            for ev in events {
-                match ev {
-                    BridgeEvent::Disconnected(reason) => {
-                        bios_t.update_settings(&Map::new());
-                        let mut st = st_tick.borrow_mut();
-                        st.power_owner.clear();
-                        st.working = false;
-                        st.pending = false;
-                        sh_tick.owner_lbl.set_text(&reason);
-                        sh_tick.retry_btn.set_visible(true);
+            // Window close -> minimize to tray if configured
+            {
+                let cfg_cl = cfg_rc.clone();
+                let tr_cl = main_tray.clone();
+                let close_dispatch = dispatch.clone();
+                let closing_state = state.clone();
+                win.connect_close_request(move |w| {
+                    let to_tray = cfg_cl
+                        .borrow()
+                        .get("tray")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if to_tray && tr_cl.available() && can_hide(&closing_state.borrow()) {
+                        w.set_visible(false);
+                        return glib::Propagation::Stop;
                     }
-                    BridgeEvent::Devices { latest, report } => {
-                        let mut full_rep = report;
-                        {
+                    close_dispatch("quit");
+                    glib::Propagation::Stop
+                });
+            }
+
+            *shell_slot_c.borrow_mut() = Some(sh.clone());
+
+            // Main 125ms UI tick loop
+            let st_tick = state.clone();
+            let sh_tick = sh.clone();
+            let dash_t = dashboard_page.clone();
+            let insp_t = inspector_page.clone();
+            let dev_t = devices_page.clone();
+            let bios_t = bios_page.clone();
+            let bench_t = bench_page.clone();
+            let pref_t = prefs_page.clone();
+            let ctrl_t = controls_pages.clone();
+            let dell_t = dell_pages.clone();
+            let gpu_t = gpu_page.clone();
+            let fw_t = firmware_page.clone();
+            let modes_t = modes_pages.clone();
+            let tray_t = main_tray.clone();
+
+            let app_tick = app_ref.clone();
+            let tray_pair = tray_slot_c.clone();
+            let mut prior_flags = None;
+            let mut next_sync = Instant::now();
+            let mut tray_check = Instant::now() + Duration::from_secs(5);
+            glib::timeout_add_local(Duration::from_millis(125), move || {
+                let events = st_tick.borrow().bridge.drain_events();
+                for ev in events {
+                    match ev {
+                        BridgeEvent::Disconnected(reason) => {
+                                bios_t.update_settings(&Map::new());
                             let mut st = st_tick.borrow_mut();
-                            st.latest_devices = latest.clone();
-                            if let Some(ifr) = st.settings.get("fw_ifr").cloned() {
-                                full_rep.insert("firmware_memory".into(), ifr);
+                            st.power_owner.clear();
+                            st.working = false;
+                            st.pending = false;
+                            sh_tick.owner_lbl.set_text(&reason);
+                            sh_tick.retry_btn.set_visible(true);
+                        }
+                        BridgeEvent::Devices { latest, report } => {
+                            let mut full_rep = report;
+                            {
+                                let mut st = st_tick.borrow_mut();
+                                st.latest_devices = latest.clone();
+                                if let Some(ifr) = st.settings.get("fw_ifr").cloned() {
+                                    full_rep.insert("firmware_memory".into(), ifr);
+                                }
+                                st.latest_report = full_rep.clone();
                             }
-                            st.latest_report = full_rep.clone();
-                        }
-                        if !*pref_t.paused.borrow() {
-                            dev_t.feed(&full_rep);
-                            gpu_t.feed_devices(&latest);
-                        }
-                    }
-                    BridgeEvent::Message(msg) => {
-                        let op = msg.get("op").and_then(Value::as_str).unwrap_or("").to_string();
-                        if let Some(svc) = msg.get("service").and_then(Value::as_object) {
-                            st_tick.borrow_mut().service = svc.clone();
-                        }
-                        if let Some(po) = msg
-                            .get("power_owner")
-                            .or_else(|| msg.get("service").and_then(|s| s.get("power_owner")))
-                            .and_then(Value::as_object)
-                        {
-                            st_tick.borrow_mut().power_owner = po.clone();
-                        }
-                        match op.as_str() {
-                            "hello" => {
-                                let st = st_tick.borrow();
-                                st.bridge.send_op("watch_profiles");
-                                st.bridge.send_op("take_power");
-                                st.bridge.send_op("read");
-                                st.bridge.request_bios_registers();
+                            if !*pref_t.paused.borrow() {
+                                dev_t.feed(&full_rep);
+                                gpu_t.feed_devices(&latest);
                             }
-                            "bios_registers" => {
-                                if let Some(regs) = msg.get("registers").and_then(Value::as_object) {
-                                    st_tick.borrow_mut().bios_loaded = true;
-                                    bios_t.update(regs);
+                        }
+                        BridgeEvent::Message(msg) => {
+                            let op = msg
+                                .get("op")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(svc) = msg.get("service").and_then(Value::as_object) {
+                                st_tick.borrow_mut().service = svc.clone();
+                            }
+                            if let Some(po) = msg
+                                .get("power_owner")
+                                .or_else(|| msg.get("service").and_then(|s| s.get("power_owner")))
+                                .and_then(Value::as_object)
+                            {
+                                st_tick.borrow_mut().power_owner = po.clone();
+                            }
+                            if let Some(pending) = msg.get("pending").and_then(Value::as_bool) {
+                                let mut st = st_tick.borrow_mut();
+                                st.recovery =
+                                    pending && msg.get("recovery_only") == Some(&Value::Bool(true));
+                                if st.recovery {
+                                    st.pending = true;
                                 }
                             }
-                            "profile_changed" => {
-                                let active = st_tick
-                                    .borrow()
-                                    .service
-                                    .get("active")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                modes_t.refresh(&active);
-                                st_tick.borrow().bridge.send_op("read");
-                            }
-                            "read" | "activate_profile" | "apply" | "fan_override" | "keep" | "revert" | "timeout" | "firmware" | "initialize_rgb" => {
-                                {
-                                    let mut st = st_tick.borrow_mut();
-                                    st.working = false;
-                                    if let Some(s_obj) = msg.get("settings").and_then(Value::as_object) {
-                                        st.settings = s_obj.clone();
-                                        if st.startup.is_empty() {
-                                            st.startup = snapshot(s_obj);
-                                        }
+                            match op.as_str() {
+                                "hello" => {
+                                    let st = st_tick.borrow();
+                                    st.bridge.send_op("watch_profiles");
+                                    st.bridge.send_op("take_power");
+                                    if st.config.borrow().get("sync_policy")
+                                        == Some(&Value::Bool(true))
+                                    {
+                                        push_policy();
                                     }
+                                    st.bridge.send_op("read");
+                                    st.bridge.request_bios_registers();
+                                }
+                                "configure" => {
                                     if let Some(err) = msg.get("error").and_then(Value::as_str) {
-                                        if msg.get("pending").and_then(Value::as_bool) != Some(true) {
+                                        sh_tick.toast(err);
+                                    } else {
+                                        let st = st_tick.borrow();
+                                        let mut cfg = st.config.borrow_mut();
+                                        cfg.remove("sync_policy");
+                                        let _ = save_config(&default_settings_path(), &cfg);
+                                    }
+                                }
+                                "bios_registers" => {
+                                    if let Some(regs) =
+                                        msg.get("registers").and_then(Value::as_object)
+                                    {
+                                        bios_t.update(regs);
+                                    }
+                                }
+                                "profile_changed" => {
+                                    let active = st_tick
+                                        .borrow()
+                                        .service
+                                        .get("active")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    modes_t.refresh(&active);
+                                    let st = st_tick.borrow();
+                                    if !msg.contains_key("error") {
+                                        let cfg = st.config.borrow();
+                                        let names = cfg
+                                            .get("profiles")
+                                            .and_then(Value::as_object)
+                                            .map(|m| m.keys().cloned().collect())
+                                            .unwrap_or_default();
+                                        let title = profile_name(&active, &names);
+                                        let mut text = if active.is_empty() {
+                                            tr("已恢复程序启动前的设置。","Restored the settings from before the app started.").to_owned()
+                                        } else if language() == "en" {
+                                            format!("Switched automatically to {title}")
+                                        } else {
+                                            format!("已自动切换至「{title}」")
+                                        };
+                                        if let Some(reason) = st
+                                            .service
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| {
+                                                !s.is_empty() && *s != title && !active.is_empty()
+                                            })
+                                        {
+                                            text.push_str(" · ");
+                                            text.push_str(reason);
+                                        }
+                                        notify(&app_tick, &sh_tick, &cfg, &text, true, false);
+                                    }
+                                    st.bridge.send_op("read");
+                                }
+                                "read" | "activate_profile" | "apply" | "fan_override" | "keep"
+                                | "revert" | "timeout" | "firmware" | "initialize_rgb" => {
+                                    {
+                                        let mut st = st_tick.borrow_mut();
+                                        st.working = false;
+                                        if let Some(s_obj) =
+                                            msg.get("settings").and_then(Value::as_object)
+                                        {
+                                            st.settings = s_obj.clone();
+                                            if st.startup.is_empty() {
+                                                st.startup = snapshot(s_obj);
+                                            }
+                                            if op == "read" && !st.startup.is_empty() {
+                                                st.config
+                                                    .borrow_mut()
+                                                    .entry("profile_reference")
+                                                    .or_insert_with(|| json!(st.startup));
+                                            }
+                                            let next =
+                                                st.service.get("revision").and_then(Value::as_u64);
+                                            if (op == "activate_profile"
+                                                || (op == "read"
+                                                    && st.revision != next
+                                                    && (st.revision.is_some()
+                                                        || st.service.get("enabled")
+                                                            == Some(&Value::Bool(true)))))
+                                                && st.service.get("program_active")
+                                                    != Some(&Value::Bool(true))
+                                                && let Some(name) =
+                                                    st.service.get("active").and_then(Value::as_str)
+                                            {
+                                                remember(&st, name);
+                                            }
+                                            st.revision = next;
+                                        }
+                                        if let Some(err) = msg.get("error").and_then(Value::as_str)
+                                        {
+                                            if msg.get("pending").and_then(Value::as_bool)
+                                                != Some(true)
+                                            {
+                                                st.pending = false;
+                                                st.temporary_fans = false;
+                                                st.deadline = None;
+                                            }
+                                            st.panel_message =
+                                                Some((Instant::now(), err.to_string()));
+                                            sh_tick.toast(err);
+                                        } else if matches!(op.as_str(), "apply" | "fan_override") {
+                                            st.pending = true;
+                                            st.temporary_fans = op == "fan_override";
+                                            st.fan_sequence = st.fan_sequence.wrapping_add(1);
+                                            if let Some(prev) =
+                                                msg.get("previous").and_then(Value::as_object)
+                                            {
+                                                st.previous = prev.clone();
+                                            }
+                                            let secs = msg
+                                                .get("seconds")
+                                                .and_then(Value::as_f64)
+                                                .unwrap_or(25.0);
+                                            st.fan_duration = secs.round() as u64;
+                                            st.deadline = (secs > 0.0).then(|| {
+                                                Instant::now() + Duration::from_secs_f64(secs)
+                                            });
+                                        } else if msg.get("kept").and_then(Value::as_bool)
+                                            == Some(true)
+                                        {
                                             st.pending = false;
                                             st.temporary_fans = false;
                                             st.deadline = None;
+                                            if let Some(prev) =
+                                                msg.get("previous").and_then(Value::as_object)
+                                            {
+                                                st.undo = prev.clone();
+                                            } else {
+                                                st.undo = st.previous.clone();
+                                            }
+                                            if op != "activate_profile" {
+                                                sh_tick.toast(tr("已保留设置。", "Settings kept."));
+                                            }
+                                        } else if matches!(op.as_str(), "timeout" | "revert")
+                                            || msg.get("restored").and_then(Value::as_bool)
+                                                == Some(true)
+                                        {
+                                            st.pending = false;
+                                            st.temporary_fans = false;
+                                            st.deadline = None;
+                                            sh_tick.toast(tr(
+                                                "已恢复调整前的参数。",
+                                                "Previous settings restored.",
+                                            ));
+                                        } else if op == "firmware" {
+                                            sh_tick.toast(tr(
+                                                "已更新固件设置。",
+                                                "Firmware settings updated.",
+                                            ));
+                                        } else if op == "initialize_rgb" {
+                                            sh_tick.toast(tr(
+                                                "已初始化键盘灯效。",
+                                                "Keyboard lighting initialized.",
+                                            ));
                                         }
-                                        sh_tick.toast(err);
-                                    } else if matches!(op.as_str(), "apply" | "fan_override") {
-                                        st.pending = true;
-                                        st.temporary_fans = op == "fan_override";
-                                        if let Some(prev) = msg.get("previous").and_then(Value::as_object) {
-                                            st.previous = prev.clone();
-                                        }
-                                        let secs = msg.get("seconds").and_then(Value::as_f64).unwrap_or(25.0);
-                                        st.fan_duration = secs.round() as u64;
-                                        st.deadline = (secs > 0.0).then(|| Instant::now() + Duration::from_secs_f64(secs));
-                                    } else if msg.get("kept").and_then(Value::as_bool) == Some(true) {
-                                        st.pending = false;
-                                        st.temporary_fans = false;
-                                        st.deadline = None;
-                                        if let Some(prev) = msg.get("previous").and_then(Value::as_object) {
-                                            st.undo = prev.clone();
-                                        } else {
-                                            st.undo = st.previous.clone();
-                                        }
-                                        if op != "activate_profile" {
-                                            sh_tick.toast(tr("已保留设置。", "Settings kept."));
-                                        }
-                                    } else if matches!(op.as_str(), "timeout" | "revert")
-                                        || msg.get("restored").and_then(Value::as_bool) == Some(true)
-                                    {
-                                        st.pending = false;
-                                        st.temporary_fans = false;
-                                        st.deadline = None;
-                                        sh_tick.toast(tr("已恢复调整前的参数。", "Previous settings restored."));
-                                    } else if op == "firmware" {
-                                        sh_tick.toast(tr("已更新固件设置。", "Firmware settings updated."));
-                                    } else if op == "initialize_rgb" {
-                                        sh_tick.toast(tr("已初始化键盘灯效。", "Keyboard lighting initialized."));
                                     }
+                                    if let Some(s_obj) =
+                                        msg.get("settings").and_then(Value::as_object)
+                                    {
+                                        modes_t.load(s_obj);
+                                        ctrl_t.load(s_obj);
+                                        dell_t.load(s_obj);
+                                        gpu_t.load(s_obj);
+                                        fw_t.load(s_obj);
+                                        bios_t.update_settings(s_obj);
+                                    }
+                                    let active = st_tick
+                                        .borrow()
+                                        .service
+                                        .get("active")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    modes_t.refresh(&active);
+                                    let has_edits =
+                                        has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                                    sync_shell_status(&st_tick, &sh_tick, has_edits);
                                 }
-                                if let Some(s_obj) = msg.get("settings").and_then(Value::as_object) {
-                                    bios_t.update_settings(s_obj);
-                                    ctrl_t.load(s_obj);
-                                    dell_t.load(s_obj);
-                                    gpu_t.load(s_obj);
-                                    fw_t.load(s_obj);
-                                }
-                                let active = st_tick
-                                    .borrow()
-                                    .service
-                                    .get("active")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                modes_t.refresh(&active);
-                                let has_edits = !collect_all_changes(&ctrl_t, &dell_t, &gpu_t).is_empty();
-                                sync_shell_status(&st_tick, &sh_tick, has_edits);
-                            }
-                            "sample" | "" => {
-                                if let Some(s_obj) = msg.get("sample").and_then(Value::as_object) {
-                                    let devs = {
-                                        let mut st = st_tick.borrow_mut();
-                                        st.latest_sample = s_obj.clone();
-                                        let d = st.latest_devices.clone();
-                                        if let Some(ref mut rec) = st.recorder {
-                                            let _ = rec.write(s_obj, Some(&d));
+                                "sample" | "" => {
+                                    if let Some(s_obj) =
+                                        msg.get("sample").and_then(Value::as_object)
+                                    {
+                                        let mut timed = s_obj.clone();
+                                        if let Ok(now) = glib::DateTime::now_local() {
+                                            for (key, fmt) in
+                                                [("time", "%H:%M:%S"), ("timestamp", "%FT%T.%f")]
+                                            {
+                                                if let Ok(text) = now.format(fmt) {
+                                                    timed.insert(
+                                                        key.into(),
+                                                        Value::String(text.into()),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        d
-                                    };
-                                    if !*pref_t.paused.borrow() {
+                                        timed.insert(
+                                            "monotonic".into(),
+                                            Value::from(glib::monotonic_time() as f64 / 1e6),
+                                        );
                                         {
                                             let st = st_tick.borrow();
-                                            dash_t.feed(s_obj, &devs, &st.settings, st.latest_report.get("usage"));
+                                            let gpu = st
+                                                .latest_devices
+                                                .get("gpus")
+                                                .and_then(Value::as_array)
+                                                .into_iter()
+                                                .flatten()
+                                                .filter_map(|g| g.get("temp")?.as_f64())
+                                                .reduce(f64::max);
+                                            timed.insert("gpu".into(), json!(gpu));
                                         }
-                                        if sh_tick.current() == "inspector" {
+                                        alert_tick.set(true);
+                                        modes_t.check_alerts(&timed);
+                                        alert_tick.set(false);
+                                        let s_obj = &timed;
+                                        let devs = {
+                                            let mut st = st_tick.borrow_mut();
+                                            st.latest_sample = s_obj.clone();
+                                            let d = st.latest_devices.clone();
+                                            if let Some(ref mut rec) = st.recorder
+                                                && let Err(e) = rec.write(s_obj, Some(&d))
+                                            {
+                                                st.recorder = None;
+                                                recording_icon(&sh_tick, false);
+                                                sh_tick.toast(&e);
+                                            }
+                                            d
+                                        };
+                                        if !*pref_t.paused.borrow() {
+                                            {
+                                                let st = st_tick.borrow();
+                                                dash_t.feed(s_obj, &devs, &st.settings, st.latest_report.get("usage"));
+                                            }
                                             insp_t.feed(s_obj, &devs);
+                                            dev_t.sample(s_obj);
+                                            if dell_t.cooling_root.is_mapped() {
+                                                dell_t.update_sensors(s_obj, &devs);
+                                            }
                                         }
+                                        let st = st_tick.borrow();
+                                        let cfg = st.config.borrow();
+                                        let icon = cfg
+                                            .get("icon")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("app");
+                                        tray_t.update_sample(
+                                            &Value::Object(timed),
+                                            icon,
+                                            modes_t.alerting(),
+                                        );
                                     }
-                                    let temp = s_obj.get("temp").and_then(Value::as_f64);
-                                    let watts = s_obj.get("watts").and_then(Value::as_f64);
-                                    let tip = format!(
-                                        "CPU {} °C · {} W",
-                                        temp.map(|t| format!("{t:.0}")).unwrap_or_else(|| "—".into()),
-                                        watts.map(|w| format!("{w:.1}")).unwrap_or_else(|| "—".into())
-                                    );
-                                    let icon_mode = st_tick
-                                        .borrow()
-                                        .config
-                                        .borrow()
-                                        .get("icon")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("app")
-                                        .to_string();
-                                    let badge = match icon_mode.as_str() {
-                                        "temp" => temp.map(|v| v.round() as i32),
-                                        "load" => s_obj.get("load").and_then(Value::as_f64).map(|v| v.round() as i32),
-                                        "watts" => watts.map(|v| v.round() as i32),
-                                        _ => None,
-                                    };
-                                    tray_t.update(&tip, badge, temp.is_some_and(|t| t >= 90.0));
+                                    let has_edits =
+                                        has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                                    sync_shell_status(&st_tick, &sh_tick, has_edits);
                                 }
-                                let has_edits = !collect_all_changes(&ctrl_t, &dell_t, &gpu_t).is_empty();
-                                sync_shell_status(&st_tick, &sh_tick, has_edits);
+                                "take_power" => {
+                                    if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                                        sh_tick.toast(err);
+                                    }
+                                    let has_edits =
+                                        has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                                    sync_shell_status(&st_tick, &sh_tick, has_edits);
+                                }
+                                _ => {}
                             }
-                            "take_power" => {
-                                if let Some(err) = msg.get("error").and_then(Value::as_str) {
-                                    sh_tick.toast(err);
+                        }
+                    }
+                }
+
+                // Periodic sampling & Plasma panel sync
+                let now = Instant::now();
+                {
+                    let mut st = st_tick.borrow_mut();
+                    st.bench_running = bench_t.is_running();
+                    st.gpu_busy = gpu_t.busy();
+                    st.edited = fw_t.has_edits()
+                        || gpu_t.has_edits()
+                        || has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                    if now >= st.next_sample {
+                        let period_ms = st
+                            .config
+                            .borrow()
+                            .get("period")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1000);
+                        st.next_sample = now + Duration::from_millis(period_ms);
+                        let do_devs = now >= st.next_devices;
+                        if do_devs {
+                            st.next_devices = now + Duration::from_secs(2);
+                        }
+                        st.bridge.poll(do_devs);
+                    }
+                    let mut cmds = st.plasma.drain_commands();
+                    cmds.extend(quick_commands.try_iter());
+                    for cmd in cmds {
+                        match cmd.op.as_str() {
+                            "edit" => st.quick_editing = cmd.value == "1",
+                            "close" => {
+                                st.quick_editing = false;
+                                st.plasma.hide()
+                            }
+                            "settings" => {
+                                st.plasma.hide();
+                                sh_tick.win.present();
+                                sh_tick.go("profiles");
+                            }
+                            "revert" => {
+                                if st.pending {
+                                    st.working = st.bridge.send_op("revert");
                                 }
-                                let has_edits = !collect_all_changes(&ctrl_t, &dell_t, &gpu_t).is_empty();
-                                sync_shell_status(&st_tick, &sh_tick, has_edits);
+                            }
+                            "profile" => {
+                                if !available(&st) {
+                                    continue;
+                                }
+                                let desired = st
+                                    .config
+                                    .borrow()
+                                    .get("profiles")
+                                    .and_then(|p| p.get(&cmd.value))
+                                    .and_then(Value::as_object)
+                                    .cloned();
+                                if let Some(d) = desired
+                                    && let Ok(changes) = mode_diff(&st.settings, &d)
+                                {
+                                    if changes.is_empty() {
+                                        remember(&st, &cmd.value);
+                                        continue;
+                                    }
+                                    let patch = mode_patch(&st.settings, &d, &changes);
+                                    let exp = expected(&st.settings, &patch);
+                                    st.working = st.bridge.send_json(json!({
+                                        "op": "activate_profile",
+                                        "name": cmd.value,
+                                        "patch": patch,
+                                        "expected": exp,
+                                    }));
+                                }
+                            }
+                            "fans" => {
+                                if st.working
+                                    || st.bench_running
+                                    || (st.pending && !st.temporary_fans)
+                                    || st.config.borrow().get("monitor") == Some(&Value::Bool(true))
+                                    || st.power_owner.get("active") != Some(&Value::Bool(true))
+                                {
+                                    continue;
+                                }
+                                if let Ok(raw) =
+                                    serde_json::from_str::<Map<String, Value>>(&cmd.value)
+                                {
+                                    let secs =
+                                        raw.get("seconds").and_then(Value::as_u64).unwrap_or(300);
+                                    let mut patch = Map::new();
+                                    if let Some(v) = raw.get("cpu").and_then(Value::as_i64) {
+                                        patch.insert("dell_fan_cpu".into(), Value::from(v));
+                                    }
+                                    if let Some(v) = raw.get("gpu").and_then(Value::as_i64) {
+                                        patch.insert("dell_fan_gpu".into(), Value::from(v));
+                                    }
+                                    if !patch.is_empty() {
+                                        let exp = expected(&st.settings, &patch);
+                                        st.working = st.bridge.send_json(json!({
+                                            "op": "fan_override",
+                                            "patch": patch,
+                                            "expected": exp,
+                                            "seconds": secs,
+                                        }));
+                                    }
+                                }
                             }
                             _ => {}
                         }
                     }
-                }
-            }
-
-            // Periodic sampling & Plasma panel sync
-            let now = Instant::now();
-            {
-                let mut st = st_tick.borrow_mut();
-                if now >= st.next_sample {
-                    let period_ms = st
-                        .config
-                        .borrow()
-                        .get("period")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1000);
-                    st.next_sample = now + Duration::from_millis(period_ms);
-                    let do_devs = now >= st.next_devices;
-                    if do_devs {
-                        st.next_devices = now + Duration::from_secs(2);
+                    if gtk_panel.is_visible() {
+                        gtk_panel.update(&build_plasma_state(&st));
                     }
-                    st.bridge.poll(do_devs);
-                }
-                let cmds = st.plasma.drain_commands();
-                for cmd in cmds {
-                    match cmd.op.as_str() {
-                        "close" => st.plasma.hide(),
-                        "settings" => {
-                            st.plasma.hide();
-                            sh_tick.win.present();
-                            sh_tick.go("profiles");
-                        }
-                        "revert" => {
-                            if st.pending {
-                                st.working = st.bridge.send_op("revert");
-                            }
-                        }
-                        "profile" => {
-                            let desired = st
-                                .config
-                                .borrow()
-                                .get("profiles")
-                                .and_then(|p| p.get(&cmd.value))
-                                .and_then(Value::as_object)
-                                .cloned();
-                            if let Some(d) = desired
-                                && let Ok(changes) = mode_diff(&st.settings, &d)
-                                && !changes.is_empty()
-                            {
-                                let patch = mode_patch(&st.settings, &d, &changes);
-                                let exp = expected(&st.settings, &patch);
-                                st.working = st.bridge.send_json(json!({
-                                    "op": "activate_profile",
-                                    "name": cmd.value,
-                                    "patch": patch,
-                                    "expected": exp,
-                                }));
-                            }
-                        }
-                        "fans" => {
-                            if let Ok(raw) = serde_json::from_str::<Map<String, Value>>(&cmd.value) {
-                                let secs = raw.get("seconds").and_then(Value::as_u64).unwrap_or(300);
-                                let mut patch = Map::new();
-                                if let Some(v) = raw.get("cpu").and_then(Value::as_i64) {
-                                    patch.insert("dell_fan_cpu".into(), Value::from(v));
-                                }
-                                if let Some(v) = raw.get("gpu").and_then(Value::as_i64) {
-                                    patch.insert("dell_fan_gpu".into(), Value::from(v));
-                                }
-                                if !patch.is_empty() {
-                                    let exp = expected(&st.settings, &patch);
-                                    st.working = st.bridge.send_json(json!({
-                                        "op": "fan_override",
-                                        "patch": patch,
-                                        "expected": exp,
-                                        "seconds": secs,
-                                    }));
-                                }
-                            }
-                        }
-                        _ => {}
+                    if st.plasma.is_visible() {
+                        let p_state = build_plasma_state(&st);
+                        st.plasma.push_state(p_state);
                     }
                 }
-                if st.plasma.is_visible() {
-                    let p_state = build_plasma_state(&st);
-                    st.plasma.push_state(p_state);
-                }
-            }
 
-            bench_t.poll();
-            glib::ControlFlow::Continue
-        });
+                bench_t.poll();
+                if now >= next_sync {
+                    next_sync = now + Duration::from_millis(500);
+                    st_tick.borrow_mut().paused = *pref_t.paused.borrow();
+                    let edited = has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                    sync_shell_status(&st_tick, &sh_tick, edited);
+                    if !st_tick.borrow().settings.is_empty()
+                        && let Some(cmd) = startup_command.take()
+                    {
+                        dispatch(&cmd);
+                    }
+                    let st = st_tick.borrow();
+                    let cfg = st.config.borrow();
+                    let flag = |k| cfg.get(k).and_then(Value::as_bool).unwrap_or(false);
+                    let monitor = flag("monitor");
+                    let blocked = !available(&st);
+                    let busy = st.working || st.pending;
+                    let tray_ready = tray_t.available();
+                    let flags = (
+                        blocked,
+                        monitor,
+                        busy,
+                        bench_t.is_running(),
+                        tray_ready,
+                        st.gpu_busy,
+                    );
+                    if prior_flags != Some(flags) {
+                        prior_flags = Some(flags);
+                        for page in [
+                            &ctrl_t.frequency_root,
+                            &ctrl_t.power_root,
+                            &ctrl_t.voltage_root,
+                            &dell_t.cooling_root,
+                            &dell_t.lighting_root,
+                        ] {
+                            page.set_sensitive(!blocked);
+                        }
+                        pref_t.set_busy(busy || bench_t.is_running() || st.gpu_busy);
+                        pref_t.set_tray_available(tray_ready);
+                        dev_t.set_monitor_only(monitor);
+                        fw_t.set_monitor_only(blocked);
+                        modes_t.set_monitor_only(blocked);
+                        gpu_t.set_monitor_only(
+                            busy || st.bench_running
+                                || monitor
+                                || st.power_owner.get("active") != Some(&Value::Bool(true)),
+                        );
+                        bench_t.set_monitor_only(busy || st.gpu_busy);
+                    }
+                    if tray_ready {
+                        tray_check = now;
+                    }
+                    if !tray_ready && now >= tray_check && !sh_tick.win.is_visible() {
+                        sh_tick.win.present();
+                    }
+                    let saved = cfg
+                        .get("profiles")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let selected = selection(&st, &saved);
+                    let managing = st.power_owner.get("active") == Some(&Value::Bool(true))
+                        && st.bridge.is_ready()
+                        && !monitor
+                        && (!st.pending || st.temporary_fans);
+                    screen_idle.set_active(inhibit_sleep(selected, &cfg, managing));
+                    let title = sh_tick.mode_lbl.text();
+                    modes_t.set_selection(
+                        selected,
+                        !selected.is_empty() && (!st.pending || st.temporary_fans),
+                    );
+                    let auto = if flag("auto_paused")
+                        || st.service.get("held") == Some(&Value::Bool(true))
+                    {
+                        tr("自动切换已暂停", "Automatic switching paused")
+                    } else if st.service.get("enabled") == Some(&Value::Bool(true)) {
+                        tr("自动切换运行中", "Automatic switching on")
+                    } else {
+                        tr("自动切换已停用", "Automatic switching off")
+                    };
+                    let mut state = vec![auto];
+                    if !selected.is_empty() {
+                        state.push(&title);
+                    }
+                    for k in ["reason", "issue"] {
+                        if let Some(s) = st
+                            .service
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            state.push(s);
+                        }
+                    }
+                    modes_t.set_status(&state.join("  ·  "));
+                    let names = saved.keys().map(String::as_str).collect::<Vec<_>>();
+                    let profiles = || TrayProfiles {
+                        names: &names,
+                        selected: (!selected.is_empty()).then_some(selected),
+                        title: &title,
+                        available: !blocked,
+                    };
+                    let cb = dispatch.clone();
+                    tray_t.set_main_menu(
+                        &MainTrayMenu {
+                            profiles: profiles(),
+                            can_capture: can_capture(&st),
+                            monitor,
+                            pending: st.pending,
+                            auto_paused: flag("auto_paused"),
+                            updates_paused: st.paused,
+                            recording: st.recorder.is_some(),
+                            compact: sh_tick.summary(),
+                        },
+                        move |cmd| cb(cmd),
+                    );
+                    if let Some((_, power)) = tray_pair.borrow_mut().as_mut() {
+                        let enabled = cfg
+                            .get("power_tray")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if enabled && power.is_none() {
+                            let panel = quick_action.clone();
+                            *power = Some(Tray::new(None, true, move |x, y| panel(x, y)));
+                        } else if !enabled && let Some(t) = power.take() {
+                            t.close();
+                        }
+                        if let Some(t) = power {
+                            let cb = dispatch.clone();
+                            let status = sh_tick.status_lbl.text();
+                            t.set_power_menu(
+                                &PowerTrayMenu {
+                                    profiles: profiles(),
+                                    restore_status: (st.pending
+                                        && (st.temporary_fans || st.recovery))
+                                        .then_some(status.as_str()),
+                                    working: st.working,
+                                    ac: st.latest_sample.get("ac").and_then(Value::as_bool),
+                                    battery: st
+                                        .latest_sample
+                                        .get("battery")
+                                        .and_then(Value::as_f64),
+                                },
+                                move |cmd| cb(cmd),
+                            );
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
         }),
     );
 
     // Clean shutdown
+    let restart_lease = Rc::new(RefCell::new(None));
+    let transfer = restart_lease.clone();
+    let switching_language = restart_flag.clone();
     let st_shut = state_slot.clone();
     let tr_shut = tray_slot.clone();
     let bn_shut = bench_slot.clone();
@@ -1187,6 +1909,9 @@ fn main() {
         if let Some(ref st_rc) = *st_shut.borrow() {
             let mut st = st_rc.borrow_mut();
             st.plasma.shutdown();
+            if *switching_language.borrow() {
+                transfer.replace(st.bridge.handover());
+            }
             st.bridge.close();
             let _ = save_config(&default_settings_path(), &st.config.borrow());
         }
@@ -1197,55 +1922,113 @@ fn main() {
     if *restart_flag.borrow()
         && let Ok(exe) = env::current_exe()
     {
-        unsafe { env::remove_var("COREPILOT_LANGUAGE") };
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let _ = std::process::Command::new(exe).args(["--page", "preferences"]).exec();
+        let mut command = std::process::Command::new(exe);
+        command
+            .env_remove("COREPILOT_LANGUAGE")
+            .args(["--page", "preferences"]);
+        if let Some(socket) = restart_lease.borrow().as_ref() {
+            let fd = socket.as_raw_fd();
+            // All worker threads have stopped. Only the next CorePilot process
+            // inherits this socket, which it marks close-on-exec on startup.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0 {
+                command.env("COREPILOT_RESTART_FD", fd.to_string());
+            }
+        }
+        let error = command.exec();
+        eprintln!("{error}");
     }
 }
 
 fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bool) {
     let st = state.borrow();
-    let active = st.power_owner.get("active").and_then(Value::as_bool).unwrap_or(false);
-    let monitor_only = st.config.borrow().get("monitor").and_then(Value::as_bool).unwrap_or(false);
+    let active = st
+        .power_owner
+        .get("active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let monitor_only = st
+        .config
+        .borrow()
+        .get("monitor")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let ready = st.bridge.is_ready();
-    let available = active && ready && !monitor_only && !st.working && !st.pending;
+    let available = active
+        && ready
+        && !monitor_only
+        && !st.working
+        && !st.pending
+        && !st.bench_running
+        && !st.gpu_busy;
 
     let msg = st
         .power_owner
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or(tr("正在连接服务", "Connecting…"));
-    shell.owner_lbl.set_text(msg);
-    shell.retry_btn.set_visible(!active && ready);
+        .unwrap_or(tr("正在连接硬件服务", "Connecting to the hardware service"));
+    let config = st.config.borrow();
+    let saved = config
+        .get("profiles")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(default_profiles);
+    let cur_prof = selection(&st, &saved);
+    let title = if !ready || st.settings.is_empty() {
+        tr("正在读取方案…", "Reading profiles…").into()
+    } else if cur_prof.is_empty() {
+        tr("自定义", "Custom").into()
+    } else {
+        profile_name(cur_prof, &saved.keys().cloned().collect())
+    };
+    let detail = if !ready {
+        tr("硬件服务未连接", "Service disconnected")
+    } else if !active {
+        tr("电源管理未接管", "System manages power")
+    } else if monitor_only {
+        tr("仅监测", "Monitor only")
+    } else if st.temporary_fans && st.fan_duration == 0 {
+        tr("风扇调节不限时", "Fans set until exit")
+    } else if st.temporary_fans {
+        tr("临时调节风扇", "Temporary fan settings")
+    } else if st.pending {
+        tr("试用中", "Preview")
+    } else if config.get("auto_paused") == Some(&Value::Bool(true)) {
+        tr("自动切换已暂停", "Auto switching paused")
+    } else if st.service.get("enabled") == Some(&Value::Bool(true)) {
+        tr("自动切换", "Automatic switching")
+    } else {
+        tr("CorePilot 管理电源", "CorePilot manages power")
+    };
+    shell.mode_lbl.set_text(&title);
+    shell.owner_lbl.set_text(&format!(
+        "{detail}{}",
+        if st.paused {
+            tr("  ·  已暂停显示", "  ·  Updates paused")
+        } else {
+            ""
+        }
+    ));
+    shell.mode_btn.set_tooltip_text(Some(&format!(
+        "{title} · {detail}\n{msg}\n{}",
+        tr("点击切换性能方案", "Click to switch profiles")
+    )));
+    shell.retry_btn.set_visible(!active && ready && !st.working);
     if active {
         shell.power_icon.add_css_class("status-active")
     } else {
         shell.power_icon.remove_css_class("status-active")
     }
-
-    let cur_prof = st.service.get("active").and_then(Value::as_str).unwrap_or("");
-    let saved = st
-        .config
-        .borrow()
-        .get("profiles")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(default_profiles);
-    let saved_names: HashSet<String> = saved.keys().cloned().collect();
-    let title = if cur_prof.is_empty() {
-        tr("自定义", "Custom").to_string()
-    } else {
-        profile_name(cur_prof, &saved_names)
-    };
-    shell.mode_lbl.set_text(&title);
-
     // Transaction bar visibility & buttons
     let cur_page = shell.current();
     let is_editable_page = matches!(
         cur_page.as_str(),
-        "frequency" | "power" | "voltage" | "cooling" | "dell" | "gpu"
+        "frequency" | "power" | "voltage" | "cooling" | "dell" | "profiles"
     );
-    shell.bar.set_reveal_child(st.pending || has_edits || is_editable_page);
+    shell
+        .bar
+        .set_reveal_child(st.pending || (!shell.summary() && (has_edits || is_editable_page)));
 
     if st.pending {
         let left = st
@@ -1254,41 +2037,204 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
             .unwrap_or(0);
         let txt = if st.temporary_fans {
             if st.fan_duration == 0 {
-                tr("风扇临时调节不限时，点击恢复原值", "Fan override active (unlimited)").to_string()
+                tr(
+                    "风扇临时调节不限时，点击恢复原值",
+                    "Fan override active (unlimited)",
+                )
+                .to_string()
             } else {
-                format!("{} {}:{:02}", tr("风扇临时调节剩余", "Fan override:"), left / 60, left % 60)
+                format!(
+                    "{} {}:{:02}",
+                    tr("风扇临时调节剩余", "Fan override:"),
+                    left / 60,
+                    left % 60
+                )
             }
         } else {
-            format!("{} {left} s", tr("设置试用中，剩余确认时间", "Confirm within"))
+            format!(
+                "{} {left} s",
+                tr("设置试用中，剩余确认时间", "Confirm within")
+            )
         };
         shell.status_lbl.set_text(&txt);
-    } else if has_edits {
-        shell.status_lbl.set_text(tr("有尚未应用的修改", "Unsaved edits ready to apply"));
     } else {
-        shell.status_lbl.set_text(msg);
+        let warnings = ["warnings", "dell_warnings"]
+            .into_iter()
+            .filter_map(|k| st.settings.get(k)?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let issue = st
+            .service
+            .get("issue")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let status = if st.working {
+            tr("正在读取或核对硬件参数…", "Checking hardware settings…")
+        } else if monitor_only {
+            tr("仅监测模式", "Monitor only")
+        } else if !active {
+            st.power_owner
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or(tr("等待电源服务接管", "Waiting for power management"))
+        } else if has_edits {
+            tr("有未应用的修改", "Unapplied changes")
+        } else if !issue.is_empty() {
+            issue
+        } else if !warnings.is_empty() {
+            &warnings
+        } else if !cur_prof.is_empty() {
+            &title
+        } else {
+            tr("硬件控制已连接", "Hardware connected")
+        };
+        shell.status_lbl.set_text(status);
     }
+    shell
+        .status_lbl
+        .set_tooltip_text(Some(&shell.status_lbl.text()));
 
     shell.apply_btn.set_visible(!st.pending);
     shell.apply_btn.set_sensitive(available && has_edits);
-    shell.store_btn.set_visible(!st.pending);
+    shell.store_btn.set_visible(!st.pending && has_edits);
     shell.store_btn.set_sensitive(available && has_edits);
     shell.reload_btn.set_visible(!st.pending);
     shell.reload_btn.set_sensitive(ready && !st.working);
     shell.undo_btn.set_visible(!st.pending);
-    shell.undo_btn.set_sensitive(available && !st.undo.is_empty());
+    shell
+        .undo_btn
+        .set_sensitive(available && !st.undo.is_empty());
     shell.revert_btn.set_visible(st.pending);
     shell.revert_btn.set_sensitive(!st.working);
-    shell.keep_btn.set_visible(st.pending && !st.temporary_fans);
-    shell.keep_btn.set_sensitive(!st.working);
+    shell
+        .keep_btn
+        .set_visible(st.pending && !st.temporary_fans && !st.recovery);
+    shell
+        .keep_btn
+        .set_sensitive(!st.working && st.deadline.is_some_and(|time| time > Instant::now()));
 
     shell.update_profiles(
         &saved,
         cur_prof,
         &title,
         available,
-        available && !st.settings.is_empty(),
+        can_capture(&st),
         available && !st.startup.is_empty(),
     );
+}
+
+fn can_hide(st: &AppState) -> bool {
+    (!st.pending || st.temporary_fans) && !st.working && !st.gpu_busy
+}
+
+fn committed_settings(st: &AppState) -> Map<String, Value> {
+    if st.pending {
+        corepilot_protocol::overlay_map(&st.settings, &st.previous)
+    } else {
+        st.settings.clone()
+    }
+}
+fn available(st: &AppState) -> bool {
+    !st.gpu_busy
+        && !st.bench_running
+        && st.bridge.is_ready()
+        && st.power_owner.get("active") == Some(&Value::Bool(true))
+        && !st.working
+        && !st.pending
+        && st.config.borrow().get("monitor") != Some(&Value::Bool(true))
+        && !st.settings.is_empty()
+}
+fn can_capture(st: &AppState) -> bool {
+    st.bridge.is_ready()
+        && !st.settings.is_empty()
+        && !st.working
+        && (!st.pending || st.temporary_fans)
+}
+fn selection<'a>(st: &AppState, saved: &'a Map<String, Value>) -> &'a str {
+    if !st.bridge.is_ready() || st.settings.is_empty() {
+        return "";
+    }
+    let committed;
+    let current = if st.pending {
+        committed = committed_settings(st);
+        &committed
+    } else {
+        &st.settings
+    };
+    selected_profile(saved, current, &st.service, &st.config.borrow())
+}
+
+fn inhibit_sleep(selected: &str, config: &Map<String, Value>, managing: bool) -> bool {
+    managing
+        && !selected.is_empty()
+        && config
+            .get("sleep_inhibit_profiles")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|name| name == selected))
+}
+
+fn profile_matches(settings: &Map<String, Value>, profile: &Map<String, Value>) -> bool {
+    !profile.is_empty() && mode_diff(settings, profile).is_ok_and(|diff| diff.is_empty())
+}
+
+fn selected_profile<'a>(
+    saved: &'a Map<String, Value>,
+    current: &Map<String, Value>,
+    service: &Map<String, Value>,
+    cfg: &Map<String, Value>,
+) -> &'a str {
+    let active = service.get("active").and_then(Value::as_str).unwrap_or("");
+    let confirmed = saved
+        .get_key_value(active)
+        .filter(|(_, profile)| {
+            profile
+                .as_object()
+                .is_some_and(|p| profile_matches(current, p))
+        })
+        .filter(|_| {
+            service
+                .get("issue")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        })
+        .map(|(name, _)| name.as_str());
+    let remembered = cfg
+        .get("selected_profile")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(name) = confirmed
+        && (name == remembered || service.get("program_active") == Some(&Value::Bool(true)))
+    {
+        return name;
+    }
+    let matches = |name: &str, profile: &Value| {
+        let Some(profile) = profile.as_object().filter(|p| profile_matches(current, p)) else {
+            return false;
+        };
+        let reference = if name == remembered {
+            cfg.get("selected_context")
+        } else {
+            None
+        }
+        .or_else(|| cfg.get("profile_reference"))
+        .and_then(Value::as_object);
+        reference.is_some_and(|r| matches_context(current, profile, r))
+    };
+    if let Some((name, profile)) = saved.get_key_value(remembered)
+        && matches(name, profile)
+    {
+        return name;
+    }
+    if let Some(name) = confirmed {
+        return name;
+    }
+    let mut matching = saved.iter().filter(|(k, v)| matches(k, v));
+    match (matching.next(), matching.next()) {
+        (Some((name, _)), None) => name,
+        _ => "",
+    }
 }
 
 fn build_plasma_state(st: &AppState) -> Value {
@@ -1301,27 +2247,103 @@ fn build_plasma_state(st: &AppState) -> Value {
         .unwrap_or_else(default_profiles);
     let saved_names: HashSet<String> = saved.keys().cloned().collect();
     let defaults = ["性能优先", "日常均衡", "安静节能", "电池续航"];
+    let icons: Map<_, _> = saved
+        .iter()
+        .filter_map(|(key, v)| Some((key.clone(), json!(style::plan_icon(key, v.as_object()?)))))
+        .collect();
     let mut labels = Map::new();
     for d in defaults {
         labels.insert(d.into(), Value::String(profile_name(d, &saved_names)));
     }
-    let profs: Vec<&str> = defaults.iter().copied().filter(|d| saved.contains_key(*d)).collect();
+    let profs: Vec<&str> = defaults
+        .iter()
+        .copied()
+        .filter(|d| saved.contains_key(*d))
+        .collect();
     let custom: Vec<String> = saved
         .keys()
         .filter(|k| !defaults.contains(&k.as_str()))
         .cloned()
         .collect();
-    let active = st.service.get("active").and_then(Value::as_str).unwrap_or("");
+    let active = selection(st, &saved);
     let title = if active.is_empty() {
         tr("自定义", "Custom").to_string()
     } else {
         profile_name(active, &saved_names)
     };
-    let cpu_fan = st.settings.get("dell_fan_cpu").and_then(Value::as_i64).unwrap_or(-1);
-    let gpu_fan = st.settings.get("dell_fan_gpu").and_then(Value::as_i64).unwrap_or(-1);
-    let cpu_temp = st.latest_sample.get("temp").and_then(Value::as_f64);
-    let cpu_rpm = st.settings.get("dell_fan_cpu_rpm").and_then(Value::as_i64);
-    let gpu_rpm = st.settings.get("dell_fan_gpu_rpm").and_then(Value::as_i64);
+    let fan = |role: &str| {
+        let key = format!("dell_fan_{role}");
+        let locked = st
+            .settings
+            .get("locked")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| fields.iter().any(|v| v == &key));
+        let value = if locked {
+            -1
+        } else {
+            st.settings.get(&key).and_then(Value::as_i64).unwrap_or(-1)
+        };
+        let rpm = st
+            .latest_devices
+            .get("fans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|f| {
+                if f["name"].as_str()?.to_ascii_lowercase().contains(role) {
+                    f["rpm"].as_f64()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                st.settings
+                    .get(&format!("{key}_rpm"))
+                    .and_then(Value::as_f64)
+            });
+        let temp = st
+            .latest_sample
+            .get(if role == "cpu" { "temp" } else { "gpu" })
+            .and_then(Value::as_f64);
+        (
+            value,
+            format!(
+                "{} °C  ·  {} RPM",
+                style::fmt_opt(temp, 0),
+                style::fmt_opt(rpm, 0)
+            ),
+        )
+    };
+    let (cpu_fan, cpu_text) = fan("cpu");
+    let (gpu_fan, gpu_text) = fan("gpu");
+    let mut summary = match st.latest_sample.get("ac").and_then(Value::as_bool) {
+        Some(true) => tr("已接通电源", "Plugged in"),
+        Some(false) => tr("电池供电", "On battery"),
+        _ => "CorePilot",
+    }
+    .to_owned();
+    if let Some(battery) = st.latest_sample.get("battery").and_then(Value::as_f64) {
+        summary.push_str(&format!("  ·  {} {battery:.0}%", tr("电量", "Battery")));
+    }
+    let blocked = if !st.bridge.is_ready() {
+        tr("正在连接硬件服务…", "Connecting to the hardware service…")
+    } else if st.power_owner.get("active") != Some(&Value::Bool(true)) {
+        tr(
+            "请先在主窗口接管电源管理。",
+            "Enable power management in the main window first.",
+        )
+    } else if st.config.borrow().get("monitor") == Some(&Value::Bool(true)) {
+        tr("仅监测模式已开启", "Monitor only is on")
+    } else if st.working || st.settings.is_empty() {
+        tr("正在核对设置…", "Checking settings…")
+    } else if st.pending && !st.temporary_fans {
+        tr(
+            "请先处理当前设置。",
+            "Finish reviewing your current settings first.",
+        )
+    } else {
+        ""
+    };
     let left_secs = st
         .deadline
         .map(|d| d.saturating_duration_since(Instant::now()).as_secs())
@@ -1329,24 +2351,330 @@ fn build_plasma_state(st: &AppState) -> Value {
     json!({
         "language": language(),
         "profileLabels": labels,
-        "summary": "",
+        "profileIcons": icons,
+        "summary":summary,
         "title": title,
         "selected": active,
         "profiles": profs,
         "customProfiles": custom,
-        "blocked": if st.power_owner.get("active").and_then(Value::as_bool).unwrap_or(false) { "" } else { tr("请先在主窗口接管电源管理。", "Enable power management first.") },
+        "blocked":blocked,
         "temporary": st.temporary_fans,
         "pending": st.pending,
         "seconds": left_secs,
         "unlimited": st.temporary_fans && st.fan_duration == 0,
         "fanDuration": if st.temporary_fans { st.fan_duration } else { 0 },
-        "fanSequence": 0,
-        "recovery": false,
+        "fanSequence": st.fan_sequence,
+        "recovery": st.recovery,
         "working": st.working,
-        "message": "",
+        "message": st.panel_message.as_ref().filter(|(t,_)|t.elapsed()<Duration::from_secs(5)).map(|(_,text)|text.as_str()).unwrap_or(""),
         "cpu": cpu_fan,
         "gpu": gpu_fan,
-        "cpuText": format!("{} °C  ·  {} RPM", cpu_temp.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into()), cpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
-        "gpuText": format!("— °C  ·  {} RPM", gpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
+        "cpuText":cpu_text,
+        "gpuText":gpu_text,
     })
+}
+
+fn notify(
+    app: &impl IsA<gio::Application>,
+    sh: &Shell,
+    cfg: &Map<String, Value>,
+    text: &str,
+    automatic: bool,
+    alerting: bool,
+) {
+    Tray::notify(
+        app,
+        &TrayNotification {
+            text,
+            enabled: cfg.get("notifications") != Some(&Value::Bool(false)),
+            automatic,
+            alerting,
+            window_visible: sh.win.is_visible(),
+            closing: false,
+        },
+        |text| sh.toast(text),
+        None,
+    );
+}
+
+fn recording_icon(sh: &Shell, running: bool) {
+    let (icon, tip) = if running {
+        sh.rec_btn.add_css_class("error");
+        (
+            "media-playback-stop-symbolic",
+            tr("停止记录 CSV", "Stop recording"),
+        )
+    } else {
+        sh.rec_btn.remove_css_class("error");
+        (
+            "media-record-symbolic",
+            tr("开始记录 CSV", "Record sensor readings"),
+        )
+    };
+    sh.rec_btn.set_icon_name(icon);
+    sh.rec_btn.set_tooltip_text(Some(tip));
+}
+
+fn record(state: &Rc<RefCell<AppState>>, sh: &Shell) {
+    if state.borrow_mut().recorder.take().is_some() {
+        recording_icon(sh, false);
+        sh.toast(tr("已停止记录。", "Recording stopped."));
+        return;
+    }
+    sh.win.present();
+    if state.borrow().latest_sample.is_empty() {
+        sh.toast(tr("请等待首次采样。", "Waiting for the first reading."));
+        return;
+    }
+    let name = glib::DateTime::now_local()
+        .and_then(|t| t.format("CorePilot-%Y%m%d-%H%M%S.csv"))
+        .unwrap_or_else(|_| "CorePilot.csv".into());
+    let dialog = gtk::FileDialog::builder()
+        .title(tr("将监测数据保存为 CSV", "Save readings as a CSV file"))
+        .initial_name(name)
+        .build();
+    let st = state.clone();
+    let shell = sh.clone();
+    dialog.save(Some(&sh.win), gio::Cancellable::NONE, move |res| {
+        let Ok(file) = res else {
+            return;
+        };
+        let Some(path) = file.path() else {
+            shell.toast(tr("请选择本地文件。", "Choose a local file."));
+            return;
+        };
+        let mut st = st.borrow_mut();
+        if st.recorder.is_some() {
+            return;
+        }
+        let first = &st.latest_sample;
+        let devices = Some(&st.latest_devices);
+        match Recorder::new(&path, first, devices).and_then(|mut rec| {
+            rec.write(first, devices)?;
+            Ok(rec)
+        }) {
+            Ok(rec) => {
+                st.recorder = Some(rec);
+                recording_icon(&shell, true);
+                shell.toast(tr("正在记录传感器数据。", "Recording sensor readings."));
+            }
+            Err(err) => shell.toast(&err),
+        }
+    });
+}
+
+fn game(state: &Rc<RefCell<AppState>>, sh: &Shell) {
+    let mut st = state.borrow_mut();
+    let Some(current) = st
+        .settings
+        .get("dell_profile")
+        .cloned()
+        .filter(Value::is_string)
+    else {
+        sh.toast(tr(
+            "此设备未提供 G 模式。",
+            "G mode is unavailable on this device.",
+        ));
+        return;
+    };
+    if !available(&st) {
+        sh.toast(tr("请检查电源管理状态和仅监测设置，并等待当前操作结束。","Check power management and Monitor only, then wait for the current operation to finish."));
+        return;
+    }
+    let enable = current != "performance";
+    let mut desired = Map::new();
+    if enable {
+        st.game_previous.insert("dell_profile".into(), current);
+    }
+    desired.insert(
+        "dell_profile".into(),
+        if enable {
+            json!("performance")
+        } else {
+            st.game_previous
+                .get("dell_profile")
+                .cloned()
+                .unwrap_or_else(|| json!("balanced"))
+        },
+    );
+    for &key in corepilot_protocol::FAN_BOOSTS {
+        if let Some(now) = st.settings.get(key).cloned() {
+            if enable {
+                st.game_previous.insert(key.into(), now);
+            }
+            desired.insert(
+                key.into(),
+                if enable {
+                    json!(100)
+                } else {
+                    st.game_previous.get(key).cloned().unwrap_or(json!(0))
+                },
+            );
+        }
+    }
+    let patch = mode_patch(&st.settings, &desired, &desired);
+    let exp = expected(&st.settings, &patch);
+    drop(st);
+    let state = state.clone();
+    let title = if enable {
+        tr("开启 G 模式", "Enable G mode")
+    } else {
+        tr("关闭 G 模式", "Disable G mode")
+    };
+    let mut lines = patch
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}　{} → {}",
+                field_name_zh(k),
+                exp.get(k).unwrap_or(&Value::Null),
+                v
+            )
+        })
+        .collect::<Vec<_>>();
+    lines.push(
+        tr(
+            "\n应用后需在 25 秒内确认，否则会自动恢复。",
+            "\nConfirm within 25 seconds to keep the changes.",
+        )
+        .into(),
+    );
+    sh.confirm(
+        title,
+        &lines.join("\n"),
+        tr("临时应用", "Try changes"),
+        move || {
+            let mut st = state.borrow_mut();
+            if available(&st) {
+                st.working = st
+                    .bridge
+                    .send_json(json!({"op":"apply","name":"","patch":patch,"expected":exp}));
+            }
+        },
+    );
+}
+
+fn remember(st: &AppState, name: &str) {
+    let mut cfg = st.config.borrow_mut();
+    if cfg
+        .get("profiles")
+        .and_then(|p| p.get(name))
+        .and_then(Value::as_object)
+        .is_some_and(|profile| profile_matches(&st.settings, profile))
+    {
+        cfg.insert("selected_profile".into(), json!(name));
+        cfg.insert("selected_context".into(), json!(snapshot(&st.settings)));
+        let _ = save_config(&default_settings_path(), &cfg);
+    }
+}
+
+fn matches_context(
+    current: &Map<String, Value>,
+    profile: &Map<String, Value>,
+    reference: &Map<String, Value>,
+) -> bool {
+    let desired = corepilot_protocol::coupled(current, profile);
+    let mut live = snapshot(current);
+    let mut remaining = reference.clone();
+    for key in desired
+        .keys()
+        .map(String::as_str)
+        .chain(["gpu_dynamic_boost"])
+    {
+        if key == "offsets" {
+            continue;
+        }
+        live.remove(key);
+        remaining.remove(key);
+        if matches!(key, "epp" | "epp_value") {
+            for v in ["epp", "epp_value"] {
+                live.remove(v);
+                remaining.remove(v);
+            }
+        }
+    }
+    if let Some(domains) = desired.get("offsets").and_then(Value::as_object) {
+        for fields in [&mut live, &mut remaining] {
+            if let Some(values) = fields.get_mut("offsets").and_then(Value::as_object_mut) {
+                values.retain(|k, _| !domains.contains_key(k));
+                if values.is_empty() {
+                    fields.remove("offsets");
+                }
+            }
+        }
+    }
+    live.len() == remaining.len()
+        && live.keys().all(|k| remaining.contains_key(k))
+        && corepilot_protocol::diff(&live, &remaining).is_ok_and(|v| v.is_empty())
+        && corepilot_protocol::diff(&remaining, &live).is_ok_and(|v| v.is_empty())
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn object(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn confirmed_profile_survives_hardware_time_window_rounding() {
+        let profiles = object(json!({"游戏模式":{"tau2":90.0}, "日常均衡":{"tau2":32.0}}));
+        let settings = object(json!({"tau2":96.0}));
+        let config = object(json!({"selected_profile":"日常均衡"}));
+        for program_active in [false, true] {
+            let service =
+                object(json!({"active":"游戏模式","program_active":program_active,"issue":""}));
+            assert_eq!(
+                selected_profile(&profiles, &settings, &service, &config),
+                "游戏模式"
+            );
+        }
+        for service in [
+            json!({"active":"已删除的方案"}),
+            json!({"active":"游戏模式","issue":"Unavailable"}),
+            json!({"active":""}),
+        ] {
+            assert_eq!(
+                selected_profile(&profiles, &settings, &object(service), &config),
+                ""
+            );
+        }
+    }
+
+    #[test]
+    fn only_identifiable_profiles_control_sleep() {
+        let profiles = object(json!({"游戏模式":{"tau2":90.0}, "工作室":{"tau2":96.0}}));
+        let settings = object(json!({"tau2":96.0}));
+        let mut config = object(json!({"profile_reference":{"tau2":32.0}}));
+        assert_eq!(
+            selected_profile(&profiles, &settings, &Map::new(), &config),
+            ""
+        );
+        config.insert("selected_profile".into(), json!("工作室"));
+        assert_eq!(
+            selected_profile(&profiles, &settings, &Map::new(), &config),
+            "工作室"
+        );
+        let service = object(json!({"active":"游戏模式", "program_active":true}));
+        assert_eq!(
+            selected_profile(&profiles, &settings, &service, &config),
+            "游戏模式"
+        );
+        let changed = object(json!({"tau2":80.0}));
+        assert_eq!(selected_profile(&profiles, &changed, &service, &config), "");
+    }
+
+    #[test]
+    fn idle_inhibition_only_applies_to_the_requested_profile() {
+        let config = object(json!({
+            "sleep_inhibit_profiles":["游戏模式", "渲染"]
+        }));
+        assert!(inhibit_sleep("游戏模式", &config, true));
+        assert!(inhibit_sleep("渲染", &config, true));
+        assert!(!inhibit_sleep("游戏模式", &Map::new(), true));
+        assert!(!inhibit_sleep("性能优先", &config, true));
+        assert!(!inhibit_sleep("游戏模式", &config, false));
+        assert!(!inhibit_sleep("", &config, true));
+    }
 }

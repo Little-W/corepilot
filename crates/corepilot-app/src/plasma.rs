@@ -71,7 +71,9 @@ impl PlasmaHost {
     }
 
     fn start(&mut self) {
-        let Some(ref exe) = self.executable else { return };
+        let Some(ref exe) = self.executable else {
+            return;
+        };
         let mut cmd = Command::new(exe);
         cmd.arg("--standby")
             .stdin(Stdio::piped())
@@ -80,7 +82,11 @@ impl PlasmaHost {
         if env::var_os("WAYLAND_DISPLAY").is_some()
             || env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland")
         {
-            let plat = if env::var_os("DISPLAY").is_some() { "wayland;xcb" } else { "wayland" };
+            let plat = if env::var_os("DISPLAY").is_some() {
+                "wayland;xcb"
+            } else {
+                "wayland"
+            };
             cmd.env("QT_QPA_PLATFORM", plat);
         } else if env::var_os("DISPLAY").is_some() {
             cmd.env("QT_QPA_PLATFORM", "xcb");
@@ -134,7 +140,9 @@ impl PlasmaHost {
         self.last_state = None;
         self.stdin.take();
         if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
         }
         self.prepare();
     }

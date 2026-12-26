@@ -34,6 +34,7 @@ enum WorkerCmd {
 
 pub struct Bridge {
     ready: Arc<AtomicBool>,
+    lease: Arc<Mutex<Option<UnixStream>>>,
     sampling: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
@@ -46,26 +47,31 @@ pub struct Bridge {
     bg_thread: Option<JoinHandle<()>>,
 }
 
-fn take_previous_fd(path: &str) -> Option<UnixStream> {
-    let val = std::env::var("COREPILOT_RESTART_FD").ok()?;
-    unsafe { std::env::remove_var("COREPILOT_RESTART_FD") };
-    let fd: i32 = val.parse().ok().filter(|&n| n >= 3)?;
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    let ok = stream
-        .peer_addr()
-        .ok()
-        .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy() == path))
-        .unwrap_or(false);
-    if !ok {
-        // Detach without closing if unrelated
-        let _ = std::mem::ManuallyDrop::new(stream);
-        return None;
-    }
-    Some(stream)
-}
-
 impl Bridge {
+    /// Read the previous instance's power connection before GTK or D-Bus
+    /// starts any helper processes. Only accept the local service socket.
+    pub fn inherited_power_connection() -> Option<UnixStream> {
+        let val = std::env::var("COREPILOT_RESTART_FD").ok()?;
+        let fd: i32 = val.parse().ok().filter(|&n| n >= 3)?;
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return None;
+        }
+        // fcntl created a new descriptor owned by this stream.
+        let stream = unsafe { UnixStream::from_raw_fd(copy) };
+        let addr = stream.peer_addr().ok()?;
+        if addr.as_pathname()? != std::path::Path::new(SOCKET_PATH) {
+            return None;
+        }
+        unsafe { libc::close(fd) };
+        Some(stream)
+    }
+
     pub fn new(socket_path: Option<&str>) -> Self {
+        Self::with_connection(socket_path, None)
+    }
+
+    pub fn with_connection(socket_path: Option<&str>, previous: Option<UnixStream>) -> Self {
         let path = socket_path.unwrap_or(SOCKET_PATH).to_string();
         let ready = Arc::new(AtomicBool::new(false));
         let sampling = Arc::new(AtomicBool::new(false));
@@ -76,7 +82,7 @@ impl Bridge {
         let board = Arc::new(Mutex::new(Map::new()));
         let latest = Arc::new(Mutex::new(Map::new()));
         let report = Arc::new(Mutex::new(Map::new()));
-        let prev_fd = Arc::new(Mutex::new(take_previous_fd(&path)));
+        let lease = Arc::new(Mutex::new(previous));
 
         // Network reader/writer thread
         let net_ready = ready.clone();
@@ -85,7 +91,7 @@ impl Bridge {
         let net_events = event_tx.clone();
         let net_out = out_tx.clone();
         let net_board = board.clone();
-        let net_prev = prev_fd.clone();
+        let net_prev = lease.clone();
         let net_path = path.clone();
 
         let net_thread = thread::spawn(move || {
@@ -101,6 +107,7 @@ impl Bridge {
                     &net_prev,
                 );
                 net_ready.store(false, Ordering::SeqCst);
+                net_prev.lock().unwrap().take();
                 net_sampling.store(false, Ordering::SeqCst);
                 *net_out.lock().unwrap() = None;
                 net_board.lock().unwrap().clear();
@@ -178,6 +185,7 @@ impl Bridge {
 
         Self {
             ready,
+            lease,
             sampling,
             stop,
             cmd_tx,
@@ -227,12 +235,11 @@ impl Bridge {
     }
 
     pub fn poll(&self, peripherals: bool) {
-        if peripherals {
-            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals: true });
+        let ready = self.is_ready();
+        if peripherals || !ready {
+            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals });
         }
-        if !self.is_ready() {
-            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals: false });
-        } else if !self.sampling.swap(true, Ordering::SeqCst)
+        if ready && !self.sampling.swap(true, Ordering::SeqCst)
             && !self.send_op("sample")
         {
             self.sampling.store(false, Ordering::SeqCst);
@@ -260,6 +267,12 @@ impl Bridge {
 
     pub fn report(&self) -> Map<String, Value> {
         self.report.lock().unwrap().clone()
+    }
+
+    /// Keep power management active across a language restart until the
+    /// replacement client gets a reply to its own take_power request.
+    pub fn handover(&self) -> Option<UnixStream> {
+        self.lease.lock().unwrap().take()
     }
 
     pub fn close(&mut self) {
@@ -362,7 +375,7 @@ fn run_socket_session(
                         sampling.store(false, Ordering::SeqCst);
                     }
                     if op == "take_power" {
-                        prev_fd.lock().unwrap().take();
+                        *prev_fd.lock().unwrap() = stream.try_clone().ok();
                     }
                     if matches!(op, "hello" | "inventory")
                         && let Some(b) = obj.get("board").and_then(Value::as_object)
