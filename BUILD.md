@@ -14,7 +14,7 @@ KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编�
 
 [Linux CI](.github/workflows/linux.yml) 在推送到 `main`、推送 `v*` 标签、提交拉取请求或手动运行时启动。三个任务在 Ubuntu 26.04 上分别构建桌面端、显卡服务和监测组件。第四个任务在 Ubuntu 22.04 容器中构建兼容版的硬件服务、显卡服务与 libdisplay-info。打包任务生成原生版和兼容版的 DEB、RPM、tar.gz，一个 AppImage 以及 `SHA256SUMS`。CI 在 Ubuntu 22.04 和 24.04 容器内安装兼容版 DEB，核对服务版本，启动桌面客户端与 AppImage，打开 BIOS 寄存器页并测试卸载。构建结果以 `CorePilot-linux-x86_64` 保存 30 天。
 
-推送形如 `v3.8.0` 的版本标签时，CI 会查找同名且没有附件的 GitHub Release 草稿。找到后会重新计算七个文件的 SHA-256，并将安装包和校验文件上传到草稿。维护者检查后手动发布。
+推送形如 `v3.8.1` 的版本标签时，CI 会查找同名且没有附件的 GitHub Release 草稿。找到后会重新计算七个文件的 SHA-256，并将安装包和校验文件上传到草稿。维护者检查后手动发布。
 
 在装有 Rust 稳定版和 Docker 的 Ubuntu 26.04 机器上，可在项目根目录重现构建。安装系统依赖时需要 `sudo`，其余步骤使用普通用户运行。
 
