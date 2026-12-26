@@ -20,14 +20,17 @@ CorePilot 是一款 Linux 桌面应用，用于监测电脑的运行状态和调
 
 | 格式 | 使用方式 |
 | --- | --- |
-| DEB | 在 Ubuntu 26.04 等满足依赖的系统上运行 `sudo apt install ./corepilot_*_amd64.deb` |
-| RPM | 在 Fedora 上运行 `sudo dnf install ./corepilot-*.x86_64.rpm`，在 openSUSE 上使用 `sudo zypper install ./corepilot-*.x86_64.rpm` |
+| 兼容版 DEB | 在 Ubuntu 22.04 或 24.04 上运行 `sudo apt install ./corepilot-compat_*_amd64.deb` |
+| 原生版 DEB | 在 Ubuntu 26.04 等满足依赖的系统上运行 `sudo apt install ./corepilot_*_amd64.deb` |
+| RPM | 在 Fedora 上使用 `sudo dnf install ./文件名.rpm`，在 openSUSE 上使用 `sudo zypper install ./文件名.rpm` |
 | AppImage | 运行 `chmod +x ./*.AppImage`，再执行 `./CorePilot-*-linux-x86_64.AppImage`。缺少 FUSE 时可加 `--appimage-extract-and-run` |
 | tar.gz | 包含 `opt/` 和 `usr/` 目录，供手动部署或制作发行版软件包 |
 
+DEB、RPM 和 tar.gz 各有两个版本，选择其中一个安装。原生版使用系统提供的 GTK 4.22、Libadwaita 1.9 和 GLib 2.88 或更高版本。较旧的发行版可选择文件名带 `compat` 的兼容版，要求 glibc 2.35 或更高版本。兼容版自带桌面运行库，使用私有加载器时会启用 GTK 电源快捷面板。
+
 DEB 和 RPM 含桌面程序及两项系统服务。首次安装后，使用日常登录桌面的账户运行 `sudo corepilot-setup` 授权并启用服务。该命令将硬件管理权限授予一个本地账户。已有独立 LACT 服务或源代码安装的系统服务时，请先查看[部署说明](BUILD.md#安装包与系统服务)。
 
-AppImage 包含桌面程序和监测组件。硬件调校需配套的系统服务。请将 AppImage 放在固定目录后再启用登录启动。
+AppImage 包含桌面程序和监测组件，会根据系统的 glibc 版本自动选择运行库。硬件调校需配套的系统服务。请将 AppImage 放在固定目录后再启用登录启动。
 
 开发版可从 [GitHub Actions](https://github.com/Little-W/corepilot/actions/workflows/linux.yml) 的成功构建中下载，四种格式和校验文件都在 `CorePilot-linux-x86_64` 压缩包内。
 

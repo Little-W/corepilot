@@ -20,14 +20,17 @@ Download a package for your system and the matching `SHA256SUMS` file from [GitH
 
 | Format | How to install or run |
 | --- | --- |
-| DEB | On Ubuntu 26.04 or a compatible distribution, run `sudo apt install ./corepilot_*_amd64.deb` |
-| RPM | Use `sudo dnf install ./corepilot-*.x86_64.rpm` on Fedora or `sudo zypper install ./corepilot-*.x86_64.rpm` on openSUSE |
+| Compatibility DEB | On Ubuntu 22.04 or 24.04, run `sudo apt install ./corepilot-compat_*_amd64.deb` |
+| Native DEB | On Ubuntu 26.04 or a compatible distribution, run `sudo apt install ./corepilot_*_amd64.deb` |
+| RPM | Replace `filename.rpm` with the downloaded file in `sudo dnf install ./filename.rpm` on Fedora or `sudo zypper install ./filename.rpm` on openSUSE |
 | AppImage | Run `chmod +x ./*.AppImage`, then `./CorePilot-*-linux-x86_64.AppImage`. Append `--appimage-extract-and-run` if FUSE is unavailable |
 | tar.gz | Extract the `opt/` and `usr/` trees for manual deployment or distribution packaging |
 
+Install one variant of the DEB, RPM or tar.gz package. The native build uses the system's GTK 4.22, Libadwaita 1.9 and GLib 2.88 or later. For older distributions with glibc 2.35 or later, choose the file marked `compat`. It bundles the desktop libraries and uses the GTK quick panel when the private loader is active.
+
 DEB and RPM packages include both system services. After installing, run `sudo corepilot-setup` from the desktop account that will control the hardware. The setup command grants access to one user and enables both services. Resolve any existing local CorePilot units or standalone `lactd.service` before setup.
 
-AppImage provides the desktop client and monitor. Hardware tuning requires the system services. Move the image to a permanent location before enabling automatic startup.
+The AppImage includes the desktop client and monitor and selects the runtime based on the system glibc version. Hardware tuning requires the system services. Move the image to a permanent location before enabling automatic startup.
 
 For development builds, download the `CorePilot-linux-x86_64` archive from a successful [GitHub Actions run](https://github.com/Little-W/corepilot/actions/workflows/linux.yml). It contains all four formats and their checksums.
 

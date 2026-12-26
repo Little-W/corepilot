@@ -12,9 +12,11 @@ KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编�
 
 ## 安装包与系统服务
 
-[Linux CI](.github/workflows/linux.yml) 在推送到 `main`、推送 `v*` 标签、提交拉取请求或手动运行时启动。Ubuntu 26.04 的三个任务分别构建桌面端、显卡服务和监测组件。打包任务合并这些组件，生成 DEB、RPM、AppImage、tar.gz 以及 `SHA256SUMS`，解包核对后将结果保存为 `CorePilot-linux-x86_64`，保留 30 天。
+[Linux CI](.github/workflows/linux.yml) 在推送到 `main`、推送 `v*` 标签、提交拉取请求或手动运行时启动。三个任务在 Ubuntu 26.04 上分别构建桌面端、显卡服务和监测组件。第四个任务在 Ubuntu 22.04 容器中构建兼容版的硬件服务、显卡服务与 libdisplay-info。打包任务生成原生版和兼容版的 DEB、RPM、tar.gz，一个 AppImage 以及 `SHA256SUMS`。CI 在 Ubuntu 22.04 和 24.04 容器内安装兼容版 DEB，核对服务版本，启动桌面客户端与 AppImage，打开 BIOS 寄存器页并测试卸载。构建结果以 `CorePilot-linux-x86_64` 保存 30 天。
 
-在装有 Rust 稳定版的 Ubuntu 26.04 机器上，可在项目根目录重现构建。安装系统依赖时需要 `sudo`，其余步骤使用普通用户运行。
+推送形如 `v3.8.0` 的版本标签时，CI 会查找同名且没有附件的 GitHub Release 草稿。找到后会重新计算七个文件的 SHA-256，并将安装包和校验文件上传到草稿。维护者检查后手动发布。
+
+在装有 Rust 稳定版和 Docker 的 Ubuntu 26.04 机器上，可在项目根目录重现构建。安装系统依赖时需要 `sudo`，其余步骤使用普通用户运行。
 
 ```bash
 for part in desktop gpu monitor package; do
@@ -23,12 +25,21 @@ done
 for part in desktop gpu monitor; do
     .github/scripts/component.sh "$part"
 done
+RUSTUP_TOOLCHAIN=stable .github/scripts/build-jammy.sh
 packaging/export.sh
+packaging/compat.sh
+for version in 22.04 24.04; do
+    docker run --rm -v "$PWD/build/packages/dist:/packages:ro" \
+        -v "$PWD/.github/scripts:/checks:ro" "ubuntu:$version" \
+        bash /checks/test-compat.sh "$version"
+done
 cd build/packages/dist
 sha256sum -c SHA256SUMS
 ```
 
 已有完整的发布版构建目录时，可直接运行 `packaging/export.sh`。它使用 `build/rust/release`、`build/gpu/release`、`build/gtk/out`、`build/cpuid` 和 `build/plasma` 的产物。打包过程不安装服务。AppImage 的系统依赖和离线构建方法见 [AppImage 说明](packaging/appimage/README.md)。
+
+兼容版的两项服务面向 glibc 2.35 编译。显卡服务使用 `/opt/corepilot/lib` 中的 libdisplay-info。桌面程序将 GTK 及其运行库放在 `/opt/corepilot/desktop`，当系统 glibc 版本较低时，为客户端、监测进程和 CPUID 工具单独指定动态加载器。系统的库文件和其他程序的加载路径保持不变。原生版与兼容版共用软件包名 `corepilot`，请选择其中一种。
 
 DEB、RPM 和 tar.gz 使用相同的系统目录布局。程序和资源位于 `/opt/corepilot`，桌面启动命令为 `/usr/bin/corepilot`。系统服务单元位于 `/usr/lib/systemd/system`。安装包不预设获授权的账户。首次配置时，在目标用户的桌面会话执行 `sudo corepilot-setup`。管理员也可执行 `sudo corepilot-setup 用户名`。程序将指定账户的 UID 写入 `/etc/corepilot/owner`，启动并启用两个服务。
 

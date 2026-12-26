@@ -4,7 +4,7 @@
 
 ## System requirements
 
-CorePilot runs on x86-64 Linux with systemd. The desktop client and monitor use GTK 4.22, Libadwaita 1.9 and GLib 2.88 or later. The AppImage bundles these libraries. The hardware and GPU services are included in the DEB and RPM packages.
+CorePilot runs on x86-64 Linux with systemd. The desktop client and monitor use GTK 4.22, Libadwaita 1.9 and GLib 2.88 or later. The AppImage and compatibility packages bundle these libraries. On Ubuntu 22.04 or 24.04, choose the DEB marked `compat`. The hardware and GPU services are included in the DEB and RPM packages.
 
 To build from source, install Git, curl, Rust, Cargo, C and C++ compilers, Clang, libclang, CMake, pkg-config, gettext, Blueprint Compiler and the GLib build tools. The monitor build uses Python 3 with GObject introspection. Install the development packages for GTK, Libadwaita, GLib, GBM, DRM, udev and libdisplay-info. The first build downloads dependencies.
 
