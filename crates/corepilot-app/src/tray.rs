@@ -162,17 +162,17 @@ fn render_badge_pixmap(number: Option<i32>, alert: bool) -> glib::Variant {
 }
 
 fn build_menu_layout(items: &[TrayMenuItem]) -> glib::Variant {
-    let empty_props: HashMap<String, glib::Variant> = HashMap::new();
+    let empty_props = glib::VariantDict::new(None).end();
     let children: Vec<glib::Variant> = items
         .iter()
         .map(|it| {
-            let mut props: HashMap<String, glib::Variant> = HashMap::new();
+            let props = glib::VariantDict::new(None);
             if it.separator {
-                props.insert("type".into(), glib::Variant::from("separator"));
+                props.insert("type", "separator");
             } else {
-                props.insert("label".into(), glib::Variant::from(it.label.as_str()));
-                props.insert("enabled".into(), glib::Variant::from(it.enabled));
-                props.insert("visible".into(), glib::Variant::from(true));
+                props.insert("label", it.label.as_str());
+                props.insert("enabled", it.enabled);
+                props.insert("visible", true);
             }
             let sub = glib::Variant::array_from_iter_with_type(
                 glib::VariantTy::VARIANT,
@@ -180,16 +180,16 @@ fn build_menu_layout(items: &[TrayMenuItem]) -> glib::Variant {
             );
             let node = glib::Variant::tuple_from_iter([
                 glib::Variant::from(it.id),
-                glib::Variant::from(props),
+                props.end(),
                 sub,
             ]);
-            glib::Variant::from(&node)
+            glib::Variant::from_variant(&node)
         })
         .collect();
     let child_arr = glib::Variant::array_from_iter_with_type(glib::VariantTy::VARIANT, children);
     glib::Variant::tuple_from_iter([
         glib::Variant::from(0i32),
-        glib::Variant::from(empty_props),
+        empty_props,
         child_arr,
     ])
 }
@@ -326,7 +326,7 @@ impl Tray {
                             }
                             "GetProperty" => {
                                 inv.return_value(Some(&glib::Variant::tuple_from_iter([
-                                    glib::Variant::from(&glib::Variant::from("")),
+                                    glib::Variant::from_variant(&glib::Variant::from("")),
                                 ])));
                             }
                             "AboutToShow" => {

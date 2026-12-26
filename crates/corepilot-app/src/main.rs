@@ -258,21 +258,25 @@ fn main() {
     let prefs_slot_c = prefs_slot.clone();
     let init_cmd = initial_cmd.clone();
 
-    app.connect_activate(move |app_ref| {
-        if *init_flag.borrow() {
-            if let Some(ref s) = *shell_slot_c.borrow() {
-                s.win.present();
+    app.connect_closure(
+        "activate",
+        true,
+        glib::closure_local!(move |app_ref: adw::Application| {
+            if *init_flag.borrow() {
+                if let Some(ref s) = *shell_slot_c.borrow() {
+                    s.win.present();
+                }
+                return;
             }
-            return;
-        }
-        *init_flag.borrow_mut() = true;
 
-        let Some(win) = app_ref
-            .active_window()
-            .and_then(|w| w.downcast::<adw::ApplicationWindow>().ok())
-        else {
-            return;
-        };
+            let _ = adw::init();
+            let Some(win) = app_ref
+                .active_window()
+                .and_then(|w| w.downcast::<adw::ApplicationWindow>().ok())
+            else {
+                return;
+            };
+            *init_flag.borrow_mut() = true;
 
         let cfg_path = default_settings_path();
         let mut cfg = load_config(&cfg_path).unwrap_or_default();
@@ -1155,7 +1159,8 @@ fn main() {
             bench_t.poll();
             glib::ControlFlow::Continue
         });
-    });
+        }),
+    );
 
     // Clean shutdown
     let st_shut = state_slot.clone();
