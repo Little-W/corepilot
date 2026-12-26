@@ -12,7 +12,14 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 fn is_verified_field(key: &str) -> bool {
-    matches!(key, "lact_profile" | "gpu_temp_target" | "gpu_dynamic_boost") || is_cooling_mode(key)
+    matches!(key, "ratios" | "lact_profile" | "gpu_temp_target" | "gpu_dynamic_boost") || is_cooling_mode(key)
+}
+
+fn verify_ratios(target: &Value, actual: &Value) -> Result<(), String> {
+    if !json_eq(target, actual) {
+        return Err(format!("睿频倍率与 MSR 0x1AD 回读不一致，目标为 {target}，当前为 {actual}"));
+    }
+    Ok(())
 }
 
 pub fn previous(current: &Map<String, Value>, patch: &Map<String, Value>) -> Result<Map<String, Value>, String> {
@@ -450,6 +457,9 @@ impl Session {
                     let actual = previous(&settings, &before)
                         .and_then(|a| controller::validate(&a).map(|()| a))
                         .map_err(|_| "写入后未能完整读取有效的调校参数".to_string())?;
+                    if let Some(target) = patch.get("ratios") {
+                        verify_ratios(target, &actual["ratios"])?;
+                    }
                     if actual.get("lact_profile") != patch.get("lact_profile") {
                         return Err("显卡方案回读与请求不一致".into());
                     }
@@ -518,6 +528,10 @@ impl Session {
                                 return Err("散热模式切换后，硬件参数再次发生变化".into());
                             }
                         }
+                        if let Some(target) = applied.get("ratios") {
+                            let live = corepilot_hw::hardware::turbo_ratios()?;
+                            verify_ratios(target, &serde_json::json!(live))?;
+                        }
                         if let Some(gt) = applied.get("gpu_temp_target") {
                             let mut req = Map::new();
                             req.insert("gpu_temp_target".into(), Value::from(0));
@@ -574,6 +588,20 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn turbo_confirmation_checks_the_eight_core_byte_and_respects_external_changes() {
+        let original = obj(json!({"ratios": [46,46,45,45,45,44,43,42]}));
+        let trial = obj(json!({"ratios": [46,46,45,45,45,44,43,43]}));
+        let other = obj(json!({"ratios": [46,46,45,45,45,44,44,44]}));
+        assert!(is_verified_field("ratios"));
+        let raw = 0x2b2b2c2d2d2d2e2eu64;
+        assert!(verify_ratios(&trial["ratios"], &json!(raw.to_le_bytes())).is_ok());
+        assert!(verify_ratios(&trial["ratios"], &original["ratios"]).is_err());
+        assert_eq!(restore_patch(&original, &trial, &trial, None).0, original);
+        let (patch, warnings) = restore_patch(&original, &trial, &other, None);
+        assert!(patch.is_empty() && !warnings.is_empty());
     }
 
     #[test]

@@ -566,6 +566,7 @@ struct PkgRegs {
     limits: BTreeMap<&'static str, Option<u64>>,
     thermal: Option<u64>,
     ratio: u64,
+    turbo_ratios: Option<[u8; 8]>,
     target: Option<u64>,
     tsc: Option<u64>,
     time: Option<f64>,
@@ -735,7 +736,12 @@ impl Telemetry {
                             states.insert(k, read_msr(&file, addr));
                         }
                         self.read_pkg_energy(&file, pid, energy);
-                        PkgRegs { limits, thermal, ratio, target, tsc, time, states }
+                        let turbo_ratios = if self.tiger {
+                            read_msr(&file, crate::hardware::RATIO_MSR).map(u64::to_le_bytes)
+                        } else {
+                            None
+                        };
+                        PkgRegs { limits, thermal, ratio, turbo_ratios, target, tsc, time, states }
                     });
                 }
             }
@@ -1105,6 +1111,7 @@ impl Telemetry {
             "dts": single.and_then(|s| s.get("dts")).cloned().unwrap_or(Value::Null),
             "tcc": single.and_then(|s| s.get("tcc")).cloned().unwrap_or(Value::Null),
             "bclk": single.and_then(|s| s.get("bclk")).cloned().unwrap_or(Value::Null),
+            "turbo_ratios": single_id.and_then(|p| snap.pkgs.get(&p)?.turbo_ratios),
             "multiplier": multiplier,
             "vid": max_vid,
             "mod": min_mod,

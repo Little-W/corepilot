@@ -87,6 +87,39 @@ struct AppState {
     paused: bool,
 }
 
+fn ratio_summary(previous: &Value, next: &Value) -> Option<String> {
+    let (old, new) = (previous.as_array()?, next.as_array()?);
+    if old.len() != 8 || new.len() != 8 {
+        return None;
+    }
+    let changes: Vec<_> = old
+        .iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(i, (before, after))| {
+            let n = i + 1;
+            let label = if language() == "en" {
+                if n == 1 {
+                    "1 active core".into()
+                } else {
+                    format!("{n} active cores")
+                }
+            } else {
+                format!("{n} 个活跃核心")
+            };
+            format!("{label}  {before}× → {after}×")
+        })
+        .collect();
+    (!changes.is_empty()).then(|| {
+        format!(
+            "{} · MSR 0x1AD\n{}",
+            tr("睿频倍率", "Turbo ratios"),
+            changes.join("\n")
+        )
+    })
+}
+
 fn run_cli_args() -> String {
     let mut args = env::args().skip(1);
     let mut cmd = String::new();
@@ -931,6 +964,11 @@ fn main() {
                         let mut lines: Vec<String> = patch
                             .iter()
                             .map(|(k, v)| {
+                                if k == "ratios"
+                                    && let Some(summary) = exp.get(k).and_then(|old| ratio_summary(old, v))
+                                {
+                                    return summary;
+                                }
                                 let old = exp
                                     .get(k)
                                     .map(|x| x.to_string())
@@ -1409,6 +1447,7 @@ fn main() {
                                 }
                                 "read" | "activate_profile" | "apply" | "fan_override" | "keep"
                                 | "revert" | "timeout" | "firmware" | "initialize_rgb" => {
+                                    let mut refreshed_profile = false;
                                     {
                                         let mut st = st_tick.borrow_mut();
                                         st.working = false;
@@ -1440,6 +1479,7 @@ fn main() {
                                             {
                                                 remember(&st, name);
                                             }
+                                            refreshed_profile = op == "read" && st.revision.is_some() && st.revision != next;
                                             st.revision = next;
                                         }
                                         if let Some(err) = msg.get("error").and_then(Value::as_str)
@@ -1450,6 +1490,9 @@ fn main() {
                                                 st.pending = false;
                                                 st.temporary_fans = false;
                                                 st.deadline = None;
+                                            }
+                                            if op == "keep" {
+                                                st.bridge.send_op("read");
                                             }
                                             st.panel_message =
                                                 Some((Instant::now(), err.to_string()));
@@ -1514,11 +1557,18 @@ fn main() {
                                         msg.get("settings").and_then(Value::as_object)
                                     {
                                         modes_t.load(s_obj);
-                                        ctrl_t.load(s_obj);
+                                        if refreshed_profile {
+                                            ctrl_t.load_after_profile_change(s_obj);
+                                        } else {
+                                            ctrl_t.load(s_obj);
+                                        }
                                         dell_t.load(s_obj);
                                         gpu_t.load(s_obj);
                                         fw_t.load(s_obj);
                                         bios_t.update_settings(s_obj);
+                                        if sh_tick.current() == "bios_regs" && s_obj.contains_key("ratios") {
+                                            st_tick.borrow().bridge.request_bios_registers();
+                                        }
                                     }
                                     let active = st_tick
                                         .borrow()
@@ -1536,6 +1586,15 @@ fn main() {
                                     if let Some(s_obj) =
                                         msg.get("sample").and_then(Value::as_object)
                                     {
+                                        if let Some(live) = s_obj.get("turbo_ratios")
+                                            && ctrl_t.sync_ratios(live)
+                                        {
+                                            let mut st = st_tick.borrow_mut();
+                                            st.settings.insert("ratios".into(), live.clone());
+                                            if sh_tick.current() == "bios_regs" {
+                                                st.bridge.request_bios_registers();
+                                            }
+                                        }
                                         let mut timed = s_obj.clone();
                                         if let Ok(now) = glib::DateTime::now_local() {
                                             for (key, fmt) in
@@ -2627,6 +2686,17 @@ mod profile_tests {
 
     fn object(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn review_lists_only_changed_turbo_ratios() {
+        let old = json!([46, 46, 45, 45, 45, 44, 43, 42]);
+        let target = json!([46, 46, 45, 45, 45, 44, 44, 44]);
+        let summary = ratio_summary(&old, &target).unwrap();
+        assert_eq!(summary.lines().count(), 3);
+        assert!(summary.contains("43× → 44×"));
+        assert!(summary.contains("42× → 44×"));
+        assert!(ratio_summary(&old, &old).is_none());
     }
 
     #[test]

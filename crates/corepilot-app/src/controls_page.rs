@@ -236,6 +236,7 @@ struct Controls {
     switches: BTreeMap<&'static str, adw::SwitchRow>,
     choices: BTreeMap<&'static str, Choice>,
     ratios: Vec<RatioTile>,
+    ratio_origin: Cell<Option<(usize, [i32; 8])>>,
     offsets: BTreeMap<&'static str, NumberRow>,
     stock: gtk::Button,
     all45: gtk::Button,
@@ -621,6 +622,7 @@ impl ControlsPages {
             switches,
             choices,
             ratios,
+            ratio_origin: Cell::new(None),
             offsets,
             stock,
             all45,
@@ -647,6 +649,39 @@ impl ControlsPages {
 
     pub fn load(&self, settings: &Map<String, Value>) {
         self.controls.load(settings);
+    }
+
+    pub fn load_after_profile_change(&self, settings: &Map<String, Value>) {
+        let draft = self.controls.ratio_draft();
+        self.controls.load(settings);
+        if let Some(draft) = draft {
+            self.controls.set_ratios(draft);
+        }
+    }
+
+    pub fn sync_ratios(&self, value: &Value) -> bool {
+        let c = &self.controls;
+        let Some(live) = ratio_values(Some(value), [8; 8], [50; 8]) else {
+            return false;
+        };
+        if !c.ratios[0].field.get_visible() || c.settings.borrow().get("ratios") == Some(value) {
+            return false;
+        }
+        let draft = c.ratio_draft();
+        c.settings
+            .borrow_mut()
+            .insert("ratios".into(), value.clone());
+        c.loading.set(true);
+        if draft.is_none() {
+            c.ratio_origin.set(None);
+            for (tile, value) in c.ratios.iter().zip(live) {
+                tile.field.set_value(f64::from(value));
+            }
+        }
+        c.show_live_ratios(live);
+        c.loading.set(false);
+        c.update_estimates();
+        true
     }
 
     pub fn changes(&self) -> Map<String, Value> {
@@ -720,15 +755,14 @@ impl Controls {
                 }
             });
         }
-        for ratio in &self.ratios {
+        for (index, ratio) in self.ratios.iter().enumerate() {
             let weak = Rc::downgrade(self);
             ratio.field.connect_value_changed(move |field| {
                 if let Some(page) = weak
                     .upgrade()
                     .filter(|p| !p.loading.get() && field.is_sensitive())
                 {
-                    page.update_estimates();
-                    (page.on_edited)();
+                    page.adjust_ratio(index, field.value_as_int());
                 }
             });
         }
@@ -789,12 +823,71 @@ impl Controls {
         (self.on_edited)();
     }
 
+    fn ratio_draft(&self) -> Option<[i32; 8]> {
+        let current = self.settings.borrow();
+        let live = ratio_values(current.get("ratios"), [8; 8], [50; 8])?;
+        let values = std::array::from_fn(|i| self.ratios[i].field.value_as_int());
+        (self.ratios[0].field.get_sensitive() && values != live).then_some(values)
+    }
+
+    fn show_live_ratios(&self, live: [i32; 8]) {
+        for (tile, value) in self.ratios.iter().zip(live) {
+            let max = tile.field.adjustment().upper() as i32;
+            let text = if is_english() {
+                format!("Live {value}× · Max {max}×")
+            } else {
+                format!("当前 {value}× · 上限 {max}×")
+            };
+            tile.cap.set_label(&text);
+        }
+        let eight = live[7];
+        let text = if is_english() {
+            format!(
+                "MSR 0x1AD · Eight active cores at {eight}× ({:.1} GHz)",
+                eight as f64 / 10.
+            )
+        } else {
+            format!(
+                "MSR 0x1AD · 八核同时活跃时的当前倍率为 {eight}×，频率上限约为 {:.1} GHz",
+                eight as f64 / 10.
+            )
+        };
+        if self.ratios[0].field.get_sensitive() {
+            self.ratio_access.set_label(&text);
+        }
+    }
+
+    fn adjust_ratio(&self, index: usize, value: i32) {
+        // Reversing a slider drag also reverses any linked changes.
+        let (_, origin) = self
+            .ratio_origin
+            .get()
+            .filter(|(i, _)| *i == index)
+            .unwrap_or_else(|| {
+                (
+                    index,
+                    std::array::from_fn(|i| self.ratios[i].field.value_as_int()),
+                )
+            });
+        let mut values = origin;
+        for ratio in &mut values[..index] {
+            *ratio = (*ratio).max(value);
+        }
+        values[index] = value;
+        for ratio in &mut values[index + 1..] {
+            *ratio = (*ratio).min(value);
+        }
+        self.set_ratios(values);
+        self.ratio_origin.set(Some((index, origin)));
+    }
+
     fn set_ratios(&self, values: [i32; 8]) {
         if !self.ratios.iter().zip(values).all(|(tile, value)| {
-            tile.field.is_sensitive() && f64::from(value) <= tile.field.adjustment().upper()
+            tile.field.get_sensitive() && f64::from(value) <= tile.field.adjustment().upper()
         }) {
             return;
         }
+        self.ratio_origin.set(None);
         self.loading.set(true);
         for (tile, value) in self.ratios.iter().zip(values) {
             tile.field.set_value(f64::from(value));
@@ -805,7 +898,7 @@ impl Controls {
     }
 
     fn update_estimates(&self) {
-        let available = self.ratios[0].field.is_visible();
+        let available = self.ratios[0].field.get_visible();
         let invalid = available
             && self
                 .ratios
@@ -825,8 +918,8 @@ impl Controls {
             tr("活跃核心数量增加时，倍率必须保持不变或降低。",
                 "As more cores become active, ratios must stay the same or decrease.")
         } else if available {
-            tr("倍率每增加 1，频率上限约提高 100 MHz。实际频率还受负载、温度和功耗限制。",
-                "Each step raises the frequency limit by about 100 MHz. Actual speeds depend on load, temperature and power.")
+            tr("每档约为 100 MHz。编辑时会联动调整相邻倍率，确保活跃核心数增加时倍率不会升高。应用前可核对每一项变化。",
+                "Each step is about 100 MHz. Adjacent ratios adjust as needed so that ratios never rise with the active core count. Review each change before applying.")
         } else {
             tr("连接硬件后可读取和调整倍率。", "Connect to the hardware service to adjust ratios.")
         });
@@ -978,6 +1071,7 @@ impl Controls {
             }
         }
 
+        self.ratio_origin.set(None);
         let caps = ratio_values(data.get("ratio_limits"), STOCK, [50; 8]).unwrap_or([46; 8]);
         let ratios = ratio_values(data.get("ratios"), [8; 8], caps);
         let enabled = ratios.is_some() && !locked("ratios");
@@ -1013,6 +1107,9 @@ impl Controls {
                 "CPU turbo ratios are programmable.",
             )
         });
+        if let Some(live) = ratios {
+            self.show_live_ratios(live);
+        }
         self.update_estimates();
         if let Some(raw) = data.get("ratios").filter(|_| ratios.is_none()) {
             let readings = raw
@@ -1319,8 +1416,44 @@ mod tests {
             assert_eq!(c.ratios[0].field.adjustment().upper(), 50.0);
             c.stock.emit_clicked();
             assert_eq!(page.changes()["ratios"], json!(STOCK));
+            c.ratios[7].field.set_value(43.);
+            let target = json!([46, 46, 45, 45, 45, 44, 43, 43]);
+            assert_eq!(page.changes()["ratios"], target);
+            c.ratios[7].field.set_value(44.);
+            assert_eq!(
+                page.changes()["ratios"],
+                json!([46, 46, 45, 45, 45, 44, 44, 44])
+            );
             c.ratios[7].field.set_value(48.);
-            assert!(c.ratio_hint.has_css_class("warning"));
+            assert_eq!(
+                page.changes()["ratios"],
+                json!([46, 46, 46, 46, 46, 46, 46, 46])
+            );
+            assert!(hardware::validate(&page.changes()).is_ok());
+            c.ratios[7].field.set_value(43.);
+            assert_eq!(page.changes()["ratios"], target);
+            let mut changed = data.clone();
+            changed.insert("ratios".into(), json!(STOCK));
+            page.frequency_root.set_sensitive(false);
+            page.frequency_root.set_visible(false);
+            page.load_after_profile_change(&changed);
+            assert_eq!(page.changes()["ratios"], target);
+            assert!(c.ratio_access.text().contains("42×"));
+            assert!(page.sync_ratios(&target));
+            assert!(page.changes().is_empty());
+            assert!(c.ratio_access.text().contains("43×"));
+            assert!(!page.sync_ratios(&target));
+            assert!(page.sync_ratios(&json!(STOCK)));
+            assert!(page.changes().is_empty());
+            assert_eq!(c.ratios[7].field.value_as_int(), 42);
+            assert!(!page.sync_ratios(&json!([1, 2, 3])));
+            page.frequency_root.set_sensitive(true);
+            page.frequency_root.set_visible(true);
+            c.ratios[4].field.set_value(40.);
+            assert_eq!(
+                page.changes()["ratios"],
+                json!([46, 46, 45, 45, 40, 40, 40, 40])
+            );
             page.load(data);
             c.numbers["epp_value"].field.set_value(101.);
             assert_eq!(json!(page.changes()), json!({"epp_value": 101}));

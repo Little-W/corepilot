@@ -37,7 +37,7 @@ const DUTIES: &[f64] = &[50.0, 62.5, 75.0, 87.5, 100.0];
 const POWER_CTL: u64 = 0x1FC;
 const CLOCK_MOD: u64 = 0x19A;
 const HWP_REQUEST: u64 = 0x774;
-const RATIO_MSR: u64 = 0x1AD;
+pub(crate) const RATIO_MSR: u64 = 0x1AD;
 const TEMP_MSR: u64 = 0x1A2;
 const OC_MSR: u64 = 0x150;
 const UNITS_MSR: u64 = 0x606;
@@ -687,6 +687,11 @@ fn check_ratios(values: &[u8], limits: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// One byte per active-core count, starting with one active core.
+pub fn turbo_ratios() -> Result<[u8; 8], String> {
+    rd(RATIO_MSR).map(u64::to_le_bytes)
+}
+
 pub fn read_settings() -> Map<String, Value> {
     let _g = lock().lock().unwrap();
     let mut warnings: Vec<Value> = Vec::new();
@@ -700,9 +705,8 @@ pub fn read_settings() -> Map<String, Value> {
         return result;
     }
 
-    match rd(RATIO_MSR) {
-        Ok(raw) => {
-            let ratios: Vec<u8> = raw.to_le_bytes().to_vec();
+    match turbo_ratios() {
+        Ok(ratios) => {
             result.insert("ratios".into(), Value::Array(ratios.iter().map(|&x| Value::from(x)).collect()));
             match ratio_limits() {
                 Ok(limits) => {
