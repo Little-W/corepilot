@@ -260,8 +260,8 @@ pub fn open(parent: &gtk::Button) {
     body.append(&header);
     let hint = make_label(
         tr(
-            "只读解析。可打开 IFRExtractor 详细文本、Setup 模块、HII 表单包或支持的 BIOS 镜像。",
-            "Read only. Open IFRExtractor verbose text, a Setup module, HII packages or a supported BIOS image.",
+            "可打开 IFRExtractor 详细文本、原始 IFR 表单集、Setup 模块、HII 包或支持的 BIOS 镜像。",
+            "Open an IFRExtractor verbose dump, a raw IFR form set, a Setup module, HII packages or a supported BIOS image.",
         ),
         &["caption", "dim-label"],
     );

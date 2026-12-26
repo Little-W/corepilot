@@ -146,11 +146,7 @@ impl FirmwarePage {
 
         let memory = memory::Memory::new(&win, notify.clone());
         body.append(&memory.group);
-        let timing = group(
-            &body,
-            tr("Dell 内存设置（只读）", "Dell memory settings (read-only)"),
-            None,
-        );
+        let timing = group(&body, tr("Dell 内存设置", "Dell memory settings"), None);
         let readings = labels::MEMORY_FIELDS
             .iter()
             .map(|&key| {

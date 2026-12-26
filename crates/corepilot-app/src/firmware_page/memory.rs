@@ -182,8 +182,9 @@ impl Memory {
         };
         self.group.set_visible(true);
         let mut text = tr(
-            "当前内存配置只读。草稿仅用于导出 RU 指引，需在 RU.EFI 中手动修改设置。",
-            "Memory settings are read-only. Export a guide from your draft and make changes manually in RU.EFI.").to_owned();
+            "以下数值来自 BIOS 的 SaSetup 变量。保存草稿后，可导出字节偏移、原值和目标值，在 RU.EFI 中核对并修改。",
+            "These values come from the SaSetup variable. Save a draft to export byte offsets, original values and targets for use in RU.EFI.",
+        ).to_owned();
         if let Some(msg) = s.rate_difference() {
             text.push('\n');
             text.push_str(&msg);

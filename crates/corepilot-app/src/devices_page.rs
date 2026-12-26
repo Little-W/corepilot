@@ -179,8 +179,8 @@ impl DevicesPage {
         let jump = adw::ActionRow::builder()
             .title(tr("查看 BIOS 寄存器解析", "Inspect BIOS Registers"))
             .subtitle(tr(
-                "只读查看 CFG Lock、OC Lock、RAPL、PCI、MCHBAR、SPI 写保护和 UEFI Setup 变量",
-                "Read CFG Lock, OC Lock, RAPL, PCI, MCHBAR, SPI write protection, and UEFI Setup variables",
+                "查看 CFG Lock、OC Lock、RAPL、PCI、MCHBAR、SPI 写保护和 UEFI Setup 变量",
+                "Inspect CFG Lock, OC Lock, RAPL, PCI, MCHBAR, SPI write protection and UEFI Setup variables",
             ))
             .activatable(true)
             .build();
