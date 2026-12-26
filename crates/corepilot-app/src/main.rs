@@ -29,7 +29,7 @@ use controls_page::ControlsPages;
 use corepilot_client::bridge::{Bridge, BridgeEvent};
 use corepilot_client::config::{default_profiles, default_settings_path, load_config, save_config};
 use corepilot_client::i18n::{configure as configure_i18n, language, profile_name, tr};
-use corepilot_client::recorder::Recorder;
+use corepilot_client::recorder::{Recorder, RecordingCompletion};
 use corepilot_protocol::{expected, field_name_zh, mode_diff, mode_patch, snapshot};
 use dashboard_page::DashboardPage;
 use dell_page::DellPages;
@@ -46,7 +46,7 @@ use plasma::PlasmaHost;
 use prefs_page::PrefsPage;
 use serde_json::{Map, Value, json};
 use shell::{Shell, ShellCallbacks};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::env;
 use std::rc::Rc;
@@ -68,6 +68,7 @@ struct AppState {
     latest_devices: Map<String, Value>,
     latest_report: Map<String, Value>,
     recorder: Option<Recorder>,
+    recording_completion: Option<(RecordingCompletion, bool)>,
     working: bool,
     pending: bool,
     temporary_fans: bool,
@@ -211,6 +212,7 @@ fn forward_to_desktop(command: &str) -> bool {
 }
 
 fn main() {
+    host::prefer_integrated_graphics();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     select_runtime();
     let inherited = Rc::new(RefCell::new(Bridge::inherited_power_connection()));
@@ -425,6 +427,7 @@ fn main() {
                 latest_devices: Map::new(),
                 latest_report: Map::new(),
                 recorder: None,
+                recording_completion: None,
                 working: false,
                 pending: false,
                 temporary_fans: false,
@@ -450,6 +453,7 @@ fn main() {
             let dell_slot: Rc<RefCell<Option<DellPages>>> = Rc::new(RefCell::new(None));
             let gpu_slot: Rc<RefCell<Option<GpuPage>>> = Rc::new(RefCell::new(None));
             let modes_slot: Rc<RefCell<Option<ModesPages>>> = Rc::new(RefCell::new(None));
+            let control_edits = Rc::new(Cell::new(false));
 
             let sync_now: Rc<dyn Fn()> = {
                 let st_s = state.clone();
@@ -457,6 +461,7 @@ fn main() {
                 let ct_s = controls_slot.clone();
                 let dl_s = dell_slot.clone();
                 let gp_s = gpu_slot.clone();
+                let edits = control_edits.clone();
                 Rc::new(move || {
                     if let Some(ref sh) = *sh_s.borrow() {
                         let has_edits = match (
@@ -467,6 +472,7 @@ fn main() {
                             (Some(c), Some(d), Some(g)) => has_control_changes(c, d, g),
                             _ => false,
                         };
+                        edits.set(has_edits);
                         sync_shell_status(&st_s, sh, has_edits);
                     }
                 })
@@ -602,6 +608,7 @@ fn main() {
                             || st.quick_editing
                             || st.bench_running
                             || st.recorder.is_some()
+                            || st.recording_completion.is_some()
                             || libadwaita::prelude::AdwApplicationWindowExt::visible_dialog(
                                 &sh.win,
                             )
@@ -1317,6 +1324,7 @@ fn main() {
             let fw_t = firmware_page.clone();
             let modes_t = modes_pages.clone();
             let tray_t = main_tray.clone();
+            let control_edits_tick = control_edits.clone();
 
             let app_tick = app_ref.clone();
             let tray_pair = tray_slot_c.clone();
@@ -1580,6 +1588,7 @@ fn main() {
                                     modes_t.refresh(&active);
                                     let has_edits =
                                         has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                                    control_edits_tick.set(has_edits);
                                     sync_shell_status(&st_tick, &sh_tick, has_edits);
                                 }
                                 "sample" | "" => {
@@ -1594,6 +1603,8 @@ fn main() {
                                             if sh_tick.current() == "bios_regs" {
                                                 st.bridge.request_bios_registers();
                                             }
+                                            drop(st);
+                                            control_edits_tick.set(has_control_changes(&ctrl_t, &dell_t, &gpu_t));
                                         }
                                         let mut timed = s_obj.clone();
                                         if let Ok(now) = glib::DateTime::now_local() {
@@ -1635,7 +1646,9 @@ fn main() {
                                             if let Some(ref mut rec) = st.recorder
                                                 && let Err(e) = rec.write(s_obj, Some(&d))
                                             {
-                                                st.recorder = None;
+                                                if let Some(rec) = st.recorder.take() {
+                                                    st.recording_completion = Some((rec.finish(), true));
+                                                }
                                                 recording_icon(&sh_tick, false);
                                                 sh_tick.toast(&e);
                                             }
@@ -1664,9 +1677,6 @@ fn main() {
                                             modes_t.alerting(),
                                         );
                                     }
-                                    let has_edits =
-                                        has_control_changes(&ctrl_t, &dell_t, &gpu_t);
-                                    sync_shell_status(&st_tick, &sh_tick, has_edits);
                                 }
                                 "take_power" => {
                                     if let Some(err) = msg.get("error").and_then(Value::as_str) {
@@ -1674,6 +1684,7 @@ fn main() {
                                     }
                                     let has_edits =
                                         has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                                    control_edits_tick.set(has_edits);
                                     sync_shell_status(&st_tick, &sh_tick, has_edits);
                                 }
                                 _ => {}
@@ -1686,11 +1697,29 @@ fn main() {
                 let now = Instant::now();
                 {
                     let mut st = st_tick.borrow_mut();
+                    if let Some(error) = st.recorder.as_ref().and_then(Recorder::error) {
+                        if let Some(rec) = st.recorder.take() {
+                            st.recording_completion = Some((rec.finish(), true));
+                        }
+                        recording_icon(&sh_tick, false);
+                        sh_tick.toast(&error);
+                    }
+                    if let Some((completion, failed)) = st.recording_completion.as_mut()
+                        && let Some(result) = completion.poll()
+                    {
+                        match result {
+                            Ok(()) if !*failed => sh_tick.toast(tr("已停止记录。", "Recording stopped.")),
+                            Err(error) => sh_tick.toast(&error),
+                            _ => {}
+                        }
+                        st.recording_completion = None;
+                    }
+                }
+                {
+                    let mut st = st_tick.borrow_mut();
                     st.bench_running = bench_t.is_running();
                     st.gpu_busy = gpu_t.busy();
-                    st.edited = fw_t.has_edits()
-                        || gpu_t.has_edits()
-                        || has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                    st.edited = fw_t.has_edits() || gpu_t.has_edits() || control_edits_tick.get();
                     if now >= st.next_sample {
                         let period_ms = st
                             .config
@@ -1800,8 +1829,9 @@ fn main() {
                 if now >= next_sync {
                     next_sync = now + Duration::from_millis(500);
                     st_tick.borrow_mut().paused = *pref_t.paused.borrow();
-                    let edited = has_control_changes(&ctrl_t, &dell_t, &gpu_t);
-                    sync_shell_status(&st_tick, &sh_tick, edited);
+                    let control_edits = has_control_changes(&ctrl_t, &dell_t, &gpu_t);
+                    control_edits_tick.set(control_edits);
+                    sync_shell_status(&st_tick, &sh_tick, control_edits);
                     if !st_tick.borrow().settings.is_empty()
                         && let Some(cmd) = startup_command.take()
                     {
@@ -2032,12 +2062,15 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         .and_then(Value::as_str)
         .unwrap_or(tr("正在连接硬件服务", "Connecting to the hardware service"));
     let config = st.config.borrow();
-    let saved = config
-        .get("profiles")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(default_profiles);
-    let cur_prof = selection(&st, &saved);
+    let defaults;
+    let saved = match config.get("profiles").and_then(Value::as_object) {
+        Some(profiles) => profiles,
+        None => {
+            defaults = default_profiles();
+            &defaults
+        }
+    };
+    let cur_prof = selection(&st, saved);
     let title = if !ready || st.settings.is_empty() {
         tr("正在读取方案…", "Reading profiles…").into()
     } else if cur_prof.is_empty() {
@@ -2179,7 +2212,7 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         .set_sensitive(!st.working && st.deadline.is_some_and(|time| time > Instant::now()));
 
     shell.update_profiles(
-        &saved,
+        saved,
         cur_prof,
         &title,
         available,
@@ -2487,9 +2520,15 @@ fn recording_icon(sh: &Shell, running: bool) {
 }
 
 fn record(state: &Rc<RefCell<AppState>>, sh: &Shell) {
-    if state.borrow_mut().recorder.take().is_some() {
+    let current = state.borrow_mut().recorder.take();
+    if let Some(rec) = current {
+        state.borrow_mut().recording_completion = Some((rec.finish(), false));
         recording_icon(sh, false);
-        sh.toast(tr("已停止记录。", "Recording stopped."));
+        sh.toast(tr("正在保存记录…", "Saving recording…"));
+        return;
+    }
+    if state.borrow().recording_completion.is_some() {
+        sh.toast(tr("正在保存记录…", "Saving recording…"));
         return;
     }
     sh.win.present();
@@ -2515,16 +2554,18 @@ fn record(state: &Rc<RefCell<AppState>>, sh: &Shell) {
             return;
         };
         let mut st = st.borrow_mut();
-        if st.recorder.is_some() {
+        if st.recorder.is_some() || st.recording_completion.is_some() {
             return;
         }
         let first = &st.latest_sample;
         let devices = Some(&st.latest_devices);
-        match Recorder::new(&path, first, devices).and_then(|mut rec| {
-            rec.write(first, devices)?;
-            Ok(rec)
-        }) {
-            Ok(rec) => {
+        match Recorder::new(&path, first, devices) {
+            Ok(mut rec) => {
+                if let Err(error) = rec.write(first, devices) {
+                    st.recording_completion = Some((rec.finish(), true));
+                    shell.toast(&error);
+                    return;
+                }
                 st.recorder = Some(rec);
                 recording_icon(&shell, true);
                 shell.toast(tr("正在记录传感器数据。", "Recording sensor readings."));

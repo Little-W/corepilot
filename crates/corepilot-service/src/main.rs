@@ -334,8 +334,7 @@ async fn handle_client(
                         let svc_clone = svc.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let mut s = svc_clone.blocking_lock();
-                            let mut dummy = Telemetry::new();
-                            s.request(client_id, &msg, &mut dummy)
+                            s.request(client_id, &msg)
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
@@ -710,4 +709,52 @@ fn main() {
         }
     }
     let _ = json!(null);
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[test]
+    fn independent_clients_can_sample_and_disconnect() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let uid = unsafe { libc::geteuid() };
+            let power = Arc::new(PowerOwner::default());
+            let state = std::env::temp_dir().join(format!("corepilot-client-test-{}", std::process::id()));
+            let svc = Arc::new(Mutex::new(Service::new(uid, &state, None, power.clone())));
+            let clients: ClientMap = Arc::new(Mutex::new(HashMap::new()));
+            let mut tasks = Vec::new();
+            for id in [1, 2] {
+                let (server, client) = UnixStream::pair().unwrap();
+                let (s, c, p) = (svc.clone(), clients.clone(), power.clone());
+                tasks.push(tokio::spawn(handle_client(server, id, s, c, p)));
+                tasks.push(tokio::spawn(async move {
+                    let (input, mut output) = client.into_split();
+                    let mut reader = BufReader::new(input);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "hello");
+                    for operation in std::iter::repeat_n("watch_profiles", 32).chain(["sample", "sample"]) {
+                        output.write_all(format!("{{\"op\":\"{operation}\"}}\n").as_bytes()).await.unwrap();
+                        line.clear();
+                        reader.read_line(&mut line).await.unwrap();
+                        let reply: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(reply["op"], operation);
+                        assert!(reply.get("error").is_none(), "{reply}");
+                        if operation == "sample" {
+                            assert!(reply["sample"].is_object());
+                        }
+                    }
+                }));
+            }
+            for task in tasks { task.await.unwrap(); }
+            assert!(clients.lock().await.is_empty());
+            assert!(svc.lock().await.clients.is_empty());
+        });
+    }
 }

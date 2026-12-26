@@ -4,7 +4,7 @@
 use crate::shell::{APPS, SERVICES};
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use libadwaita as adw;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 const FREQUENCY: f64 = 35.0;
 const MAX_FRAME_US: i64 = 25_000;
@@ -278,11 +278,19 @@ struct Gesture {
     motion: Motion,
 }
 
+struct NativeScroll {
+    adjustment: glib::WeakRef<gtk::Adjustment>,
+    last_value: f64,
+    unchanged: u8,
+}
+
 struct Driver {
     window: glib::WeakRef<gtk::Window>,
     stack: glib::WeakRef<adw::ViewStack>,
     gesture: RefCell<Option<Gesture>>,
     tick: RefCell<Option<gtk::TickCallbackId>>,
+    native: RefCell<Option<NativeScroll>>,
+    native_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl Driver {
@@ -292,10 +300,72 @@ impl Driver {
         };
         let visible = win.is_mapped()
             && matches!(stack.visible_child_name().as_deref(), Some(APPS | SERVICES));
-        let defer = !visible || self.tick.borrow().is_some();
+        let defer = !visible || self.tick.borrow().is_some() || self.native.borrow().is_some();
         if win.property::<bool>("wheel-scrolling") != defer {
             win.set_property("wheel-scrolling", defer);
         }
+    }
+
+    fn cancel_native(&self) {
+        self.native.take();
+        if let Some(id) = self.native_timer.take() {
+            id.remove();
+        }
+        self.sync_tables();
+    }
+
+    fn begin_native(self: &Rc<Self>, adjustment: &gtk::Adjustment) {
+        let Some(stack) = self.stack.upgrade() else {
+            return;
+        };
+        if !matches!(stack.visible_child_name().as_deref(), Some(APPS | SERVICES)) {
+            return;
+        }
+        if let Some(native) = self.native.borrow_mut().as_mut()
+            && native.adjustment.upgrade().as_ref() == Some(adjustment)
+        {
+            native.unchanged = 0;
+            return;
+        }
+        self.cancel_native();
+        self.native.replace(Some(NativeScroll {
+            adjustment: adjustment.downgrade(),
+            last_value: adjustment.value(),
+            unchanged: 0,
+        }));
+        self.sync_tables();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(80), move || {
+            let Some(driver) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let continuing = {
+                let mut state = driver.native.borrow_mut();
+                if let Some(native) = state.as_mut()
+                    && let Some(adjustment) = native.adjustment.upgrade()
+                {
+                    let value = adjustment.value();
+                    if value == native.last_value {
+                        native.unchanged += 1;
+                    } else {
+                        native.last_value = value;
+                        native.unchanged = 0;
+                    }
+                    native.unchanged < 3
+                } else {
+                    false
+                }
+            };
+            if continuing {
+                glib::ControlFlow::Continue
+            } else {
+                driver.native.take();
+                driver.native_timer.take();
+                driver.sync_tables();
+                glib::ControlFlow::Break
+            }
+        });
+        self.native_timer.replace(Some(id));
     }
 
     fn cancel(&self) {
@@ -396,10 +466,19 @@ impl Driver {
             return glib::Propagation::Proceed;
         }
         let horizontal = dx != 0.0;
-        if (horizontal && dy != 0.0)
-            || c.current_event_state()
-                .intersects(gtk::accelerator_get_default_mod_mask())
+        if c.current_event_state()
+            .intersects(gtk::accelerator_get_default_mod_mask())
         {
+            self.cancel();
+            return glib::Propagation::Proceed;
+        }
+        if horizontal && dy != 0.0 {
+            if c.unit() != gdk::ScrollUnit::Wheel
+                && let Some((_, adj)) =
+                    pointer_widget(c).and_then(|widget| find_area(widget, false, dy))
+            {
+                self.begin_native(&adj);
+            }
             self.cancel();
             return glib::Propagation::Proceed;
         }
@@ -413,13 +492,22 @@ impl Driver {
         let route =
             Viewport::read(&adj).route(delta, c.unit(), area.settings().is_gtk_enable_animations());
         match route {
-            Route::Animate if self.start(&area, &adj, delta) => glib::Propagation::Stop,
+            Route::Animate if self.start(&area, &adj, delta) => {
+                self.cancel_native();
+                glib::Propagation::Stop
+            }
             Route::Edge(edge) => {
+                self.cancel_native();
                 self.cancel();
                 adj.set_value(edge);
                 glib::Propagation::Stop
             }
             _ => {
+                if c.unit() != gdk::ScrollUnit::Wheel {
+                    self.begin_native(&adj);
+                } else {
+                    self.cancel_native();
+                }
                 self.cancel();
                 glib::Propagation::Proceed
             }
@@ -449,6 +537,8 @@ fn attach(win: &gtk::Window) -> Rc<Driver> {
         stack: glib::WeakRef::new(),
         gesture: RefCell::default(),
         tick: RefCell::default(),
+        native: RefCell::default(),
+        native_timer: RefCell::default(),
     });
     let controller = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
     controller.set_propagation_limit(gtk::PropagationLimit::None);
@@ -469,6 +559,7 @@ fn attach(win: &gtk::Window) -> Rc<Driver> {
     win.add_controller(press);
     let d = driver.clone();
     win.connect_unmap(move |_| {
+        d.cancel_native();
         d.cancel();
         d.sync_tables();
     });
@@ -498,6 +589,51 @@ mod tests {
             view.value = value;
         }
         panic!("motion still active after 545 ms")
+    }
+
+    #[test]
+    fn native_scrolling_waits_for_inertia_to_settle() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let stack = adw::ViewStack::new();
+            stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(APPS));
+            stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("other"));
+            stack.set_visible_child_name(APPS);
+            let driver = Rc::new(Driver {
+                window: glib::WeakRef::new(),
+                stack: stack.downgrade(),
+                gesture: RefCell::default(),
+                tick: RefCell::default(),
+                native: RefCell::default(),
+                native_timer: RefCell::default(),
+            });
+            let adjustment = gtk::Adjustment::new(0.0, 0.0, 1000.0, 1.0, 10.0, 100.0);
+            let run_for = |ms| {
+                let end = std::time::Instant::now() + Duration::from_millis(ms);
+                let context = glib::MainContext::default();
+                while std::time::Instant::now() < end {
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            driver.begin_native(&adjustment);
+            assert!(driver.native.borrow().is_some());
+            run_for(180);
+            adjustment.set_value(30.0);
+            run_for(180);
+            assert!(driver.native.borrow().is_some());
+            run_for(300);
+            assert!(driver.native.borrow().is_none());
+            assert!(driver.native_timer.borrow().is_none());
+            stack.set_visible_child_name("other");
+            driver.begin_native(&adjustment);
+            assert!(driver.native.borrow().is_none());
+        });
     }
 
     #[test]

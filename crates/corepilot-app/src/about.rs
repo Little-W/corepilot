@@ -2,6 +2,7 @@
 //! About CorePilot dialog and User Guide dialog.
 
 use crate::host::{APP_ID, VERSION, data_file};
+use crate::shell::present_sheet;
 use corepilot_client::i18n::tr;
 use gtk4::prelude::*;
 use gtk4::{self as gtk, glib};
@@ -10,12 +11,43 @@ use libadwaita::prelude::*;
 use std::env;
 use std::fs;
 
+const PREPARED_ABOUT: &str = "corepilot-prepared-about-dialog";
+
+pub fn prepare_about(win: &adw::ApplicationWindow) {
+    let win = win.downgrade();
+    glib::idle_add_local_once(move || {
+        let Some(win) = win.upgrade() else { return };
+        if win.visible_dialog().is_some() {
+            return;
+        }
+        // This key is private to this module and only stores an AboutDialog.
+        unsafe {
+            if win.data::<adw::AboutDialog>(PREPARED_ABOUT).is_none() {
+                win.set_data(PREPARED_ABOUT, build_about(&win));
+            }
+        }
+    });
+}
+
 pub fn show_about(win: &adw::ApplicationWindow) {
     if let Some(visible) = win.visible_dialog()
         && visible.is::<adw::AboutDialog>()
     {
         return;
     }
+    // Take a fresh instance so the next opening always starts on the main page.
+    let dlg = unsafe { win.steal_data::<adw::AboutDialog>(PREPARED_ABOUT) }
+        .unwrap_or_else(|| build_about(win));
+    let window = win.downgrade();
+    dlg.connect_closed(move |_| {
+        if let Some(window) = window.upgrade() {
+            prepare_about(&window);
+        }
+    });
+    dlg.present(Some(win));
+}
+
+fn build_about(win: &adw::ApplicationWindow) -> adw::AboutDialog {
     let display = gtk::prelude::WidgetExt::display(win);
     let backend = display.type_().name().to_string();
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
@@ -126,7 +158,7 @@ pub fn show_about(win: &adw::ApplicationWindow) {
         None,
     );
 
-    dlg.present(Some(win));
+    dlg
 }
 
 fn guide_lines(markdown: &str) -> impl Iterator<Item = (bool, String)> + '_ {
@@ -172,34 +204,54 @@ pub fn show_guide(win: &adw::ApplicationWindow, on_error: impl Fn(&str)) {
         .build();
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
-    let body = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(12)
-        .margin_bottom(24)
-        .margin_start(24)
-        .margin_end(24)
-        .build();
-    for (heading, display) in guide_lines(&text) {
-        let row = gtk::Label::builder()
-            .label(display)
-            .xalign(0.0)
-            .selectable(true)
-            .wrap(true)
-            .build();
-        if heading {
-            row.add_css_class("title-3");
-            row.set_margin_top(12);
-        }
-        body.append(&row);
-    }
     let sc = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&body)
+        .child(&guide_text_view(&text))
         .build();
     view.set_content(Some(&sc));
     dlg.set_child(Some(&view));
-    dlg.present(Some(win));
+    present_sheet(win, &dlg);
+}
+
+fn guide_text_view(text: &str) -> gtk::TextView {
+    let buffer = gtk::TextBuffer::builder().enable_undo(false).build();
+    // Match the Adwaita title-3 style for headings within the text buffer.
+    let heading = gtk::TextTag::builder()
+        .scale(1.36)
+        .weight(700)
+        .pixels_above_lines(12)
+        .build();
+    buffer.tag_table().add(&heading);
+    let mut end = buffer.end_iter();
+    for (index, (is_heading, line)) in guide_lines(text).enumerate() {
+        if index != 0 {
+            buffer.insert(&mut end, "\n");
+        }
+        if is_heading {
+            buffer.insert_with_tags(&mut end, &line, &[&heading]);
+        } else {
+            buffer.insert(&mut end, &line);
+        }
+    }
+    let view = gtk::TextView::builder()
+        .buffer(&buffer)
+        .editable(false)
+        .cursor_visible(false)
+        .wrap_mode(gtk::WrapMode::Word)
+        .css_classes(["inline"])
+        .left_margin(24)
+        .right_margin(24)
+        .top_margin(12)
+        .bottom_margin(13)
+        .pixels_below_lines(11)
+        .build();
+    let start = buffer.start_iter();
+    let mut first_end = start;
+    if view.settings().is_gtk_label_select_on_focus() {
+        first_end.forward_to_line_end();
+    }
+    buffer.select_range(&first_end, &start);
+    view
 }
 
 #[cfg(test)]

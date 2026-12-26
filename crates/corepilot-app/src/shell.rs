@@ -239,7 +239,7 @@ impl Shell {
         win.set_icon_name(Some("corepilot"));
 
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(BASE_CSS);
+        provider.load_from_string(&format!("{BASE_CSS}\n{DIALOG_CSS}"));
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
                 &display,
@@ -649,6 +649,7 @@ impl Shell {
         });
         shell.update_sidebar_layout();
         shell.go("dashboard");
+        crate::about::prepare_about(&win);
         Ok(shell)
     }
 
@@ -917,4 +918,32 @@ impl Shell {
         });
         dlg.present(Some(&self.win));
     }
+}
+
+const DIALOG_CSS: &str = r#"
+window.corepilot dialog.corepilot-sheet bottom-sheet > sheet {
+  box-shadow: 0 0 0 1px var(--border-color);
+}
+window.corepilot dialog.corepilot-sheet bottom-sheet {
+  background-color: alpha(var(--shade-color), 2);
+}
+window.corepilot dialog.corepilot-sheet bottom-sheet > dimming {
+  background: none;
+}
+window.corepilot dialog.corepilot-sheet bottom-sheet > sheet,
+window.corepilot dialog.corepilot-sheet bottom-sheet > sheet > outline {
+  transition: none;
+}
+window.corepilot dialog.corepilot-sheet.bottom-sheet:not(.narrow) bottom-sheet > sheet {
+  margin-bottom: 24px;
+  border-radius: 15px;
+}
+"#;
+
+pub(crate) fn present_sheet(win: &adw::ApplicationWindow, dialog: &impl IsA<adw::Dialog>) {
+    let dialog: &adw::Dialog = dialog.as_ref();
+    dialog.add_css_class("corepilot-sheet");
+    // The native slide keeps text and sheet geometry at a fixed scale.
+    dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet);
+    dialog.present(Some(win));
 }

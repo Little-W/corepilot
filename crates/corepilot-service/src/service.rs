@@ -380,7 +380,6 @@ impl Service {
         &mut self,
         client_id: u64,
         msg: &Map<String, Value>,
-        meter: &mut Telemetry,
     ) -> Result<Map<String, Value>, String> {
         if self.stopping {
             return Err("服务正在退出".into());
@@ -395,11 +394,6 @@ impl Service {
                 }
                 self.profile_watchers.insert(client_id);
                 return Ok(Map::new());
-            }
-            "sample" => {
-                let mut extra = Map::new();
-                extra.insert("sample".into(), meter.sample());
-                return Ok(self.power_reply(extra));
             }
             "inventory" => {
                 if msg.len() != 1 || !self.clients.contains(&client_id) {

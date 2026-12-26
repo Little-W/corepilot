@@ -3,9 +3,10 @@
 
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{self, Write};
+
+mod background;
+pub use background::{Recorder, RecordingCompletion};
 
 const LOG_FIELDS: &[&str] = &[
     "timestamp", "mhz", "load", "temp", "watts", "fan", "battery", "ac", "precise", "limits",
@@ -366,8 +367,7 @@ impl Group {
     }
 }
 
-fn normalize_devices(devices: Option<&Map<String, Value>>) -> Map<String, Value> {
-    let mut out = devices.cloned().unwrap_or_default();
+fn normalize_devices(mut out: Map<String, Value>) -> Map<String, Value> {
     if let Some(primary) = out.remove("battery").filter(|v| !v.is_null()) {
         if let Some(name) = primary.get("name").cloned() {
             out.insert("primary_battery_name".into(), name);
@@ -439,23 +439,21 @@ fn csv_escape(cell: &str) -> String {
     }
 }
 
-pub struct Recorder {
-    pub fieldnames: Vec<String>,
+struct CsvLayout {
+    fieldnames: Vec<String>,
     processors: Vec<Group>,
     peripherals: Vec<Group>,
     summary_cols: Vec<(String, String)>,
     cpu_cols: Vec<(String, String)>,
     device_cols: Vec<(String, String)>,
-    writer: BufWriter<File>,
 }
 
-impl Recorder {
-    pub fn new(
-        path: &Path,
+impl CsvLayout {
+    fn new(
         sample: &Map<String, Value>,
         devices: Option<&Map<String, Value>>,
-    ) -> Result<Self, String> {
-        let dev = normalize_devices(devices);
+    ) -> Self {
+        let dev = normalize_devices(devices.cloned().unwrap_or_default());
         fn arr<'a>(m: &'a Map<String, Value>, k: &str) -> &'a [Value] {
             m.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
         }
@@ -503,53 +501,52 @@ impl Recorder {
         }
         names.push("extra_json".into());
 
-        let file = File::create(path).map_err(|e| e.to_string())?;
-        let mut writer = BufWriter::new(file);
-        writer.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| e.to_string())?;
-        let header = names.iter().map(|s| csv_escape(s)).collect::<Vec<_>>().join(",");
-        writeln!(writer, "{header}").map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())?;
-
-        Ok(Self {
+        Self {
             fieldnames: names,
             processors,
             peripherals,
             summary_cols: sum_cols,
             cpu_cols,
             device_cols,
-            writer,
-        })
+        }
     }
 
-    pub fn write(
+    fn write_header(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(&[0xEF, 0xBB, 0xBF])?;
+        let header = self.fieldnames.iter().map(|s| csv_escape(s)).collect::<Vec<_>>().join(",");
+        writeln!(writer, "{header}")?;
+        writer.flush()
+    }
+
+    fn write(
         &mut self,
-        sample: &Map<String, Value>,
-        devices: Option<&Map<String, Value>>,
-    ) -> Result<(), String> {
+        writer: &mut impl Write,
+        mut telemetry: Map<String, Value>,
+        devices: Option<Map<String, Value>>,
+    ) -> io::Result<()> {
         let mut row: HashMap<String, Value> = HashMap::new();
         let mut extra = Map::new();
-        let mut telemetry = sample.clone();
-        let mut dev = normalize_devices(devices);
+        let mut dev = normalize_devices(devices.unwrap_or_default());
 
         for group in &mut self.processors {
-            let items = telemetry
-                .remove(group.kind)
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+            let items = match telemetry.remove(group.kind) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             group.put(&mut row, &mut extra, &items);
         }
         for group in &mut self.peripherals {
-            let items = dev
-                .remove(group.kind)
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+            let items = match dev.remove(group.kind) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             group.put(&mut row, &mut extra, &items);
         }
         put_record(&mut row, &mut extra, "", &telemetry, &self.summary_cols);
-        let cpu_obj = dev
-            .remove("cpu")
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+        let cpu_obj = match dev.remove("cpu") {
+            Some(Value::Object(cpu)) => cpu,
+            _ => Map::new(),
+        };
         put_record(&mut row, &mut extra, "cpu_", &cpu_obj, &self.cpu_cols);
         put_record(&mut row, &mut extra, "device_", &dev, &self.device_cols);
         if !extra.is_empty() {
@@ -562,8 +559,7 @@ impl Recorder {
             .map(|k| csv_escape(&format_cell(k, row.get(k))))
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(self.writer, "{line}").map_err(|e| e.to_string())?;
-        self.writer.flush().map_err(|e| e.to_string())?;
-        Ok(())
+        writeln!(writer, "{line}")?;
+        writer.flush()
     }
 }

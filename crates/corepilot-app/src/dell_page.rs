@@ -15,7 +15,7 @@ use corepilot_hw::dell::validate_rgb;
 use corepilot_protocol::{FAN_BOOSTS, FAN_DURATIONS, json_eq};
 use gtk4::{self as gtk, gdk, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
-use preview::{Fan, KeyboardPreview, rgb, rounded};
+use preview::{ColorStrip, Fan, KeyboardPreview, rgb};
 use serde_json::{Map, Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -130,9 +130,8 @@ impl RgbProgram {
 
 struct Swatch {
     button: gtk::Button,
-    disk: gtk::DrawingArea,
+    strip: ColorStrip,
     caption: gtk::Label,
-    color: Rc<Cell<[u8; 3]>>,
 }
 
 impl Swatch {
@@ -145,76 +144,50 @@ impl Swatch {
             .spacing(6)
             .halign(gtk::Align::Center)
             .build();
-        let disk = gtk::DrawingArea::builder()
-            .content_width(14)
-            .content_height(14)
-            .valign(gtk::Align::Center)
-            .build();
+        let strip = ColorStrip::new(14, 14);
+        strip.set_valign(gtk::Align::Center);
         let caption = gtk::Label::builder()
             .css_classes(["caption"])
             .ellipsize(pango::EllipsizeMode::End)
             .build();
-        let color = Rc::new(Cell::new([0_u8; 3]));
-        let paint = color.clone();
-        disk.set_draw_func(move |_, cr, w, h| {
-            let [r, g, b] = paint.get().map(|v| f64::from(v) / 255.);
-            cr.arc(
-                f64::from(w) / 2.,
-                f64::from(h) / 2.,
-                6.,
-                0.,
-                std::f64::consts::TAU,
-            );
-            cr.set_source_rgb(r, g, b);
-            let _ = cr.fill_preserve();
-            cr.set_source_rgba(0., 0., 0., 0.25);
-            cr.set_line_width(1.);
-            let _ = cr.stroke();
-        });
-        content.append(&disk);
+        content.append(&strip);
         content.append(&caption);
         button.set_child(Some(&content));
         Self {
             button,
-            disk,
+            strip,
             caption,
-            color,
         }
     }
 
-    fn set(&self, color: &str, caption: &str) {
-        if self.caption.text() != caption {
-            self.caption.set_label(caption);
+    fn set(&self, color: &str, title: &str) {
+        if self.caption.text() != color {
+            self.caption.set_label(color);
+            self.button
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{title} {color}"
+                ))]);
         }
-        let next = rgb(color);
-        if self.color.replace(next) != next {
-            self.disk.queue_draw();
-        }
+        self.strip.set_color(rgb(color));
     }
 }
 
 fn palette_button(title: &str, colors: [&str; 4]) -> gtk::Button {
-    let sample = gtk::DrawingArea::builder()
-        .content_height(10)
-        .content_width(28)
-        .valign(gtk::Align::Center)
-        .build();
-    let colors = colors.map(rgb);
-    sample.set_draw_func(move |_, cr, w, h| {
-        let (w, h) = (f64::from(w), f64::from(h));
-        rounded(cr, [0., 0., w, h], h / 2.);
-        cr.clip();
-        for (i, color) in colors.into_iter().enumerate() {
-            let [r, g, b] = color.map(|c| f64::from(c) / 255.);
-            cr.set_source_rgb(r, g, b);
-            cr.rectangle(i as f64 * w / 4., 0., w / 4., h);
-            let _ = cr.fill();
-        }
-    });
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let sample = ColorStrip::new(28, 10);
+    sample.set_halign(gtk::Align::Center);
+    sample.set_palette(colors.map(rgb));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
     content.append(&sample);
-    content.append(&gtk::Label::new(Some(title)));
+    content.append(
+        &gtk::Label::builder()
+            .label(title)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes(["caption"])
+            .build(),
+    );
     let button = button(title);
+    button.set_tooltip_text(Some(title));
+    button.update_property(&[gtk::accessible::Property::Label(title)]);
     button.set_child(Some(&content));
     button
 }
@@ -350,12 +323,13 @@ struct DellControls {
     backlight_row: adw::ActionRow,
     enable_backlight: gtk::Button,
     preview: KeyboardPreview,
-    zone_buttons: [Swatch; 4],
+    zone_settings: adw::PreferencesGroup,
     effect: Choice,
     duration: gtk::SpinButton,
     intensity: NumberRow,
     primary: Swatch,
     secondary: Swatch,
+    secondary_row: adw::ActionRow,
     copy_zone: gtk::Button,
     initialize: gtk::Button,
     resend: gtk::Button,
@@ -462,34 +436,28 @@ impl DellPages {
         backlight_notice.add(&backlight_row);
         editor.append(&backlight_notice);
         let program = RgbProgram::default();
-        let preview = KeyboardPreview::new(&program);
-        preview.watch_scroll(&lighting_root);
-        editor.append(&preview.area);
-        let zones = gtk::Box::builder().homogeneous(true).spacing(6).build();
-        let zone_buttons = ZONE_NAMES.map(|(zh, en)| {
-            let swatch = Swatch::new(tr(zh, en));
-            swatch.caption.set_justify(gtk::Justification::Center);
-            zones.append(&swatch.button);
-            swatch
-        });
-        editor.append(&zones);
+        let preview = KeyboardPreview::new();
+        editor.append(&preview.root);
         let initialize = button(tr("应用初始灯效…", "Set initial lighting…"));
         initialize.add_css_class("suggested-action");
         initialize.set_halign(gtk::Align::End);
         initialize.set_margin_top(2);
         editor.append(&initialize);
 
-        let settings = group(&editor, "", "");
-        let presets = adw::ActionRow::builder()
-            .title(tr("四区配色", "Color presets"))
-            .build();
+        let preset_group = group(&editor, tr("预设配色", "Color presets"), "");
+        let presets = gtk::Box::builder().homogeneous(true).spacing(6).build();
+        presets.update_property(&[gtk::accessible::Property::Label(tr(
+            "预设配色",
+            "Color presets",
+        ))]);
         let palette_buttons = PRESETS.map(|(zh, en, colors)| {
             let action = palette_button(tr(zh, en), colors);
-            presets.add_suffix(&action);
+            presets.append(&action);
             (action, colors)
         });
-        settings.add(&presets);
-        let effect = Choice::new(&settings, tr("当前灯区效果", "Zone effect"));
+        preset_group.add(&presets);
+        let zone_settings = group(&editor, "", "");
+        let effect = Choice::new(&zone_settings, tr("效果", "Effect"));
         effect.populate(
             EFFECTS
                 .iter()
@@ -501,24 +469,25 @@ impl DellPages {
         let secondary = Swatch::new(tr("渐变目标色", "Second color"));
         let copy_zone = button(tr("复制到四区", "Copy to all zones"));
         let colors = adw::ActionRow::builder()
-            .title(tr("灯区颜色", "Zone color"))
+            .title(tr("主色", "Main color"))
             .build();
         colors.add_suffix(&primary.button);
-        colors.add_suffix(&secondary.button);
-        colors.add_suffix(&copy_zone);
-        settings.add(&colors);
+        zone_settings.add(&colors);
+        let secondary_row = adw::ActionRow::builder()
+            .title(tr("渐变目标色", "Second color"))
+            .build();
+        secondary_row.add_suffix(&secondary.button);
+        zone_settings.add(&secondary_row);
         let duration_title = tr("单步时长 (ms)", "Step time (ms)");
         let duration_row = adw::ActionRow::builder().title(duration_title).build();
         let duration = spin(duration_title, 150., 10000., 0, 50.);
         duration_row.add_suffix(&duration);
-        settings.add(&duration_row);
-        let intensity = NumberRow::new(
-            &settings,
-            tr("四区灯效亮度 (%)", "Lighting brightness (%)"),
-            0.,
-            100.,
-            0,
-        );
+        zone_settings.add(&duration_row);
+        copy_zone.set_halign(gtk::Align::End);
+        editor.append(&copy_zone);
+        let settings = group(&editor, tr("全部灯区", "All zones"), "");
+        let intensity =
+            NumberRow::new(&settings, tr("灯效亮度 (%)", "Brightness (%)"), 0., 100., 0);
 
         let backlight = group(&lighting, tr("键盘背光", "Keyboard backlight"), "");
         let brightness = Choice::new(&backlight, tr("背光亮度", "Brightness"));
@@ -561,12 +530,13 @@ impl DellPages {
             backlight_row,
             enable_backlight,
             preview,
-            zone_buttons,
+            zone_settings,
             effect,
             duration,
             intensity,
             primary,
             secondary,
+            secondary_row,
             copy_zone,
             initialize,
             resend,
@@ -723,14 +693,6 @@ impl DellControls {
                 page.brightness.select(&json!(level));
             }
         });
-        for (index, swatch) in self.zone_buttons.iter().enumerate() {
-            let weak = Rc::downgrade(self);
-            swatch.button.connect_clicked(move |_| {
-                if let Some(page) = weak.upgrade() {
-                    page.show_zone(index);
-                }
-            });
-        }
         let weak = Rc::downgrade(self);
         self.preview.connect_zone_selected(move |index| {
             if let Some(page) = weak.upgrade() {
@@ -740,14 +702,26 @@ impl DellControls {
         let weak = Rc::downgrade(self);
         self.effect.row.connect_selected_notify(move |_| {
             if let Some(page) = weak.upgrade() {
-                page.edit_zone();
+                page.edit_effect();
             }
         });
         let weak = Rc::downgrade(self);
-        self.duration.connect_value_changed(move |_| {
-            if let Some(page) = weak.upgrade() {
-                page.edit_zone();
+        self.duration.connect_value_changed(move |field| {
+            let Some(page) = weak
+                .upgrade()
+                .filter(|p| !p.loading.get() && p.editor.is_sensitive())
+            else {
+                return;
+            };
+            let index = page.selected.get();
+            let duration = i64::from(field.value_as_int());
+            let mut program = page.program.borrow_mut();
+            if program.zones[index].duration == duration {
+                return;
             }
+            program.zones[index].duration = duration;
+            drop(program);
+            page.edited();
         });
         let weak = Rc::downgrade(self);
         self.intensity.field.connect_value_changed(move |field| {
@@ -760,7 +734,7 @@ impl DellControls {
             let next = field.value_as_int();
             if page.program.borrow().brightness != next {
                 page.program.borrow_mut().brightness = next;
-                page.preview.set_brightness(next);
+                page.preview.set_colors(&page.program.borrow());
                 page.edited();
             }
         });
@@ -1009,13 +983,13 @@ impl DellControls {
         self.resend.set_visible(self.known.get());
         self.rgb_card.set_description(Some(if self.known.get() {
             tr(
-                "点击按键选择灯区。修改后请应用设置。重新发送可恢复已记录的灯效。",
-                "Click a key to choose a zone. Apply changes or resend the saved effect.",
+                "修改后请应用设置。可重新发送已记录的灯效。",
+                "Apply your changes or resend the saved lighting.",
             )
         } else if initial {
             tr(
-                "点击按键选择灯区，首次设置请单独应用初始灯效。",
-                "Click a key to choose a zone, then confirm the initial effect.",
+                "首次使用请确认初始灯效。",
+                "Confirm the initial lighting to finish setup.",
             )
         } else {
             tr(
@@ -1097,7 +1071,7 @@ impl DellControls {
         self.paint();
     }
 
-    fn edit_zone(&self) {
+    fn edit_effect(&self) {
         if self.loading.get() || !self.editor.is_sensitive() {
             return;
         }
@@ -1108,9 +1082,10 @@ impl DellControls {
         {
             let mut program = self.program.borrow_mut();
             let zone = &mut program.zones[self.selected.get()];
+            if zone.effect == effect {
+                return;
+            }
             zone.effect = effect.into();
-            zone.duration = i64::from(self.duration.value_as_int());
-            program.brightness = self.intensity.field.value_as_int();
         }
         self.paint();
         (self.on_edited)();
@@ -1166,58 +1141,19 @@ impl DellControls {
         let program = self.program.borrow();
         let index = self.selected.get();
         self.preview.set_program(&program, index);
-        for (i, swatch) in self.zone_buttons.iter().enumerate() {
-            let zone = &program.zones[i];
-            let color = if zone.effect == "off" {
-                "#1D242E"
-            } else {
-                &zone.color
-            };
-            let name = tr(ZONE_NAMES[i].0, ZONE_NAMES[i].1);
-            let effect = effect_label(&zone.effect);
-            let caption = if is_english() {
-                format!("{name}\n{effect}")
-            } else {
-                format!("{name} · {effect}")
-            };
-            swatch.set(color, &caption);
-            swatch
-                .button
-                .set_tooltip_text(Some(&format!("{name} · {effect}")));
-            let selected = i == index;
-            swatch
-                .button
-                .update_state(&[gtk::accessible::State::Pressed(if selected {
-                    gtk::AccessibleTristate::True
-                } else {
-                    gtk::AccessibleTristate::False
-                })]);
-            if selected {
-                swatch.button.add_css_class("suggested-action");
-            } else {
-                swatch.button.remove_css_class("suggested-action");
-            }
+        let (zh, en) = ZONE_NAMES[index];
+        let title = tr(zh, en);
+        if self.zone_settings.title() != title {
+            self.zone_settings.set_title(title);
         }
         let zone = &program.zones[index];
-        self.primary.set(&zone.color, &zone.color);
-        self.primary
-            .button
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} {}",
-                tr("主色", "Main color"),
-                zone.color
-            ))]);
+        self.primary.set(&zone.color, tr("主色", "Main color"));
         self.primary
             .button
             .set_sensitive(!matches!(zone.effect.as_str(), "spectrum" | "off"));
-        self.secondary.set(&zone.color2, &zone.color2);
         self.secondary
-            .button
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} {}",
-                tr("渐变目标色", "Second color"),
-                zone.color2
-            ))]);
+            .set(&zone.color2, tr("渐变目标色", "Second color"));
+        self.secondary_row.set_visible(zone.effect == "morph");
         self.secondary.button.set_visible(zone.effect == "morph");
         self.duration
             .set_sensitive(!matches!(zone.effect.as_str(), "static" | "off"));
@@ -1305,15 +1241,22 @@ impl DellControls {
             "请先应用或撤销其他更改。",
             "Apply or undo your other changes first.",
         ));
-        self.initialize.set_tooltip_text(hint);
-        self.resend.set_tooltip_text(hint.or(Some(tr(
+        if self.initialize.tooltip_text().as_deref() != hint {
+            self.initialize.set_tooltip_text(hint);
+        }
+        let resend_hint = hint.or(Some(tr(
             "将已记录的四区灯效再次发送到键盘。",
             "Send the saved colors and effects to the keyboard again.",
-        ))));
+        )));
+        if self.resend.tooltip_text().as_deref() != resend_hint {
+            self.resend.set_tooltip_text(resend_hint);
+        }
         let dark = self.program.borrow().brightness == 0;
-        self.status
-            .set_css_classes(&["caption", if dark || off { "warning" } else { "accent" }]);
-        self.status.set_label(if dark {
+        let style = if dark || off { "warning" } else { "accent" };
+        if !self.status.has_css_class(style) {
+            self.status.set_css_classes(&["caption", style]);
+        }
+        let label = if dark {
             tr("灯效亮度为零", "Brightness is zero")
         } else if off {
             tr("仅预览", "Preview only")
@@ -1323,7 +1266,10 @@ impl DellControls {
             tr("待应用", "Pending")
         } else {
             tr("已记录", "Saved")
-        });
+        };
+        if self.status.text() != label {
+            self.status.set_label(label);
+        }
     }
 
     fn rgb_changed(&self) -> bool {
@@ -1392,6 +1338,334 @@ impl DellControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_presets_are_above_zone_settings() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            fn find_group(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesGroup> {
+                if let Ok(group) = widget.clone().downcast::<adw::PreferencesGroup>()
+                    && group.title() == title
+                {
+                    return Some(group);
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    if let Some(group) = find_group(&current, title) {
+                        return Some(group);
+                    }
+                    child = current.next_sibling();
+                }
+                None
+            }
+            for width in [340, 640, 940] {
+                let page = DellPages::new(|| {}, |_, _| {}, |_| {});
+                let data = json!({"dell_rgb_available": true, "dell_rgb_known": true,
+                    "dell_brightness": 1, "dell_brightness_max": 1,
+                    "dell_rgb": RgbProgram::default().to_value()});
+                page.load(data.as_object().unwrap());
+                let window = gtk::Window::builder()
+                    .child(&page.lighting_root)
+                    .default_width(width)
+                    .default_height(760)
+                    .build();
+                window.present();
+                let main = glib::MainLoop::new(None, false);
+                let quit = main.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                    quit.quit()
+                });
+                main.run();
+                let preset = find_group(
+                    page.lighting_root.upcast_ref(),
+                    tr("预设配色", "Color presets"),
+                )
+                .unwrap();
+                let zone = &page.controls.zone_settings;
+                assert_eq!(preset.parent(), zone.parent());
+                let position = preset.compute_bounds(&window).unwrap();
+                let below = zone.compute_bounds(&window).unwrap();
+                assert!(position.y() + position.height() <= below.y() + 1.);
+                assert!(
+                    position.x() >= 0. && position.x() + position.width() <= window.width() as f32
+                );
+                fn find_button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+                    if let Ok(button) = widget.clone().downcast::<gtk::Button>()
+                        && button.tooltip_text().as_deref() == Some(label)
+                    {
+                        return Some(button);
+                    }
+                    let mut child = widget.first_child();
+                    while let Some(current) = child {
+                        if let Some(button) = find_button(&current, label) {
+                            return Some(button);
+                        }
+                        child = current.next_sibling();
+                    }
+                    None
+                }
+                let (zh, en, colors) = PRESETS[1];
+                find_button(preset.upcast_ref(), tr(zh, en))
+                    .unwrap()
+                    .emit_clicked();
+                assert_eq!(
+                    page.controls
+                        .program
+                        .borrow()
+                        .zones
+                        .each_ref()
+                        .map(|zone| zone.color.as_str()),
+                    colors
+                );
+                if let Some(dir) = std::env::var_os("COREPILOT_PRESET_CAPTURE_DIR") {
+                    let adjustment = page.lighting_root.vadjustment();
+                    adjustment.set_value((adjustment.value() + position.y() as f64 - 80.).max(0.));
+                    let wait = glib::MainLoop::new(None, false);
+                    let quit = wait.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(100),
+                        move || quit.quit(),
+                    );
+                    wait.run();
+                    let snapshot = gtk::Snapshot::new();
+                    let bounds = gtk::graphene::Rect::new(
+                        0.,
+                        0.,
+                        window.width() as f32,
+                        window.height() as f32,
+                    );
+                    snapshot.append_color(&gdk::RGBA::WHITE, &bounds);
+                    window.snapshot_child(&page.lighting_root, &snapshot);
+                    window
+                        .renderer()
+                        .unwrap()
+                        .render_texture(&snapshot.to_node().unwrap(), Some(&bounds))
+                        .save_to_png(
+                            std::path::PathBuf::from(dir).join(format!("preset-{width}.png")),
+                        )
+                        .unwrap();
+                }
+                window.close();
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "local rendering performance measurement, requires a GTK display"]
+    fn measure_lighting_page_rendering() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            for width in [340, 640, 940] {
+                let page = DellPages::new(|| {}, |_, _| {}, |_| {});
+                let mut program = RgbProgram::default();
+                for (zone, effect) in program
+                    .zones
+                    .iter_mut()
+                    .zip(["static", "morph", "spectrum", "off"])
+                {
+                    zone.effect = effect.into();
+                }
+                let settings = json!({
+                    "dell_rgb_available": true, "dell_rgb_known": true,
+                    "dell_brightness": 1, "dell_brightness_max": 1,
+                    "dell_rgb": program.to_value()
+                });
+                page.load(settings.as_object().unwrap());
+                page.controls.show_zone(1);
+                let window = gtk::Window::builder()
+                    .child(&page.lighting_root)
+                    .default_width(width)
+                    .default_height(760)
+                    .build();
+                window.present();
+                let main = glib::MainLoop::new(None, false);
+                let quit = main.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(160), move || {
+                    quit.quit()
+                });
+                main.run();
+                assert_eq!(window.width(), width);
+                let renderer = window.renderer().unwrap();
+                let page_bounds =
+                    gtk::graphene::Rect::new(0., 0., width as f32, window.height() as f32);
+                let preview_bounds = page.controls.preview.root.compute_bounds(&window).unwrap();
+                let background = if adw::StyleManager::default().is_dark() {
+                    gdk::RGBA::BLACK
+                } else {
+                    gdk::RGBA::WHITE
+                };
+                let render = |scale: f32, bounds: gtk::graphene::Rect, capture: bool| {
+                    let snapshot = gtk::Snapshot::new();
+                    snapshot.scale(scale, scale);
+                    if capture {
+                        snapshot.append_color(&background, &page_bounds);
+                    }
+                    window.snapshot_child(&page.lighting_root, &snapshot);
+                    let target = gtk::graphene::Rect::new(
+                        bounds.x() * scale,
+                        bounds.y() * scale,
+                        bounds.width() * scale,
+                        bounds.height() * scale,
+                    );
+                    renderer.render_texture(&snapshot.to_node().unwrap(), Some(&target))
+                };
+                if let Some(dir) = std::env::var_os("COREPILOT_LIGHTING_CAPTURE_DIR") {
+                    render(1., page_bounds, true)
+                        .save_to_png(
+                            std::path::PathBuf::from(dir).join(format!("lighting-{width}.png")),
+                        )
+                        .unwrap();
+                }
+                for (scale, area, bounds) in [
+                    (1., "page", page_bounds),
+                    (2., "preview", preview_bounds),
+                    (2., "page", page_bounds),
+                ] {
+                    let mut times = Vec::new();
+                    for frame in 0..120 {
+                        let start = std::time::Instant::now();
+                        program.brightness = 30 + frame % 70;
+                        page.controls.preview.set_colors(&program);
+                        std::hint::black_box(render(scale, bounds, false));
+                        times.push(start.elapsed().as_secs_f64() * 1000.);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "{width}×{}, {scale}x {area}: {:.3} ms median, {:.3} ms p95",
+                        window.height(),
+                        times[60],
+                        times[113],
+                    );
+                }
+                let adjustment = page.lighting_root.vadjustment();
+                let distance = (adjustment.upper() - adjustment.page_size()).max(0.);
+                assert!(
+                    distance > 0.,
+                    "the screenshot viewport must allow scrolling"
+                );
+                let starts = Rc::new(Cell::new(None));
+                let durations = Rc::new(RefCell::new(Vec::new()));
+                let clock = window.frame_clock().unwrap();
+                let begin = starts.clone();
+                let before =
+                    clock.connect_before_paint(move |_| begin.set(Some(std::time::Instant::now())));
+                let recorded = durations.clone();
+                let presented = Rc::new(RefCell::new(Vec::new()));
+                let frames = presented.clone();
+                let after = clock.connect_after_paint(move |clock| {
+                    if let Some(timings) = clock.current_timings() {
+                        frames.borrow_mut().push(timings);
+                    }
+                    if let Some(start) = starts.take() {
+                        recorded
+                            .borrow_mut()
+                            .push(start.elapsed().as_secs_f64() * 1000.);
+                    }
+                });
+                let scroll = glib::MainLoop::new(None, false);
+                let complete = scroll.clone();
+                let frame = Cell::new(0);
+                let tick = window.add_tick_callback(move |_, _| {
+                    let index = frame.get();
+                    adjustment
+                        .set_value(distance * f64::from(24 - (index % 48 - 24i32).abs()) / 24.);
+                    frame.set(index + 1);
+                    if index == 48 {
+                        complete.quit();
+                    }
+                    glib::ControlFlow::Continue
+                });
+                let timeout = scroll.clone();
+                let timed_out = Rc::new(Cell::new(false));
+                let expired = timed_out.clone();
+                let timeout =
+                    glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                        expired.set(true);
+                        timeout.quit();
+                    });
+                scroll.run();
+                tick.remove();
+                clock.disconnect(before);
+                clock.disconnect(after);
+                let flush = glib::MainLoop::new(None, false);
+                let quit = flush.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                    quit.quit()
+                });
+                flush.run();
+                if !timed_out.get() {
+                    timeout.remove();
+                }
+                let mut times = durations.borrow_mut();
+                assert!(times.len() >= 32, "too few scroll frames");
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{width}px scroll, {} frames: {:.3} ms median, {:.3} ms p95 for GTK paint",
+                    times.len(),
+                    times[times.len() / 2],
+                    times[(times.len() * 95).div_ceil(100) - 1]
+                );
+                let mut stamps: Vec<i64> = presented
+                    .borrow()
+                    .iter()
+                    .filter(|t| t.is_complete())
+                    .map(|t| t.presentation_time())
+                    .filter(|&time| time > 0)
+                    .collect();
+                stamps.sort_unstable();
+                stamps.dedup();
+                if stamps.len() > 2 {
+                    let fps = (stamps.len() - 1) as f64 * 1_000_000.
+                        / (stamps.last().unwrap() - stamps[0]) as f64;
+                    let mut gaps: Vec<f64> = stamps
+                        .windows(2)
+                        .map(|pair| (pair[1] - pair[0]) as f64 / 1000.)
+                        .collect();
+                    gaps.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "{width}px presented {} frames: {:.2} FPS, {:.3} ms p95, {:.3} ms p99, {:.3} ms max",
+                        stamps.len(),
+                        fps,
+                        gaps[(gaps.len() * 95).div_ceil(100) - 1],
+                        gaps[(gaps.len() * 99).div_ceil(100) - 1],
+                        gaps[gaps.len() - 1]
+                    );
+                } else {
+                    eprintln!("{width}px presentation timestamps unavailable");
+                }
+                window.close();
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "local editor performance measurement, requires a GTK display"]
+    fn measure_keyboard_editor() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let page = DellPages::new(|| {}, |_, _| {}, |_| {});
+            let mut program = RgbProgram::default();
+            program.zones[0].effect = "morph".into();
+            let settings = json!({
+                "dell_rgb_available": true, "dell_rgb_known": true,
+                "dell_brightness": 1, "dell_brightness_max": 1,
+                "dell_rgb": program.to_value()
+            });
+            page.load(settings.as_object().unwrap());
+            let c = &page.controls;
+            let started = std::time::Instant::now();
+            for n in 0..4000 {
+                c.duration.set_value(f64::from(500 + n % 500));
+            }
+            println!(
+                "Duration edits: {:.1} µs/edit",
+                started.elapsed().as_secs_f64() * 1e6 / 4000.
+            );
+        });
+    }
 
     #[test]
     fn restoration_dell_controls() {

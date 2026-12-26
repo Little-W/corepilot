@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,9 +27,21 @@ pub enum BridgeEvent {
 }
 
 enum WorkerCmd {
-    Poll { peripherals: bool },
+    Poll,
     RefreshInventory,
     Stop,
+}
+
+const POLL_QUEUED: u8 = 1;
+const POLL_PERIPHERALS: u8 = 2;
+
+fn queue_poll(tx: &mpsc::Sender<WorkerCmd>, pending: &AtomicU8, peripherals: bool) {
+    let flags = POLL_QUEUED | if peripherals { POLL_PERIPHERALS } else { 0 };
+    if pending.fetch_or(flags, Ordering::AcqRel) & POLL_QUEUED == 0
+        && tx.send(WorkerCmd::Poll).is_err()
+    {
+        pending.store(0, Ordering::Release);
+    }
 }
 
 pub struct Bridge {
@@ -38,6 +50,7 @@ pub struct Bridge {
     sampling: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
+    pending_poll: Arc<AtomicU8>,
     out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     event_rx: mpsc::Receiver<BridgeEvent>,
     board: Arc<Mutex<Map<String, Value>>>,
@@ -78,6 +91,7 @@ impl Bridge {
         let stop = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let pending_poll = Arc::new(AtomicU8::new(0));
         let out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
         let board = Arc::new(Mutex::new(Map::new()));
         let latest = Arc::new(Mutex::new(Map::new()));
@@ -130,6 +144,7 @@ impl Bridge {
         let bg_board = board.clone();
         let bg_latest = latest.clone();
         let bg_report = report.clone();
+        let bg_pending_poll = pending_poll.clone();
 
         let bg_thread = thread::spawn(move || {
             let mut fallback = Telemetry::new();
@@ -154,7 +169,8 @@ impl Bridge {
                         *bg_report.lock().unwrap() = merged.clone();
                         let _ = bg_events.send(BridgeEvent::Devices { latest: devs, report: merged });
                     }
-                    WorkerCmd::Poll { peripherals } => {
+                    WorkerCmd::Poll => {
+                        let peripherals = bg_pending_poll.swap(0, Ordering::AcqRel) & POLL_PERIPHERALS != 0;
                         if peripherals {
                             let devs_val = periph.sample();
                             let devs = devs_val.as_object().cloned().unwrap_or_default();
@@ -189,6 +205,7 @@ impl Bridge {
             sampling,
             stop,
             cmd_tx,
+            pending_poll,
             out_tx,
             event_rx,
             board,
@@ -237,7 +254,7 @@ impl Bridge {
     pub fn poll(&self, peripherals: bool) {
         let ready = self.is_ready();
         if peripherals || !ready {
-            let _ = self.cmd_tx.send(WorkerCmd::Poll { peripherals });
+            queue_poll(&self.cmd_tx, &self.pending_poll, peripherals);
         }
         if ready && !self.sampling.swap(true, Ordering::SeqCst)
             && !self.send_op("sample")
@@ -397,4 +414,31 @@ fn run_socket_session(
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_sampler_coalesces_polls_and_preserves_device_refresh() {
+        let (tx, rx) = mpsc::channel();
+        let pending = AtomicU8::new(0);
+        queue_poll(&tx, &pending, false);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Poll)));
+        assert_eq!(pending.swap(0, Ordering::AcqRel), POLL_QUEUED);
+
+        // The worker is busy. Repeated polls leave one follow-up request,
+        // including a device refresh requested among the other polls.
+        for index in 0..1000 {
+            queue_poll(&tx, &pending, index == 500);
+        }
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Poll)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pending.swap(0, Ordering::AcqRel), POLL_QUEUED | POLL_PERIPHERALS);
+
+        queue_poll(&tx, &pending, false);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Poll)));
+        assert_eq!(pending.swap(0, Ordering::AcqRel), POLL_QUEUED);
+    }
 }

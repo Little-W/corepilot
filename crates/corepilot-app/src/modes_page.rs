@@ -296,8 +296,13 @@ impl ModesPages {
     }
 
     pub fn set_status(&self, text: &str) {
-        self.inner.status.set_subtitle(text);
-        self.inner.status.set_visible(!text.is_empty());
+        if self.inner.status.subtitle().as_deref() != Some(text) {
+            self.inner.status.set_subtitle(text);
+        }
+        let visible = !text.is_empty();
+        if self.inner.status.get_visible() != visible {
+            self.inner.status.set_visible(visible);
+        }
     }
 
     pub fn set_monitor_only(&self, enabled: bool) {
