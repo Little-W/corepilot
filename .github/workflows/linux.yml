@@ -76,6 +76,12 @@ jobs:
           done
           packaging/export.sh
           cat build/packages/dist/SHA256SUMS
+      - name: Check installation dependencies and open packaged windows
+        run: |
+          apt-get -s install ./build/packages/dist/*.deb
+          dpkg-deb -x build/packages/dist/*.deb "$RUNNER_TEMP/desktop"
+          .github/scripts/check-window.sh "$RUNNER_TEMP/desktop/opt/corepilot/corepilot"
+          .github/scripts/check-window.sh "$PWD"/build/packages/dist/*.AppImage --appimage-extract-and-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CorePilot-linux-x86_64
