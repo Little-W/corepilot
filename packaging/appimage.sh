@@ -101,22 +101,27 @@ loader=/lib64/ld-linux-x86-64.so.2
 source "$script_dir/appimage/gtk-runtime.sh"
 bundle_gtk_runtime
 
-# Both client entry points have the same relative RUNPATH and share their assets.
-if [[ -x $payload/plasma/corepilot-plasma ]]; then
-    gtk_client="$appdir/opt/corepilot-gtk"
-    mkdir -p -- "$gtk_client/plasma"
-    ln -- "$payload/corepilot" "$gtk_client/corepilot"
-    for item in "$payload"/*; do
-        name=${item##*/}
-        case $name in corepilot|plasma) continue ;; esac
-        ln -s -- "../corepilot/$name" "$gtk_client/$name"
-    done
-    # A non-executable file prevents discovery of a separately installed Qt panel.
-    install -m 644 /dev/null "$gtk_client/plasma/corepilot-plasma"
-else
-    mkdir -p -- "$payload/plasma"
-    install -m 644 /dev/null "$payload/plasma/corepilot-plasma"
-fi
+# Both entry points share the client assets. The compatibility loader lives
+# next to the GTK entry point so /proc/self/exe still identifies this directory.
+gtk_client="$appdir/opt/corepilot-gtk"
+mkdir -p -- "$gtk_client/plasma"
+ln -- "$payload/corepilot" "$gtk_client/corepilot"
+for item in "$payload"/*; do
+    name=${item##*/}
+    case $name in corepilot|plasma) continue ;; esac
+    ln -s -- "../corepilot/$name" "$gtk_client/$name"
+done
+# A non-executable file prevents discovery of a separately installed Qt panel.
+install -m 644 /dev/null "$gtk_client/plasma/corepilot-plasma"
+
+bundle_private_glibc
+install -m 644 -- "$script_dir/appimage/loader-env.sh" "$libdir/loader-env.sh"
+for helper in "$payload/cpuid_tool" "$payload/monitor/missioncenter-magpie"; do
+    if readelf -l -- "$helper" | grep -F INTERP >/dev/null; then
+        mv -- "$helper" "$helper.elf"
+        install -m 755 -- "$script_dir/appimage/helper" "$helper"
+    fi
+done
 
 find "$appdir" -type d -exec chmod 0755 -- {} +
 mkdir -p -- "$(dirname -- "$output")"

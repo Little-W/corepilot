@@ -13,6 +13,7 @@ host_library() {
 }
 
 declare -A library_sources=()
+declare -A compatibility_sources=()
 
 copy_dependencies() {
     local binary=$1 listing name path source
@@ -25,8 +26,11 @@ copy_dependencies() {
         die "Cannot resolve dependencies of $binary"$'\n'"$listing"
     fi
     while IFS=$'\t' read -r name path; do
-        if host_library "$name"; then continue; fi
         source=$(realpath -e -- "$path")
+        case $name in
+            libudev.so.1|libsystemd.so.0) compatibility_sources[$name]=$source ;;
+        esac
+        if host_library "$name"; then continue; fi
         if [[ -n ${library_sources[$name]:-} ]]; then
             [[ ${library_sources[$name]} == "$source" ]] ||
                 die "Conflicting copies of $name: ${library_sources[$name]} and $source"
@@ -46,6 +50,70 @@ relative_runpath() {
     else
         patchelf --set-rpath "\$ORIGIN/$parent" "$binary"
     fi
+}
+
+bundle_private_glibc() {
+    local private="$libdir/glibc" glibc_source file name package version
+    local licenses="$share/licenses/glibc"
+    glibc_source=$(dirname -- "$(realpath -e -- "$loader")")
+    [[ -f $glibc_source/libc.so.6 ]] || die "No matching libc.so.6 beside $loader"
+    mkdir -p -- "$private" "$licenses"
+    install -m 755 -- "$loader" "$gtk_client/ld-linux-x86-64.so.2"
+    ln -s -- ../../../../opt/corepilot-gtk/ld-linux-x86-64.so.2 "$private/ld-linux-x86-64.so.2"
+    for name in libc.so.6 libm.so.6 libmvec.so.1 libdl.so.2 librt.so.1 libpthread.so.0 \
+        libutil.so.1 libresolv.so.2 libanl.so.1 libBrokenLocale.so.1 \
+        libnss_files.so.2 libnss_dns.so.2 libnss_compat.so.2 libnss_db.so.2 libnss_hesiod.so.2; do
+        if [[ -f $glibc_source/$name ]]; then install -m 755 -- "$glibc_source/$name" "$private/$name"; fi
+    done
+    # These client libraries accompany the private loader only.
+    for name in "${!compatibility_sources[@]}"; do
+        install -m 755 -- "${compatibility_sources[$name]}" "$private/$name"
+    done
+    for file in /usr/share/doc/libc6/copyright /usr/share/licenses/glibc/LICENSES \
+        /usr/share/licenses/glibc/COPYING.LIB /usr/share/common-licenses/LGPL-2.1; do
+        if [[ -r $file ]]; then install -m 644 -- "$file" "$licenses/${file##*/}"; fi
+    done
+    [[ -f $licenses/copyright || -f $licenses/LICENSES || -f $licenses/COPYING.LIB ]] ||
+        die 'Missing license notices for the builder glibc.'
+
+    for package in libudev1 libsystemd0; do
+        for file in "/usr/share/doc/$package/copyright" "/usr/share/licenses/$package/"LICENSE*; do
+            if [[ -r $file ]]; then
+                install -Dm644 -- "$file" "$share/licenses/$package/${file##*/}"
+            fi
+        done
+    done
+
+    # Only version requirements matter, including the DT_RELR ABI flag added in 2.36.
+    version=$(
+        readelf -WV -- "$payload/corepilot" "$payload/cpuid_tool" \
+            "$payload/monitor/libcorepilot_monitor.so" "$payload/monitor/missioncenter-magpie" \
+            "$libdir"/*.so* "$libdir"/pixbuf-loaders/*.so |
+            awk '
+                /Version needs section/ { needs = 1; next }
+                /^File:|Version definition section|Version symbols section/ { needs = 0 }
+                needs && /Name: GLIBC_ABI_DT_RELR/ { print "2.36" }
+                needs && match($0, /Name: GLIBC_[0-9]+([.][0-9]+)+/) {
+                    print substr($0, RSTART + 12, RLENGTH - 12)
+                }
+            ' | sort -V | tail -n 1
+    )
+    printf '%s\n' "${version:-2.0}" > "$libdir/min-glibc"
+    getconf GNU_LIBC_VERSION > "$licenses/builder-version"
+    if command -v dpkg-query >/dev/null && [[ -f /usr/share/doc/libc6/copyright ]]; then
+        dpkg-query -W -f '${source:Package} ${source:Version}\n' libc6 > "$licenses/builder-source"
+    elif command -v rpm >/dev/null; then
+        rpm -qf --queryformat '%{SOURCERPM}\n' "$glibc_source/libc.so.6" > "$licenses/builder-source"
+    fi
+
+    # Exercise the matched loader and check relocations with the staged runpaths.
+    for file in "$gtk_client/corepilot" "$payload/cpuid_tool" "$payload/monitor/missioncenter-magpie"; do
+        if readelf -d -- "$file" | grep -F '(NEEDED)' >/dev/null; then
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD -u LD_AUDIT "$gtk_client/ld-linux-x86-64.so.2" \
+                --library-path "$private:$libdir" --list "$file" >/dev/null ||
+                die "Cannot resolve $file using the private glibc."
+        fi
+    done
 }
 
 bundle_gtk_runtime() {

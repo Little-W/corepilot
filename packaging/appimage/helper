@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+
+launcher=$(readlink -f -- "$0")
+case ${launcher##*/} in
+    cpuid_tool) relative_root=../.. ;;
+    missioncenter-magpie) relative_root=../../.. ;;
+    *) printf '%s\n' 'CorePilot: unknown bundled helper.' >&2; exit 1 ;;
+esac
+appdir=$(CDPATH= cd -- "$(dirname -- "$launcher")/$relative_root" && pwd -P)
+. "$appdir/usr/lib/corepilot/loader-env.sh"
+binary="$launcher.elf"
+
+if corepilot_use_private_glibc; then
+    corepilot_exec_private "$binary" "$@"
+fi
+exec "$binary" "$@"

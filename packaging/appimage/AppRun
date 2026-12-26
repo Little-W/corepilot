@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 set -eu
 
-appdir=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)}
+appdir=${APPDIR:-$(dirname -- "$(readlink -f -- "$0")")}
 client="$appdir/opt/corepilot"
+. "$appdir/usr/lib/corepilot/loader-env.sh"
 export COREPILOT_BIN="${APPIMAGE:-$appdir/AppRun}"
 export COREPILOT_SYSTEM_GTK=1
-export COREPILOT_MONITOR="$client/monitor"
-export GSETTINGS_SCHEMA_DIR="$COREPILOT_MONITOR"
 export XDG_DATA_DIRS="$appdir/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
 qt_modules_present() {
@@ -56,13 +55,28 @@ qt_panel_available() {
     return 1
 }
 
-if [ -x "$appdir/opt/corepilot-gtk/corepilot" ] && ! qt_panel_available; then
+private_glibc=0
+if corepilot_use_private_glibc; then
+    private_glibc=1
+    export COREPILOT_RELAUNCH="$appdir/AppRun"
+    client="$appdir/opt/corepilot-gtk"
+elif [ -x "$appdir/opt/corepilot-gtk/corepilot" ] && ! qt_panel_available; then
     client="$appdir/opt/corepilot-gtk"
 fi
+export COREPILOT_CLIENT_DIR="$client"
+export COREPILOT_MONITOR="$client/monitor"
+export GSETTINGS_SCHEMA_DIR="$COREPILOT_MONITOR"
+
+run_client() {
+    if [ "$private_glibc" = 1 ]; then
+        corepilot_exec_private "$client/corepilot" "$@"
+    fi
+    exec "$client/corepilot" "$@"
+}
 
 template="$appdir/usr/lib/corepilot/pixbuf-loaders.cache.in"
 if [ ! -s "$template" ] || [ -n "${GDK_PIXBUF_MODULE_FILE:-}" ]; then
-    exec "$client/corepilot" "$@"
+    run_client "$@"
 fi
 
 # The pixbuf cache stores absolute module paths. Write it in a private directory.
@@ -73,7 +87,7 @@ cache_path=$(printf '%s' "$appdir" | sed 's/[\\"]/\\&/g; s/[|&\\]/\\&/g')
 sed "s|@APPDIR@|$cache_path|g" "$template" > "$cache/loaders.cache"
 export GDK_PIXBUF_MODULE_FILE="$cache/loaders.cache"
 
-"$client/corepilot" "$@" <&0 &
+run_client "$@" <&0 &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; exit 143' TERM
 trap 'kill -INT "$pid" 2>/dev/null || true; wait "$pid" || true; exit 130' INT
