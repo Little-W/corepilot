@@ -10,6 +10,23 @@ CorePilot 是一款 Linux 桌面应用，用于监测电脑的运行状态和调
 
 ## 安装
 
+### 下载 Linux x86-64 安装包
+
+在 [GitHub Actions](https://github.com/Little-W/corepilot/actions/workflows/linux.yml) 打开一次成功的构建，下载并解压 `CorePilot-linux-x86_64`。在解压目录运行 `sha256sum -c SHA256SUMS` 核对文件，然后选择适合系统的格式。
+
+| 格式 | 使用方式 |
+| --- | --- |
+| DEB | 在 Ubuntu 26.04 等满足依赖的系统上运行 `sudo apt install ./corepilot_*_amd64.deb` |
+| RPM | 在 Fedora 上运行 `sudo dnf install ./corepilot-*.x86_64.rpm`，在 openSUSE 上使用 `sudo zypper install ./corepilot-*.x86_64.rpm` |
+| AppImage | 运行 `chmod +x ./*.AppImage`，再执行 `./CorePilot-*-linux-x86_64.AppImage`。缺少 FUSE 时可加 `--appimage-extract-and-run` |
+| tar.gz | 包含 `opt/` 和 `usr/` 目录，供手动部署或制作发行版软件包 |
+
+DEB 和 RPM 含桌面程序及两项系统服务。首次安装后，使用日常登录桌面的账户运行 `sudo corepilot-setup` 授权并启用服务。该命令将硬件管理权限授予一个本地账户。已有独立 LACT 服务或源代码安装的系统服务时，请先查看[部署说明](BUILD.md#安装包与系统服务)。
+
+AppImage 包含桌面程序和监测组件。硬件调校需配套的系统服务。请将 AppImage 放在固定目录后再启用登录启动。
+
+### 从源代码安装
+
 CorePilot 需要 x86-64 Linux 桌面系统和 systemd。先按[构建说明](BUILD.md#系统依赖)安装所需的软件包。首次构建需要联网。使用日常登录桌面的账户运行以下命令。
 
 ```sh

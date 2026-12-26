@@ -10,6 +10,23 @@ CorePilot lets you monitor and tune your Linux computer. Save processor, graphic
 
 ## Install
 
+### Linux x86-64 packages
+
+Open a successful [GitHub Actions run](https://github.com/Little-W/corepilot/actions/workflows/linux.yml), download and extract `CorePilot-linux-x86_64`, then run `sha256sum -c SHA256SUMS` in the extracted directory.
+
+| Format | How to install or run |
+| --- | --- |
+| DEB | On Ubuntu 26.04 or a compatible distribution, run `sudo apt install ./corepilot_*_amd64.deb` |
+| RPM | Use `sudo dnf install ./corepilot-*.x86_64.rpm` on Fedora or `sudo zypper install ./corepilot-*.x86_64.rpm` on openSUSE |
+| AppImage | Run `chmod +x ./*.AppImage`, then `./CorePilot-*-linux-x86_64.AppImage`. Append `--appimage-extract-and-run` if FUSE is unavailable |
+| tar.gz | Extract the `opt/` and `usr/` trees for manual deployment or distribution packaging |
+
+DEB and RPM packages include both system services. After installing, run `sudo corepilot-setup` from the desktop account that will control the hardware. The setup command grants access to one user and enables both services. Resolve any existing local CorePilot units or standalone `lactd.service` before setup.
+
+AppImage provides the desktop client and monitor. Hardware tuning requires the system services. Move the image to a permanent location before enabling automatic startup.
+
+### Build from source
+
 CorePilot runs on x86-64 Linux desktops with systemd. Install the [build dependencies](GUIDE.en.md#system-requirements) first. The initial build needs an internet connection. Run these commands as your regular desktop user.
 
 ```sh

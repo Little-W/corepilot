@@ -4,9 +4,9 @@
 
 ## System requirements
 
-CorePilot runs on x86-64 Linux with systemd. It needs Python 3.11 or later, GTK 4.22 or later, Libadwaita 1.9 or later, PyGObject and PyCairo. The system Python must be able to import `gi` and `cairo`.
+CorePilot runs on x86-64 Linux with systemd. The desktop client and monitor use GTK 4.22, Libadwaita 1.9 and GLib 2.88 or later. The AppImage bundles these libraries. The hardware and GPU services are included in the DEB and RPM packages.
 
-To build from source, install Git, curl, Rust, Cargo, C and C++ compilers, Clang, libclang, CMake, pkg-config, gettext, blueprint-compiler and the GLib build tools. Install the development packages for GTK, Libadwaita, GLib, Ministream and libdisplay-info. The first build downloads dependencies.
+To build from source, install Git, curl, Rust, Cargo, C and C++ compilers, Clang, libclang, CMake, pkg-config, gettext, Blueprint Compiler and the GLib build tools. The monitor build uses Python 3 with GObject introspection. Install the development packages for GTK, Libadwaita, GLib, GBM, DRM, udev and libdisplay-info. The first build downloads dependencies.
 
 The optional KDE Plasma panel needs the development packages for Qt 6 Quick, QML, Wayland, LayerShellQt and KWindowSystem. It uses Plasma Components, Kirigami, KSvg and the KWindowSystem Wayland plugin. CorePilot uses the GTK panel when the Plasma panel is unavailable.
 

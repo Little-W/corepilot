@@ -4,11 +4,35 @@
 
 ## 系统依赖
 
-目标环境为 Linux x86-64、systemd、GTK 4.16 或更高版本及 Libadwaita 1.7 或更高版本。桌面客户端和系统服务由 Rust 编译。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。在支持 NVIDIA 动态加速的笔记本上，按方案启用动态加速需要安装 `nvidia-powerd.service`。
+目标环境为 Linux x86-64 和 systemd。Rust 工作区需要 GTK 4.16 和 Libadwaita 1.7 或更高版本。完整桌面应用还包含 Mission Center 监测组件，需要 GTK 4.22、Libadwaita 1.9 和 GLib 2.88 或更高版本。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。在支持 NVIDIA 动态加速的笔记本上，按方案启用动态加速需要安装 `nvidia-powerd.service`。
 
 KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编译面板需要 Qt 6 Quick、QML、Wayland 客户端、LayerShellQt 和 KWindowSystem 的开发库。运行时需要 Plasma Components、Kirigami、KSvg 以及 KWindowSystem 的 Wayland 插件。其他桌面以及缺少 KDE 组件的环境使用 GTK 快捷面板，Wayland 定位可使用 GTK4 Layer Shell，X11 定位使用 libX11。
 
-源代码构建需要 Git、curl、Rust 与 Cargo、C/C++ 编译器、Clang、libclang、CMake、pkg-config、gettext、blueprint-compiler、GLib 资源与设置编译工具，以及 GTK 4、Libadwaita、GLib、Ministream 和 libdisplay-info 的开发包。首次编译需要联网下载依赖。Linux x86-64 客户端包已包含编译好的监测组件和 cpuid_tool，首次安装显卡服务仍会使用 Cargo。
+源代码构建需要 Git、curl、Rust 与 Cargo、C/C++ 编译器、Clang、libclang、CMake、pkg-config、gettext、Blueprint Compiler、GLib 资源与设置编译工具，以及 GTK 4、Libadwaita、GLib、GBM、DRM、udev 和 libdisplay-info 的开发包。监测组件的构建过程使用 Python 3 和 GObject Introspection。首次编译需要联网下载依赖。
+
+## 安装包与系统服务
+
+[Linux CI](.github/workflows/linux.yml) 在推送到 `main`、推送 `v*` 标签、提交拉取请求或手动运行时启动。Ubuntu 26.04 的三个任务分别构建桌面端、显卡服务和监测组件。打包任务合并这些组件，生成 DEB、RPM、AppImage、tar.gz 以及 `SHA256SUMS`，解包核对后将结果保存为 `CorePilot-linux-x86_64`，保留 30 天。
+
+在装有 Rust 稳定版的 Ubuntu 26.04 机器上，可在项目根目录重现构建。安装系统依赖时需要 `sudo`，其余步骤使用普通用户运行。
+
+```bash
+for part in desktop gpu monitor package; do
+    .github/scripts/dependencies.sh "$part"
+done
+for part in desktop gpu monitor; do
+    .github/scripts/component.sh "$part"
+done
+packaging/export.sh
+cd build/packages/dist
+sha256sum -c SHA256SUMS
+```
+
+已有完整的发布版构建目录时，可直接运行 `packaging/export.sh`。它使用 `build/rust/release`、`build/gpu/release`、`build/gtk/out`、`build/cpuid` 和 `build/plasma` 的产物。打包过程不安装服务。AppImage 的系统依赖和离线构建方法见 [AppImage 说明](packaging/appimage/README.md)。
+
+DEB、RPM 和 tar.gz 使用相同的系统目录布局。程序和资源位于 `/opt/corepilot`，桌面启动命令为 `/usr/bin/corepilot`。系统服务单元位于 `/usr/lib/systemd/system`。安装包不预设获授权的账户。首次配置时，在目标用户的桌面会话执行 `sudo corepilot-setup`。管理员也可执行 `sudo corepilot-setup 用户名`。程序将指定账户的 UID 写入 `/etc/corepilot/owner`，启动并启用两个服务。
+
+独立的 `lactd.service` 与显卡服务会同时管理相同设备。若决定改用 CorePilot，请先备份现有显卡配置并停止、禁用独立服务。若已通过源码安装，请先检查 `systemctl cat corepilot.service corepilot-gpu.service`。保留 `/etc/systemd/system` 中的同名本地单元时，systemd 会优先使用它们。切换至软件包管理前，请备份并移走这两个本地单元。用户目录中的启动器也可能优先于系统版本，可用 `command -v corepilot` 进行检查。
 
 ## 配置与服务
 
