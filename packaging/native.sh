@@ -28,8 +28,8 @@ esac
 version=$4
 command -v "$builder" >/dev/null 2>&1 || fail "Missing build tool: $builder"
 command -v readelf >/dev/null 2>&1 || fail 'Missing binutils tool: readelf'
-stage=$(CDPATH= cd -- "$2" && pwd -P) || fail "Cannot open stage: $2"
-[ "$stage" != / ] || fail 'Use a staging directory.'
+stage=$(realpath -e -- "$2") || fail "Cannot open stage: $2"
+[ -d "$stage" ] && [ "$stage" != / ] || fail 'Use a staging directory.'
 
 [ -n "$3" ] || usage
 out=$(realpath -m -- "$3") || fail "Cannot resolve output directory: $3"
@@ -48,7 +48,11 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 payload=$work/payload
-for dir in     opt opt/corepilot usr usr/bin usr/lib usr/lib/systemd usr/lib/systemd/system     usr/share usr/share/applications usr/share/icons usr/share/icons/hicolor     usr/share/icons/hicolor/scalable usr/share/icons/hicolor/scalable/apps     usr/share/polkit-1 usr/share/polkit-1/actions
+for dir in \
+    opt opt/corepilot usr usr/bin usr/lib usr/lib/systemd usr/lib/systemd/system \
+    usr/share usr/share/applications usr/share/icons usr/share/icons/hicolor \
+    usr/share/icons/hicolor/scalable usr/share/icons/hicolor/scalable/apps \
+    usr/share/polkit-1 usr/share/polkit-1/actions
 do
     [ -d "$stage/$dir" ] && [ ! -L "$stage/$dir" ] || fail "Expected a staged directory: /$dir"
     install -d -m 0755 "$payload/$dir"
@@ -68,13 +72,21 @@ copy_file() {
 }
 [ -x "$stage/usr/bin/corepilot-setup" ] || fail 'Expected an executable /usr/bin/corepilot-setup.'
 copy_file 0755 usr/bin/corepilot-setup
-for file in     usr/lib/systemd/system/corepilot.service     usr/lib/systemd/system/corepilot-gpu.service     usr/share/applications/io.corepilot.CorePilot.desktop     usr/share/icons/hicolor/scalable/apps/corepilot.svg     usr/share/icons/hicolor/scalable/apps/io.corepilot.CorePilot.svg     usr/share/polkit-1/actions/io.corepilot.CorePilot.gpu.policy
+for file in \
+    usr/lib/systemd/system/corepilot.service \
+    usr/lib/systemd/system/corepilot-gpu.service \
+    usr/share/applications/io.corepilot.CorePilot.desktop \
+    usr/share/icons/hicolor/scalable/apps/corepilot.svg \
+    usr/share/icons/hicolor/scalable/apps/io.corepilot.CorePilot.svg \
+    usr/share/polkit-1/actions/io.corepilot.CorePilot.gpu.policy
 do
     copy_file 0644 "$file"
 done
 
 # Read the mandatory executables and libraries without loading them.
-for file in     corepilot corepilot-service corepilot-gpu     monitor/libcorepilot_monitor.so monitor/missioncenter-magpie
+for file in \
+    corepilot corepilot-service corepilot-gpu \
+    monitor/libcorepilot_monitor.so monitor/missioncenter-magpie
 do
     binary="$payload/opt/corepilot/$file"
     [ -f "$binary" ] && [ ! -L "$binary" ] && [ -x "$binary" ] ||
@@ -145,7 +157,7 @@ case "$format" in
             cat "$templates/service-lifecycle.sh"
             printf '\nif [ "$1" -eq 0 ]; then reload_services; fi\n'
         } > "$topdir/corepilot.spec"
-        COREPILOT_PACKAGE_PAYLOAD=$payload rpmbuild --target x86_64 \
+        COREPILOT_PACKAGE_PAYLOAD=$payload rpmbuild --target x86_64 --nodeps \
             --define "_topdir $topdir" --define "_tmppath $work" -bb "$topdir/corepilot.spec"
         artifact="corepilot-$version-1.x86_64.rpm"
         result="$topdir/RPMS/x86_64/$artifact"
