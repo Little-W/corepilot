@@ -6,6 +6,7 @@ members = [
     "crates/corepilot-hw",
     "crates/corepilot-service",
     "crates/corepilot-client",
+    "crates/corepilot-app",
 ]
 exclude = ["gpu", "build"]
 

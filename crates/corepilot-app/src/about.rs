@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! About CorePilot dialog and User Guide dialog.
+
+use crate::host::{APP_ID, VERSION, data_file};
+use corepilot_client::i18n::tr;
+use gtk4::prelude::*;
+use gtk4::{self as gtk};
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::env;
+use std::fs;
+
+pub fn show_about(win: &adw::ApplicationWindow) {
+    if let Some(visible) = win.visible_dialog()
+        && visible.is::<adw::AboutDialog>()
+    {
+        return;
+    }
+    let display = gtk::prelude::WidgetExt::display(win);
+    let backend = display.type_().name().to_string();
+    let session = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
+    let debug_info = format!(
+        "CorePilot: {VERSION} ({APP_ID})\n\
+         Runtime: Pure Rust Native Binary\n\
+         GTK: {}.{}.{}\n\
+         Libadwaita: {}.{}.{}\n\
+         Display: {backend} ({session})\n\
+         Language: {}",
+        gtk::major_version(),
+        gtk::minor_version(),
+        gtk::micro_version(),
+        adw::major_version(),
+        adw::minor_version(),
+        adw::micro_version(),
+        tr("简体中文 (zh)", "English (en)"),
+    );
+
+    let dlg = adw::AboutDialog::builder()
+        .application_name("CorePilot")
+        .application_icon(APP_ID)
+        .developer_name("Yusen")
+        .developers(vec!["Yusen https://github.com/Little-W".to_string()])
+        .version(VERSION)
+        .website("https://github.com/Little-W/corepilot")
+        .issue_url("https://github.com/Little-W/corepilot/issues")
+        .copyright("© 2026 Yusen")
+        .license_type(gtk::License::Gpl30Only)
+        .comments(tr(
+            "面向 Linux 桌面的系统监测、性能调校与电源管理应用（纯 Rust 原生二进制架构）。\n\n\
+             集成实时传感器监测、应用与系统服务管理、设备硬件信息、BIOS 寄存器解析、\
+             处理器与显卡性能调校、风扇与键盘灯效控制，以及基于方案与条件的自动切换。",
+            "A native Rust Linux desktop application for system monitoring, performance tuning \
+             and power management.\n\n\
+             Brings together live telemetry, process and service management, hardware details, \
+             BIOS register inspection, CPU and GPU tuning, fan and keyboard lighting controls, \
+             and rule-based automatic profile switching.",
+        ))
+        .debug_info(debug_info)
+        .debug_info_filename("corepilot-debug-info.txt")
+        .build();
+
+    dlg.add_link(
+        tr("使用指南", "User Guide"),
+        tr(
+            "https://github.com/Little-W/corepilot/blob/main/GUIDE.md",
+            "https://github.com/Little-W/corepilot/blob/main/GUIDE.en.md",
+        ),
+    );
+    dlg.add_link(
+        tr("构建与许可说明", "Build and License Notes"),
+        "https://github.com/Little-W/corepilot/blob/main/BUILD.md",
+    );
+    dlg.add_credit_section(
+        Some(tr("集成与改编的开源项目", "Open Source Components")),
+        &[
+            "Mission Center 1.2.0 https://gitlab.com/mission-center-devs/mission-center",
+            "LACT 0.10.1 https://github.com/ilya-zlobintsev/LACT",
+            "undervolt https://github.com/georgewhewell/undervolt",
+            "libcpuid 0.8.2 https://github.com/anrieff/libcpuid",
+            "NVTOP https://github.com/Syllo/nvtop",
+            "Waywallen (WheelScrollAnimator)",
+            "gtk4-rs and libadwaita-rs https://gtk-rs.org",
+        ],
+    );
+    dlg.add_acknowledgement_section(
+        Some(tr("参考资料与致谢", "References and Acknowledgements")),
+        &[
+            "CPU-X https://github.com/TheTumultuousUnicornOfDarkness/CPU-X",
+            "Linux Kernel (turbostat / Alienware WMI) https://www.kernel.org",
+            "PowerMonkey https://github.com/psyq321/PowerMonkey",
+            "OpenRGB https://github.com/CalcProgrammer1/OpenRGB",
+            "AlienFX Tools https://github.com/T-Troll/alienfx-tools",
+            "alienfx-leds https://github.com/Zeecka/alienfx-leds",
+            "Dell G Series Controller https://github.com/cemkaya-mpi/Dell-G-Series-Controller",
+        ],
+    );
+    dlg.add_legal_section("Mission Center 1.2.0", Some("© Mission Center Developers"), gtk::License::Gpl30Only, None);
+    dlg.add_legal_section("LACT 0.10.1", Some("© 2023 Ilya Zlobintsev"), gtk::License::MitX11, None);
+    dlg.add_legal_section("undervolt", Some("© George Whewell"), gtk::License::Gpl20, None);
+    dlg.add_legal_section("libcpuid 0.8.2", Some("© 2008 Veselin Georgiev"), gtk::License::Bsd, None);
+    dlg.add_legal_section("Waywallen (WheelScrollAnimator)", Some("© 2026 hypengw"), gtk::License::MitX11, None);
+    dlg.add_legal_section("NVTOP (Magpie)", Some("© Maxime Schmitt and contributors"), gtk::License::Gpl30Only, None);
+
+    dlg.present(Some(win));
+}
+
+pub fn show_guide(win: &adw::ApplicationWindow, on_error: impl Fn(&str)) {
+    let fname = tr("GUIDE.md", "GUIDE.en.md");
+    let Some(path) = data_file(fname) else {
+        on_error(tr("未找到使用指南文件。", "User guide file not found."));
+        return;
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        on_error(tr("无法读取使用指南文件。", "Could not read user guide."));
+        return;
+    };
+    let dlg = adw::Dialog::builder()
+        .title(tr("CorePilot 使用指南", "CorePilot user guide"))
+        .content_width(740)
+        .content_height(660)
+        .build();
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(12)
+        .margin_bottom(24)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("# ") {
+            continue;
+        }
+        let cleaned = trimmed.replace('`', "");
+        let heading = cleaned.starts_with("## ");
+        let display = cleaned
+            .strip_prefix("## ")
+            .or_else(|| cleaned.strip_prefix("- "))
+            .unwrap_or(&cleaned);
+        let row = gtk::Label::builder()
+            .label(display)
+            .xalign(0.0)
+            .selectable(true)
+            .wrap(true)
+            .build();
+        if heading {
+            row.add_css_class("title-3");
+            row.set_margin_top(12);
+        }
+        body.append(&row);
+    }
+    let sc = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&body)
+        .build();
+    view.set_content(Some(&sc));
+    dlg.set_child(Some(&view));
+    dlg.present(Some(win));
+}
