@@ -43,7 +43,14 @@ The system service runs the timer and tries to restore unconfirmed settings when
 
 ## Monitor the system
 
-In Overview, select a gauge and choose a 60-second or 5-minute chart. Hover over the line to see the time and value. Some readings, including package power, need two samples.
+Overview has four tabs. Each tab updates the gauges, chart and bars together and remembers the last metric you selected.
+
+- **Performance** shows load per physical core, followed by the load percentage, frequency and temperature.
+- **Cooling** shows each core’s temperature relative to its maximum junction temperature. Headroom is the remaining temperature difference in degrees Celsius.
+- **Graphics** shows GPU load, power as a fraction of the current limit, VRAM usage and memory activity. On systems with multiple GPUs, use the selector here or in Cooling to switch devices.
+- **System** shows physical memory, swap, root filesystem usage and battery charge. Used memory is total memory minus available memory.
+
+Select a gauge and choose a 60-second or 5-minute chart. Hover over the line to see the time and value. Some readings, including package power, need two samples.
 
 Expand [Resources](docs/resources.en.png) to see processor, memory, storage, network and graphics activity. Right-click a chart for display options, such as showing each logical processor separately. Open Monitor settings from the main menu for more options.
 
@@ -73,7 +80,7 @@ Choose [Save current settings as a profile](docs/save-profile.en.png) to save th
 
 Under Manage, choose `Export all profiles and switching rules` to make a backup. Use `Import profiles` to restore it, then check the rules before enabling them.
 
-In Profiles, expand your gaming profile and turn on `Prevent automatic screen locking and blanking`. You can still lock the screen manually. Your desktop resumes its usual settings when you switch to a profile with this option off or quit CorePilot.
+Expand or edit a profile in Profiles and enable `Prevent automatic sleep and screen locking`. While that profile is active, CorePilot asks the desktop to keep the screen on and prevent automatic sleep. Turning the switch off, switching to a profile with the option disabled, or quitting CorePilot releases both requests. You can still lock the screen or suspend manually.
 
 On supported Dell G15 5511 laptops, you can set the gaming profile’s `GPU temperature target` to 87 °C. The graphics profile controls the voltage and frequency curve separately.
 
@@ -159,6 +166,18 @@ In the Fan tab, select `Temperature curve` if available. Drag points or enter te
 
 Use GPU profiles to create or duplicate profiles and set switching rules. In a system profile, choose `Keep current settings` to leave graphics unchanged. A named or default graphics profile turns off automatic switching for graphics. Select `Automatic graphics switching` to resume it.
 
+## BIOS registers and UEFI forms
+
+Select `BIOS registers` under `Diagnostics` in the sidebar or press `Ctrl+B`. Press `F5` to refresh. Search by name, address or bit field. Both `0xE2` and `0x0E2` find the package C-state register. Expand a register to see its bit fields, their meanings and current values. Clear the search to see the status summary and tuning requirements again.
+
+The voltage and frequency section checks hardware registers and Linux controls. Turbo requires Intel Turbo Boost and, on some systems, Intel SpeedStep. Adjusting the energy preference requires Intel Speed Shift and a driver that exposes EPP. Voltage offsets require firmware support and Adaptive mode. The page shows availability separately for CPU cores, cache, integrated graphics and system agent.
+
+Select `UEFI forms · IFR` to browse firmware settings. CorePilot reads local setup forms on the Dell G15 5511 with BIOS 1.29.0. Use `Open file` to inspect an IFRExtractor verbose dump, a raw IFR form set, HII packages, a Setup module or a supported BIOS image. Files up to 32 MiB are parsed locally by the desktop app.
+
+- Search Settings by form, variable, offset or option. Expand an entry to see its question ID, help, range, defaults, visibility conditions and related instructions. Offsets are relative to the variable store. Bit fields include the starting bit and width.
+- Search Instructions by opcode, operand or raw bytes. Addresses refer to the parsed data. Text imports retain the addresses in the dump.
+- Export saves all pages of the selected category, including entries hidden by a search. The firmware describes defaults and possible values. Use BIOS registers and Device information to check current hardware readings.
+
 ## Memory settings
 
 CorePilot can export a memory guide for the Dell G15 5511 with motherboard `0YC2KJ` and BIOS 1.29.0. The current memory settings on the [Firmware](docs/firmware.en.png) page are read-only. CorePilot uses the draft only to generate the RU guide.
@@ -194,7 +213,8 @@ The page follows the speed of your mouse wheel. When you reverse direction, scro
 - `Ctrl+1`, `Ctrl+2`, `Ctrl+3` open Resources, Processes and Services.
 - `Ctrl+4`, `Ctrl+5`, `Ctrl+6` open Overview, Stress test and Profiles.
 - `Ctrl+7`, `Ctrl+8`, `Ctrl+9` open Threads and limits, Device information and Preferences.
+- `Ctrl+B` opens BIOS registers.
 - `Ctrl+Shift+1` through `Ctrl+Shift+4` select the first four profiles.
 - `Ctrl+M` toggles compact view. `Ctrl+P` pauses or resumes display updates.
-- `F5` refreshes the current device details on Device information. On other pages it reloads hardware settings and can discard pending edits.
+- `F5` refreshes the current device details on Device information or reads the registers again on BIOS registers. On other pages it reloads hardware settings and can discard pending edits.
 - `F9` toggles the sidebar. `F1` opens this guide. `Ctrl+Q` quits CorePilot.

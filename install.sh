@@ -60,7 +60,7 @@ rm -rf "$app_dir"/__pycache__ "$app_dir"/*.py
 
 install -m755 "$rust_target/release/corepilot" "$bin_dir/corepilot"
 install -m644 corepilot.svg GUIDE.md GUIDE.en.md LICENSE LICENSE.libcpuid \
-    LICENSE.undervolt LICENSE.waywallen gpu/LICENSE.LACT "$app_dir/"
+    LICENSE.undervolt gpu/LICENSE.LACT "$app_dir/"
 if [ -x "$cpuid" ]; then install -m755 "$cpuid" "$app_dir/"; fi
 install -m644 "$assets"/COPYING.MissionCenter "$assets"/LICENSE.* "$assets"/gschemas.compiled \
     "$assets"/hw.db "$assets"/missioncenter.gresource "$app_dir/monitor"

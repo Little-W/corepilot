@@ -4,7 +4,7 @@
 use crate::host::{APP_ID, VERSION, data_file};
 use corepilot_client::i18n::tr;
 use gtk4::prelude::*;
-use gtk4::{self as gtk};
+use gtk4::{self as gtk, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::env;
@@ -21,7 +21,7 @@ pub fn show_about(win: &adw::ApplicationWindow) {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
     let debug_info = format!(
         "CorePilot: {VERSION} ({APP_ID})\n\
-         Runtime: Pure Rust Native Binary\n\
+         Runtime: Rust\n\
          GTK: {}.{}.{}\n\
          Libadwaita: {}.{}.{}\n\
          Display: {backend} ({session})\n\
@@ -46,13 +46,13 @@ pub fn show_about(win: &adw::ApplicationWindow) {
         .copyright("© 2026 Yusen")
         .license_type(gtk::License::Gpl30Only)
         .comments(tr(
-            "面向 Linux 桌面的系统监测、性能调校与电源管理应用（纯 Rust 原生二进制架构）。\n\n\
-             集成实时传感器监测、应用与系统服务管理、设备硬件信息、BIOS 寄存器解析、\
+            "面向 Linux 桌面的系统监测、性能调校与电源管理应用。\n\n\
+             集成实时传感器监测、应用与系统服务管理、设备硬件信息、\
              处理器与显卡性能调校、风扇与键盘灯效控制，以及基于方案与条件的自动切换。",
-            "A native Rust Linux desktop application for system monitoring, performance tuning \
+            "A Linux desktop application for system monitoring, performance tuning \
              and power management.\n\n\
              Brings together live telemetry, process and service management, hardware details, \
-             BIOS register inspection, CPU and GPU tuning, fan and keyboard lighting controls, \
+             CPU and GPU tuning, fan and keyboard lighting controls, \
              and rule-based automatic profile switching.",
         ))
         .debug_info(debug_info)
@@ -78,7 +78,6 @@ pub fn show_about(win: &adw::ApplicationWindow) {
             "undervolt https://github.com/georgewhewell/undervolt",
             "libcpuid 0.8.2 https://github.com/anrieff/libcpuid",
             "NVTOP https://github.com/Syllo/nvtop",
-            "Waywallen (WheelScrollAnimator)",
             "gtk4-rs and libadwaita-rs https://gtk-rs.org",
         ],
     );
@@ -94,14 +93,64 @@ pub fn show_about(win: &adw::ApplicationWindow) {
             "Dell G Series Controller https://github.com/cemkaya-mpi/Dell-G-Series-Controller",
         ],
     );
-    dlg.add_legal_section("Mission Center 1.2.0", Some("© Mission Center Developers"), gtk::License::Gpl30Only, None);
-    dlg.add_legal_section("LACT 0.10.1", Some("© 2023 Ilya Zlobintsev"), gtk::License::MitX11, None);
-    dlg.add_legal_section("undervolt", Some("© George Whewell"), gtk::License::Gpl20, None);
-    dlg.add_legal_section("libcpuid 0.8.2", Some("© 2008 Veselin Georgiev"), gtk::License::Bsd, None);
-    dlg.add_legal_section("Waywallen (WheelScrollAnimator)", Some("© 2026 hypengw"), gtk::License::MitX11, None);
-    dlg.add_legal_section("NVTOP (Magpie)", Some("© Maxime Schmitt and contributors"), gtk::License::Gpl30Only, None);
+    dlg.add_legal_section(
+        "Mission Center 1.2.0",
+        Some("© Mission Center Developers"),
+        gtk::License::Gpl30Only,
+        None,
+    );
+    dlg.add_legal_section(
+        "LACT 0.10.1",
+        Some("© 2023 Ilya Zlobintsev"),
+        gtk::License::MitX11,
+        None,
+    );
+    dlg.add_legal_section(
+        "undervolt",
+        Some("© George Whewell"),
+        gtk::License::Gpl20,
+        None,
+    );
+    dlg.add_legal_section(
+        "libcpuid 0.8.2",
+        Some("© 2008 Veselin Georgiev"),
+        gtk::License::Bsd,
+        None,
+    );
+    dlg.add_legal_section(
+        "NVTOP (Magpie)",
+        Some("© Maxime Schmitt and contributors"),
+        gtk::License::Gpl30,
+        None,
+    );
 
     dlg.present(Some(win));
+}
+
+fn guide_lines(markdown: &str) -> impl Iterator<Item = (bool, String)> + '_ {
+    let links = glib::Regex::new(
+        r"\[([^]]+)\]\([^)]+\)",
+        glib::RegexCompileFlags::empty(),
+        glib::RegexMatchFlags::empty(),
+    )
+    .expect("guide link pattern")
+    .expect("guide link regex");
+    markdown.lines().filter_map(move |raw| {
+        if raw.is_empty() || raw.starts_with("# ") {
+            return None;
+        }
+        let plain = raw.replace('`', "");
+        let line = links
+            .replace(plain.as_str(), 0, r"\1", glib::RegexMatchFlags::empty())
+            .map(|s| s.to_string())
+            .unwrap_or(plain);
+        let title = line.strip_prefix("## ");
+        let text = title.unwrap_or(&line);
+        Some((
+            title.is_some(),
+            text.strip_prefix("- ").unwrap_or(text).to_owned(),
+        ))
+    })
 }
 
 pub fn show_guide(win: &adw::ApplicationWindow, on_error: impl Fn(&str)) {
@@ -129,17 +178,7 @@ pub fn show_guide(win: &adw::ApplicationWindow, on_error: impl Fn(&str)) {
         .margin_start(24)
         .margin_end(24)
         .build();
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("# ") {
-            continue;
-        }
-        let cleaned = trimmed.replace('`', "");
-        let heading = cleaned.starts_with("## ");
-        let display = cleaned
-            .strip_prefix("## ")
-            .or_else(|| cleaned.strip_prefix("- "))
-            .unwrap_or(&cleaned);
+    for (heading, display) in guide_lines(&text) {
         let row = gtk::Label::builder()
             .label(display)
             .xalign(0.0)
@@ -159,4 +198,23 @@ pub fn show_guide(win: &adw::ApplicationWindow, on_error: impl Fn(&str)) {
     view.set_content(Some(&sc));
     dlg.set_child(Some(&view));
     dlg.present(Some(win));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guide_lines;
+
+    #[test]
+    fn guide_displays_link_labels_and_preserves_indentation() {
+        let text = "# CorePilot\n\n## [概览](docs/dashboard.png)\r\n- `F1` · [English](GUIDE.en.md)\n  [CPU](cpu.png) / [GPU](gpu.png)\n";
+        let lines: Vec<_> = guide_lines(text).collect();
+        assert_eq!(
+            lines,
+            [
+                (true, "概览".into()),
+                (false, "F1 · English".into()),
+                (false, "  CPU / GPU".into()),
+            ]
+        );
+    }
 }

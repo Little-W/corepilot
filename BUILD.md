@@ -4,7 +4,7 @@
 
 ## 系统依赖
 
-目标环境为 Linux x86-64、systemd、Python 3.11 或更高版本、PyGObject、PyCairo、GTK 4.22 或更高版本及 Libadwaita 1.9 或更高版本。请确保 `/usr/bin/python3` 可以导入 `gi` 和 `cairo`，并安装 GTK、Libadwaita 与 GLibUnix 的类型库。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。在支持 NVIDIA 动态加速的笔记本上，按方案启用动态加速需要安装 `nvidia-powerd.service`。
+目标环境为 Linux x86-64、systemd、GTK 4.16 或更高版本及 Libadwaita 1.7 或更高版本。桌面客户端和系统服务由 Rust 编译。处理器调校需要内核 MSR 接口。NVIDIA 扩展监测使用 `nvidia-smi`。在支持 NVIDIA 动态加速的笔记本上，按方案启用动态加速需要安装 `nvidia-powerd.service`。
 
 KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编译面板需要 Qt 6 Quick、QML、Wayland 客户端、LayerShellQt 和 KWindowSystem 的开发库。运行时需要 Plasma Components、Kirigami、KSvg 以及 KWindowSystem 的 Wayland 插件。其他桌面以及缺少 KDE 组件的环境使用 GTK 快捷面板，Wayland 定位可使用 GTK4 Layer Shell，X11 定位使用 libX11。
 
@@ -39,20 +39,32 @@ KDE Plasma 6 使用系统主题的仪表图标和原生电源快捷面板。编�
 
 内存设置读取和 RU 指引导出已适配 Dell G15 5511，主板型号为 `0YC2KJ`，BIOS 为 1.29.0。CorePilot 会核对机型、主板、处理器、固件和内存设置表，再根据[内存草稿](GUIDE.md#内存设置)生成指引。
 
-已有 16 MiB BIOS 区域镜像或 32 MiB SPI 镜像时，可用 `/usr/bin/python3 tools/check_memory_rom.py "/path/to/bios.rom"` 离线核对表单。工具仅输出版本、摘要和字段数量。原始镜像可能包含设备私有信息，请妥善保管。
+在“诊断”分组中选择“BIOS 寄存器”或按 `Ctrl+B`，然后打开“UEFI 表单 · IFR”。可读取本机固件，或在桌面进程中离线解析 Setup 模块、HII 表单包、原始 IFR 表单集和 IFRExtractor 详细文本。镜像读取支持上述机型和版本的 16 MiB BIOS 区域与 32 MiB SPI 镜像。原始镜像可能包含设备私有信息，请妥善保管。
 
-开发时可用 `/usr/bin/python3 tools/check_memory_ifr.py "/path/to/BIOS IFR.txt"` 离线核对变量声明、表单、字段和速率选项。程序运行和安装均无需原始 IFR 文件。内存草稿的取值还参照 [Intel Tiger Lake FSPM 配置定义](https://github.com/intel/FSP/blob/master/TigerLakeFspBinPkg/Client/Include/FspmUpd.h)。
+以下命令按变量名和偏移排序，输出 [SlimIFR](https://github.com/GeographicCone/SlimIFR) 支持的单选框、复选框、数值和字符串设置。完整设置与指令可在图形界面分别导出。
+
+```sh
+cargo run --locked -p corepilot-hw --example ifr -- "/path/to/IFR-Verbose.txt"
+```
+
+内存草稿的取值还参照 [Intel Tiger Lake FSPM 配置定义](https://github.com/intel/FSP/blob/master/TigerLakeFspBinPkg/Client/Include/FspmUpd.h)。
 
 ## 构建与测试
 
-`monitor/build.sh` 获取指定版本的 Mission Center 和子模块，应用 [CorePilot 界面补丁](monitor/corepilot.patch)和[列表刷新补丁](monitor/scroll.patch)，并编译监测组件与 Magpie。默认输出目录为 `build/gtk/out`。显卡服务使用 `gpu/Cargo.lock` 构建。界面测试使用隔离的显示环境和模拟设备，运行前需安装 Xvfb、D-Bus 和 Ruff。
+`monitor/build.sh` 获取指定版本的 Mission Center 和子模块，应用 [CorePilot 界面补丁](monitor/corepilot.patch)和[列表刷新补丁](monitor/scroll.patch)，并编译监测组件与 Magpie。默认输出目录为 `build/gtk/out`。显卡服务使用 `gpu/Cargo.lock` 构建。界面测试需要 Xvfb 和 D-Bus。GTK 测试在独立显示会话运行，使用临时配置目录。
 
 ```sh
 ./monitor/build.sh
-xvfb-run -a -s "-screen 0 1450x1800x24" env COREPILOT_TEST_X11_ANCHOR=1 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory /usr/bin/python3 -m unittest discover -s tests
-xvfb-run -a -s "-screen 0 1450x1800x24" env COREPILOT_LANGUAGE=en GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory /usr/bin/python3 -m unittest tests.test_gtk_gpu_english tests.test_gtk_monitor_english tests.test_gtk_tuning_english tests.test_language tests.test_gtk_memory tests.test_ru_guide
-ruff check .
-ruff format --check .
+export CARGO_TARGET_DIR="$PWD/build/rust"
+cargo build --locked --release -p corepilot-app -p corepilot-service
+test_dir=$(mktemp -d)
+export XDG_CONFIG_HOME="$test_dir/config" XDG_CACHE_HOME="$test_dir/cache" XDG_DATA_HOME="$test_dir/data"
+export GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GNOTIFICATION_BACKEND=gtk COREPILOT_TEST_PRIVATE_BUS=1
+xvfb-run -a dbus-run-session -- cargo test --locked --workspace -- --test-threads=1
+cargo test --locked -p corepilot-app -- --ignored --list | sed -n 's/: test$//p' |
+while read -r test_name; do
+    xvfb-run -a dbus-run-session -- cargo test --locked -p corepilot-app -- --ignored --exact "$test_name" || exit 1
+done
 ```
 
 使用 Qt 6 和 Plasma 组件时，可在独立显示环境中验证方案下拉列表、风扇时长和更新操作。
@@ -69,21 +81,9 @@ xvfb-run -a -s "-screen 0 1024x768x24" env QT_QPA_PLATFORM=xcb "$(pkg-config --v
 
 在 Wayland 桌面，主窗口和 KDE 快捷面板会优先连接 Wayland。主窗口遵循用户指定的 `GDK_BACKEND`。在单独使用 X11 的桌面，两者均可通过 X11 打开。
 
-在 Wayland 桌面运行 `/usr/bin/python3 tests/measure_scroll.py` 可以测量普通窗口的滚动帧率。程序使用模拟的硬件设置，默认依次测试系统服务、应用与进程、功耗与温度以及偏好设置。每页测量 6 秒，每隔 85 毫秒滚动一格。长列表从中段开始滚动。
-
-下面的命令使用 Intel 核显，测量两种列表以及键盘灯效、风扇和仪表动画。测试时请保持窗口可见且大小不变。
-
-```sh
-/usr/bin/python3 tests/measure_scroll.py --intel --pages services-page apps-page dell cooling dashboard
-```
-
-帧率和帧间隔来自桌面合成器记录的实际显示时间。程序也会统计连续刷新的次数，以及滚动中位置不变或意外反向的帧数。滚动速度统计会排除起步或换向后的前 200 毫秒。
-
-运行 `/usr/bin/python3 tests/measure_scroll.py --intel --compare --pages services-page apps-page`，可以在同一个列表中比较滚轮动画和匀速滚动。第二次测量会直接调整滚动条的位置，速度按每 85 毫秒移动一格滚轮的距离计算。
+使用 `cargo test --locked -p corepilot-app scroll::` 验证滚轮位移、换向、触控板边界行为和长列表的行高变化。可在偏好设置中启用或关闭平滑滚动。
 
 ## 许可与技术资料
-
-滚轮动画参考了 Waywallen 的 `WheelScrollAnimator`，使用 [MIT 许可](LICENSE.waywallen)。连续滚动时，CorePilot 根据每次输入的间隔和距离更新目标位置，并按屏幕刷新节奏移动页面。
 
 本项目采用 [GPL-3.0-only](LICENSE)。电压转换及 OC mailbox 命令编码改编自 George Whewell 的 [undervolt.py 2d825f9](https://github.com/georgewhewell/undervolt/blob/2d825f962b3cc57cb3b24337fec69b5ab25928eb/undervolt.py)，上游使用 [GPL-2.0-or-later](LICENSE.undervolt)。
 
