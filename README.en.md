@@ -28,9 +28,33 @@ Download a package for your system and the matching `SHA256SUMS` file from [GitH
 
 Install one variant of the DEB, RPM or tar.gz package. The native build uses the system's GTK 4.22, Libadwaita 1.9 and GLib 2.88 or later. For older distributions with glibc 2.35 or later, choose the file marked `compat`. It bundles the desktop libraries and uses the GTK quick panel when the private loader is active.
 
-DEB and RPM packages include both system services. After installing, run `sudo corepilot-setup` from the desktop account that will control the hardware. The setup command grants access to one user and enables both services. Resolve any existing local CorePilot units or standalone `lactd.service` before setup.
+DEB and RPM packages include the desktop client and both system services. After installing, run `sudo corepilot-setup` from the desktop account that will control the hardware. The setup command grants access to one user and enables both services. Resolve any existing local CorePilot units or standalone `lactd.service` before setup.
 
-The AppImage includes the desktop client and monitor and selects the runtime based on the system glibc version. Hardware tuning requires the system services. Move the image to a permanent location before enabling automatic startup.
+The AppImage includes the desktop client and monitor and selects the runtime based on the system glibc version. Move the image to a permanent location before enabling automatic startup.
+
+#### Install system services for the AppImage
+
+Hardware tuning requires the CorePilot system services. Download the DEB or RPM matching the AppImage version from the same [GitHub Release](https://github.com/Little-W/corepilot/releases/latest). The package includes the desktop client and both system services; you can continue to launch the desktop client from the AppImage. The following commands use version 3.8.1 as an example. In the download directory, choose the install command for your distribution:
+
+```sh
+# Ubuntu 22.04 or 24.04
+sudo apt install ./corepilot-compat_3.8.1_amd64.deb
+
+# Fedora
+sudo dnf install ./corepilot-compat-3.8.1-1.x86_64.rpm
+
+# openSUSE
+sudo zypper install ./corepilot-compat-3.8.1-1.x86_64.rpm
+```
+
+After installation, run these commands from your regular desktop account to grant it access and start the services:
+
+```sh
+sudo corepilot-setup
+systemctl status corepilot.service corepilot-gpu.service
+```
+
+Resolve any existing local CorePilot units or standalone `lactd.service` before running setup. See the [deployment instructions in Chinese](BUILD.md#安装包与系统服务) for details.
 
 For development builds, download the `CorePilot-linux-x86_64` archive from a successful [GitHub Actions run](https://github.com/Little-W/corepilot/actions/workflows/linux.yml). It contains all four formats and their checksums.
 

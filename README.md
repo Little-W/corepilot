@@ -30,7 +30,31 @@ DEB、RPM 和 tar.gz 各有两个版本，选择其中一个安装。原生版�
 
 DEB 和 RPM 含桌面程序及两项系统服务。首次安装后，使用日常登录桌面的账户运行 `sudo corepilot-setup` 授权并启用服务。该命令将硬件管理权限授予一个本地账户。已有独立 LACT 服务或源代码安装的系统服务时，请先查看[部署说明](BUILD.md#安装包与系统服务)。
 
-AppImage 包含桌面程序和监测组件，会根据系统的 glibc 版本自动选择运行库。硬件调校需配套的系统服务。请将 AppImage 放在固定目录后再启用登录启动。
+AppImage 包含桌面程序和监测组件，会根据系统的 glibc 版本自动选择运行库。请将 AppImage 放在固定目录后再启用登录启动。
+
+#### 为 AppImage 安装系统服务
+
+硬件调校需要运行 CorePilot 系统服务。从同一个 [GitHub Release](https://github.com/Little-W/corepilot/releases/latest) 下载与 AppImage 版本相同的 DEB 或 RPM。安装包包含桌面程序和两项系统服务；安装后仍可使用 AppImage 启动桌面程序。以下命令以 3.8.1 为例，在下载目录中根据发行版选择一条安装命令：
+
+```sh
+# Ubuntu 22.04 或 24.04
+sudo apt install ./corepilot-compat_3.8.1_amd64.deb
+
+# Fedora
+sudo dnf install ./corepilot-compat-3.8.1-1.x86_64.rpm
+
+# openSUSE
+sudo zypper install ./corepilot-compat-3.8.1-1.x86_64.rpm
+```
+
+安装后，使用日常登录桌面的账户运行以下命令，授权该账户并启动服务：
+
+```sh
+sudo corepilot-setup
+systemctl status corepilot.service corepilot-gpu.service
+```
+
+已有独立 LACT 服务或源代码安装的系统服务时，请先查看[部署说明](BUILD.md#安装包与系统服务)。
 
 开发版可从 [GitHub Actions](https://github.com/Little-W/corepilot/actions/workflows/linux.yml) 的成功构建中下载，四种格式和校验文件都在 `CorePilot-linux-x86_64` 压缩包内。
 

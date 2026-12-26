@@ -1,5 +1,31 @@
 # CorePilot AppImage
 
+## System services
+
+Hardware tuning requires the CorePilot system services. Download the DEB or RPM matching the AppImage version from the same [GitHub Release](https://github.com/Little-W/corepilot/releases/latest). The package installs the desktop client and both system services. You can continue to launch the client from the AppImage. For version 3.8.1, choose the install command for your distribution in the download directory:
+
+```sh
+# Ubuntu 22.04 or 24.04
+sudo apt install ./corepilot-compat_3.8.1_amd64.deb
+
+# Fedora
+sudo dnf install ./corepilot-compat-3.8.1-1.x86_64.rpm
+
+# openSUSE
+sudo zypper install ./corepilot-compat-3.8.1-1.x86_64.rpm
+```
+
+Run the following commands from the regular desktop account to grant it access and start the services:
+
+```sh
+sudo corepilot-setup
+systemctl status corepilot.service corepilot-gpu.service
+```
+
+Resolve existing local CorePilot units or a standalone `lactd.service` before setup; see the [deployment instructions in Chinese](../../BUILD.md#安装包与系统服务).
+
+## Building
+
 Run the packager on the same x86_64 distribution used to build the stage. With Ubuntu 26.04, the packaging tools are `squashfs-tools`, `binutils`, `patchelf`, `curl`, `ca-certificates` and `libglib2.0-bin`. Keep the GTK 4, Libadwaita and monitor dependencies used to build the staged client installed in the build environment. `pkg-config` with `libgdk-pixbuf-2.0-dev`, `librsvg2-common`, `adwaita-icon-theme`, `gsettings-desktop-schemas` and `shared-mime-info` provide additional loaders and desktop assets when available.
 
 ```sh
