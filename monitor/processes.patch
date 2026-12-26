@@ -1,0 +1,150 @@
+diff --git a/src/apps_page/mod.rs b/src/apps_page/mod.rs
+index 168189f..fff8f5b 100644
+--- a/src/apps_page/mod.rs
++++ b/src/apps_page/mod.rs
+@@ -28,15 +28,24 @@ use arrayvec::ArrayString;
+ use gtk::{gio, glib, subclass::prelude::*};
+ 
+ use crate::i18n::{i18n, ni18n_f};
+-use crate::magpie_client::App;
++use crate::magpie_client::{App, Process};
+ use crate::table_view::cached_icon::LightCachedIcon;
+ use crate::table_view::{
+-    collect_process_subtree, is_tree_view, update_app_icons, update_apps, update_processes,
++    is_tree_view, update_app_icons, update_apps, update_processes,
+     ContentType, ProcessActionBar, RowModel, RowModelBuilder, SectionType, SettingsNamespace,
+     TableView,
+ };
+ use crate::widgets::Placeholder;
+ 
++// Processes may have an unavailable parent or belong to a separate root,
++// such as the kernel thread manager. Each root starts its own tree.
++fn process_roots(processes: &HashMap<u32, Process>) -> HashSet<u32> {
++    processes.iter().filter_map(|(&pid, process)| {
++        (process.parent == 0 || process.parent == pid || !processes.contains_key(&process.parent))
++            .then_some(pid)
++    }).collect()
++}
++
+ pub mod actions;
+ 
+ mod imp {
+@@ -320,37 +329,22 @@ impl AppsPage {
+ 
+         let mut process_model_map = HashMap::new();
+         let root_process = readings.running_processes.keys().min().unwrap_or(&1);
+-        if flat {
+-            let mut pids = HashSet::new();
+-            if let Some(init) = readings.running_processes.get(root_process) {
+-                for child in &init.children {
+-                    collect_process_subtree(&readings.running_processes, *child, &mut pids);
+-                }
+-            }
+-            update_processes(
+-                &readings.running_processes,
+-                pids,
+-                &imp.processes_section.children(),
+-                &imp.app_icons.borrow(),
+-                &Default::default(),
+-                use_merged_stats,
+-                SectionType::SecondSection,
+-                None,
+-                &mut process_model_map,
+-            );
+-        } else if let Some(init) = readings.running_processes.get(root_process) {
+-            update_processes(
+-                &readings.running_processes,
+-                init.children.clone().drain(..).collect(),
+-                &imp.processes_section.children(),
+-                &imp.app_icons.borrow(),
+-                &Default::default(),
+-                use_merged_stats,
+-                SectionType::SecondSection,
+-                None,
+-                &mut process_model_map,
+-            );
+-        }
++        let pids = if flat {
++            readings.running_processes.keys().copied().collect()
++        } else {
++            process_roots(&readings.running_processes)
++        };
++        update_processes(
++            &readings.running_processes,
++            pids,
++            &imp.processes_section.children(),
++            &imp.app_icons.borrow(),
++            &Default::default(),
++            use_merged_stats,
++            SectionType::SecondSection,
++            None,
++            &mut process_model_map,
++        );
+         imp.root_process.set(*root_process);
+ 
+         update_apps(
+@@ -384,3 +378,19 @@ impl AppsPage {
+         WidgetExt::activate_action(&*self.imp().table_view, name, None)
+     }
+ }
++
++#[cfg(test)]
++mod root_tests {
++    use super::*;
++    #[test]
++    fn roots_include_init_kernel_threads_and_missing_parents() {
++        let process = |pid, parent| Process { pid, parent, ..Default::default() };
++        let processes = HashMap::from([
++            (1, process(1, 0)), (2, process(2, 0)), (3, process(3, 2)),
++            (42, process(42, 1)), (100, process(100, 99)),
++        ]);
++        assert_eq!(process_roots(&processes), HashSet::from([1, 2, 100]));
++        assert_eq!(processes.keys().copied().collect::<HashSet<_>>(), HashSet::from([1, 2, 3, 42, 100]));
++        assert!(process_roots(&HashMap::new()).is_empty());
++    }
++}
+diff --git a/src/table_view/mod.rs b/src/table_view/mod.rs
+index 29439f0..2eda475 100644
+--- a/src/table_view/mod.rs
++++ b/src/table_view/mod.rs
+@@ -1037,10 +1037,39 @@ mod imp {
+             };
+ 
+             let filter = self.filter.borrow().downgrade();
++            let list = self.filter_list_model.borrow().as_ref().map(|model| model.downgrade());
++            let searching = Cell::new(false);
++            let collapsed = RefCell::new(Vec::<glib::WeakRef<gtk::TreeListRow>>::new());
+             window
+                 .imp()
+                 .header_search_entry
+-                .connect_search_changed(move |_| {
++                .connect_search_changed(move |entry| {
++                    let active = !entry.text().trim().is_empty();
++                    if active != searching.replace(active) {
++                        if active {
++                            if let Some(tree) = list.as_ref().and_then(|weak| weak.upgrade())
++                                .and_then(|model| model.model())
++                                .and_downcast::<gtk::TreeListModel>()
++                            {
++                                let mut rows = collapsed.borrow_mut();
++                                rows.clear();
++                                let mut index = 0;
++                                while index < tree.n_items() {
++                                    if let Some(row) = tree.item(index).and_downcast::<gtk::TreeListRow>() {
++                                        if row.is_expandable() && !row.is_expanded() {
++                                            rows.push(row.downgrade());
++                                            row.set_expanded(true);
++                                        }
++                                    }
++                                    index += 1;
++                                }
++                            }
++                        } else {
++                            for row in collapsed.borrow_mut().drain(..).filter_map(|weak| weak.upgrade()) {
++                                row.set_expanded(false);
++                            }
++                        }
++                    }
+                     if let Some(filter) = filter.upgrade() {
+                         filter.changed(gtk::FilterChange::Different);
+                     }

@@ -19,11 +19,14 @@ if ! git -C "$source" rev-parse --verify HEAD >/dev/null 2>&1; then
 fi
 test "$(git -C "$source" rev-parse HEAD)" = "$version"
 git -C "$source" submodule update --init --recursive --jobs 3
-for patch in "$root/monitor/corepilot.patch" "$root/monitor/scroll.patch"; do
+for patch in "$root/monitor/corepilot.patch" "$root/monitor/scroll.patch" "$root/monitor/processes.patch" "$root/monitor/gpu-env.patch"; do
     if ! git -C "$source" apply --check --reverse "$patch" 2>/dev/null; then
         git -C "$source" apply "$patch"
     fi
 done
+if ! git -C "$source/subprojects/graph-widget" apply --check --reverse "$root/monitor/graph-resize.patch" 2>/dev/null; then
+    git -C "$source/subprojects/graph-widget" apply "$root/monitor/graph-resize.patch"
+fi
 ./monitor/assets.sh "$source" "$BUILD_ROOT"
 cd "$source"
 cargo build --lib --release --locked --target-dir "$work/target"

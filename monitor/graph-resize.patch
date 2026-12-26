@@ -1,0 +1,172 @@
+diff --git a/src/widget.rs b/src/widget.rs
+index b9c44aa..f180045 100644
+--- a/src/widget.rs
++++ b/src/widget.rs
+@@ -18,7 +18,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ 
+ use glib::{ParamSpec, Properties, Value};
+ use gtk::gdk;
+@@ -85,6 +85,9 @@ mod imp {
+ 
+         pub(crate) need_redraw: Cell<bool>,
+         cached_snapshot: Cell<Option<gsk::RenderNode>>,
++        resize_snapshot: RefCell<Option<(gsk::RenderNode, i32, i32)>>,
++        resizing: Cell<bool>,
++        resize_ready: Cell<bool>,
+ 
+         pub data_sets: Cell<Vec<DatasetGroup>>,
+     }
+@@ -107,6 +110,9 @@ mod imp {
+                 prev_size: Cell::new((0, 0)),
+                 need_redraw: Cell::new(true),
+                 cached_snapshot: Cell::new(None),
++                resize_snapshot: RefCell::new(None),
++                resizing: Cell::new(false),
++                resize_ready: Cell::new(false),
+                 data_sets: Cell::new(vec![]),
+             }
+         }
+@@ -349,14 +355,134 @@ mod imp {
+ 
+             let (prev_width, prev_height) = self.prev_size.get();
+             let (width, height) = (this.width(), this.height());
+-
+-            if prev_width != width || prev_height != height {
++            let size_changed = prev_width != width || prev_height != height;
++            let can_scale = self
++                .resize_snapshot
++                .borrow()
++                .as_ref()
++                .is_some_and(|(_, w, h)| *w > 0 && *h > 0 && width > 0 && height > 0);
++            let ready = self.resize_ready.replace(false);
++            if size_changed && !ready && can_scale && !self.resizing.replace(true) {
++                let size = Cell::new((width, height));
++                let unchanged = Cell::new(0);
++                this.add_tick_callback(move |widget, _| {
++                    let current = (widget.width(), widget.height());
++                    if current == size.get() {
++                        unchanged.set(unchanged.get() + 1);
++                    } else {
++                        size.set(current);
++                        unchanged.set(0);
++                    }
++                    if unchanged.get() < 2 {
++                        return glib::ControlFlow::Continue;
++                    }
++                    widget.imp().resizing.set(false);
++                    widget.imp().resize_ready.set(true);
++                    widget.queue_draw();
++                    glib::ControlFlow::Break
++                });
++            }
++            if self.resizing.get() && can_scale {
++                if let Some((node, cached_width, cached_height)) =
++                    self.resize_snapshot.borrow().as_ref()
++                {
++                    snapshot.save();
++                    snapshot.scale(
++                        width as f32 / *cached_width as f32,
++                        height as f32 / *cached_height as f32,
++                    );
++                    snapshot.append_node(node.clone());
++                    snapshot.restore();
++                    return;
++                }
++            }
++            if size_changed {
+                 this.emit_by_name::<()>("resize", &[]);
+                 self.prev_size.set((width, height));
+-                self.obj().force_redraw();
++                this.force_redraw();
+             }
++            let rendered = Snapshot::new();
++            self.render(&rendered, width as f32, height as f32, surface.scale());
++            if let Some(node) = rendered.to_node() {
++                snapshot.append_node(node.clone());
++                self.resize_snapshot.replace(Some((node, width, height)));
++            }
++        }
++    }
++
++    #[cfg(test)]
++    mod resize_tests {
++        use super::*;
++        use mc_graph_core::dataset::DatasetGroup;
++        use std::time::{Duration, Instant};
+ 
+-            self.render(snapshot, width as f32, height as f32, surface.scale());
++        #[test]
++        fn resize_cache_rebuilds_latest_data_at_final_size() {
++            if std::env::var_os("DISPLAY").is_none()
++                && std::env::var_os("WAYLAND_DISPLAY").is_none()
++            {
++                return;
++            }
++            gtk::test_synced(|| {
++                adw::init().unwrap();
++                let graph = super::super::GraphWidget::new();
++                graph.set_data_points(60);
++                graph.set_grid_visible(true);
++                graph.set_base_color(&gdk::RGBA::new(0.2, 0.5, 0.9, 1.));
++                graph.add_dataset(DatasetGroup::new_with_fill(30.));
++                graph.set_size_request(400, 200);
++                let window = gtk::Window::new();
++                window.set_child(Some(&graph));
++                window.present();
++                let spin = |ms| {
++                    let end = Instant::now() + Duration::from_millis(ms);
++                    let context = glib::MainContext::default();
++                    while Instant::now() < end {
++                        while context.pending() {
++                            context.iteration(false);
++                        }
++                        std::thread::sleep(Duration::from_millis(2));
++                    }
++                };
++                spin(250);
++                let initial = graph
++                    .imp()
++                    .resize_snapshot
++                    .borrow()
++                    .as_ref()
++                    .unwrap()
++                    .0
++                    .serialize();
++                graph.set_size_request(600, 200);
++                let end = Instant::now() + Duration::from_secs(2);
++                while !graph.imp().resizing.get() && Instant::now() < end {
++                    spin(2);
++                }
++                assert!(graph.imp().resizing.get());
++                graph.add_data_point(vec![vec![95.]]);
++                graph.force_redraw();
++                spin(250);
++                assert!(!graph.imp().resizing.get());
++                let (final_data, width, height) = {
++                    let cache = graph.imp().resize_snapshot.borrow();
++                    let (node, width, height) = cache.as_ref().unwrap();
++                    (node.serialize(), *width, *height)
++                };
++                assert_eq!((width, height), (graph.width(), graph.height()));
++                assert_ne!(initial.as_ref(), final_data.as_ref());
++                graph.force_redraw();
++                spin(100);
++                let rebuilt = graph
++                    .imp()
++                    .resize_snapshot
++                    .borrow()
++                    .as_ref()
++                    .unwrap()
++                    .0
++                    .serialize();
++                assert_eq!(final_data.as_ref(), rebuilt.as_ref());
++                window.close();
++            });
+         }
+     }
+ }
