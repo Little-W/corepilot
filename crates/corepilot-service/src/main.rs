@@ -253,14 +253,21 @@ async fn handle_client(
                                 encode_line(&Value::Object(out))
                             }
                         }
-                    } else if op == "inventory" || op == "ru_guide" || op == "bios_registers" {
+                    } else if matches!(op.as_str(), "inventory" | "ru_guide" | "bios_registers" | "bios_ifr") {
+                        let page = msg.get("page").and_then(Value::as_u64);
                         let valid = {
                             let s = svc.lock().await;
+                            let fields_ok = if op == "bios_ifr" {
+                                msg.len() == 2 && page.is_some()
+                            } else {
+                                msg.len() == 1
+                            };
                             if s.stopping {
                                 Err("服务正在退出".to_string())
-                            } else if msg.len() != 1 || !s.clients.contains(&client_id) {
+                            } else if !s.clients.contains(&client_id) || !fields_ok {
                                 Err(match op.as_str() {
                                     "inventory" => "只能从已验证的连接读取本机设备信息".to_string(),
+                                    "bios_ifr" => "读取本机 IFR 需要已验证的连接和有效的页码。".to_string(),
                                     "bios_registers" => "只能从已验证的连接读取本机 BIOS 寄存器".to_string(),
                                     _ => "只能从已验证的连接核对本机 BIOS，不能指定路径或偏移。".to_string(),
                                 })
@@ -274,6 +281,12 @@ async fn handle_client(
                                 let mut m = Map::new();
                                 m.insert("board".into(), Value::Object(b));
                                 Ok(m)
+                            }
+                            Ok(()) if op == "bios_ifr" => {
+                                let page = page.expect("validated IFR page");
+                                tokio::task::spawn_blocking(move || memory_rom::ifr_page(page))
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()))
                             }
                             Ok(()) if op == "bios_registers" => {
                                 let r = tokio::task::spawn_blocking(bios_registers::read)

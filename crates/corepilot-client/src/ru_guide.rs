@@ -31,7 +31,7 @@ fn receive_reply(reader: &mut BufReader<&UnixStream>, expected_op: &str) -> Resu
     Ok(obj.clone())
 }
 
-fn request_live_rom() -> Result<Map<String, Value>, String> {
+fn verified_service() -> Result<UnixStream, String> {
     let stream = UnixStream::connect(SOCKET_PATH).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -50,12 +50,54 @@ fn request_live_rom() -> Result<Map<String, Value>, String> {
             return Err(tr("系统服务身份无效。", "Could not verify the system service.").into());
         }
     }
-    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+
     let mut reader = BufReader::new(&stream);
     let hello = receive_reply(&mut reader, "hello")?;
     if hello.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION)) {
         return Err(tr("请同步更新 CorePilot 系统服务。", "Update the CorePilot system service to match the client.").into());
     }
+    Ok(stream)
+}
+
+pub fn read_setup_forms() -> Result<corepilot_hw::ifr::Document, String> {
+    let stream = verified_service()?;
+    let mut reader = BufReader::new(&stream);
+    let mut data = Vec::new();
+    let mut count = None;
+    for page in 0..64 {
+        writeln!(
+            &stream,
+            "{}",
+            serde_json::json!({"op":"bios_ifr","page":page})
+        )
+        .map_err(|e| e.to_string())?;
+        let reply = receive_reply(&mut reader, "bios_ifr")?;
+        let pages = reply.get("pages").and_then(Value::as_u64).unwrap_or(0);
+        let hex = reply.get("hii").and_then(Value::as_str).unwrap_or_default();
+        if pages > 64
+            || count.replace(pages).is_some_and(|n| n != pages)
+            || reply.get("page").and_then(Value::as_u64) != Some(page)
+            || pages <= page
+            || hex.is_empty()
+            || !hex.is_ascii()
+            || hex.len() % 2 != 0
+        {
+            return Err(tr("IFR 数据不完整", "Incomplete IFR data").into());
+        }
+        for pos in (0..hex.len()).step_by(2) {
+            data.push(u8::from_str_radix(&hex[pos..pos + 2], 16).map_err(|e| e.to_string())?);
+        }
+        if page + 1 == pages {
+            return corepilot_hw::ifr::parse(&data);
+        }
+    }
+    Err("HII package limit".into())
+}
+
+fn request_live_rom() -> Result<Map<String, Value>, String> {
+    let stream = verified_service()?;
+    let mut reader = BufReader::new(&stream);
+    let mut writer=&stream;
     writer.write_all(b"{\"op\":\"ru_guide\"}\n").map_err(|e| e.to_string())?;
     receive_reply(&mut reader, "ru_guide")
 }

@@ -9,6 +9,7 @@ pub mod firmware;
 pub mod gpu_boost;
 pub mod gpu_target;
 pub mod hardware;
+pub mod ifr;
 pub mod lact_client;
 pub mod memory_ifr;
 pub mod memory_rom;

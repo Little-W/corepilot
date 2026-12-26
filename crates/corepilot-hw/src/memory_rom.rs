@@ -378,3 +378,61 @@ pub fn live() -> Result<Map<String, Value>, String> {
     out.insert("rom".into(), proof);
     Ok(out)
 }
+
+// The offsets below identify the HII string and form packages in the verified
+// section. Only these packages can be requested by a connected desktop client.
+pub fn setup_packages(image: &[u8]) -> Result<Vec<u8>, String> {
+    let section = match image.len() {
+        LENGTH => image,
+        n if n == 16 << 20 || n == 32 << 20 => {
+            let base = if n == 32 << 20 {
+                flash_base(&image[..4096])?
+            } else {
+                0
+            };
+            let start = (base + SECTION) as usize;
+            &image[start..start + LENGTH]
+        }
+        _ => return Err("BIOS 镜像大小不匹配".into()),
+    };
+    let data = expand(section)?;
+    let mut out = Vec::new();
+    for offset in [
+        0xb4e10, 0x116fb0, HII, 0x141180, 0x173130, 0x175e00, 0x1b0f20, 0x1b3db0, 0x1fc8d8,
+        0x1fece8, 0x343b08, 0x344be8,
+    ] {
+        let header = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        let n = (header & 0xffffff) as usize;
+        check(
+            matches!(header >> 24, 2 | 4) && n > 4 && offset + n <= data.len(),
+            "HII",
+        )?;
+        out.extend_from_slice(&data[offset..offset + n]);
+    }
+    Ok(out)
+}
+
+pub fn ifr_page(page: u64) -> Result<Map<String, Value>, String> {
+    use std::fmt::Write;
+    const SIZE: usize = 128 * 1024;
+    static PACKAGES: OnceLock<Vec<u8>> = OnceLock::new();
+    if PACKAGES.get().is_none() {
+        let _ = PACKAGES.set(setup_packages(&read_section()?)?);
+    }
+    let data = PACKAGES.get().unwrap();
+    let pages = data.len().div_ceil(SIZE);
+    if page >= pages as u64 {
+        return Err("IFR 页码超出范围".into());
+    }
+    let start = page as usize * SIZE;
+    let bytes = &data[start..data.len().min(start + SIZE)];
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02X}");
+    }
+    Ok(Map::from_iter([
+        ("page".into(), page.into()),
+        ("pages".into(), pages.into()),
+        ("hii".into(), hex.into()),
+    ]))
+}

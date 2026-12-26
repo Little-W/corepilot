@@ -415,6 +415,13 @@ impl Service {
                 }
                 return memory_rom::live();
             }
+            "bios_ifr" => {
+                if msg.len() != 2 || !self.clients.contains(&client_id) {
+                    return Err("IFR 请求无效".into());
+                }
+                let page = msg.get("page").and_then(Value::as_u64).ok_or("IFR 页码无效")?;
+                return memory_rom::ifr_page(page);
+            }
             "bios_registers" => {
                 if msg.len() != 1 || !self.clients.contains(&client_id) {
                     return Err("只能从已验证的连接读取本机 BIOS 寄存器".into());
