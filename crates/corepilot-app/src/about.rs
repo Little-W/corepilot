@@ -38,7 +38,6 @@ pub fn show_about(win: &adw::ApplicationWindow) {
     let dlg = adw::AboutDialog::builder()
         .application_name("CorePilot")
         .application_icon(APP_ID)
-        .developer_name("Yusen")
         .developers(vec!["Yusen https://github.com/Little-W".to_string()])
         .version(VERSION)
         .website("https://github.com/Little-W/corepilot")
