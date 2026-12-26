@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+
+appdir=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)}
+client="$appdir/opt/corepilot"
+export COREPILOT_BIN="${APPIMAGE:-$appdir/AppRun}"
+export COREPILOT_SYSTEM_GTK=1
+export COREPILOT_MONITOR="$client/monitor"
+export GSETTINGS_SCHEMA_DIR="$COREPILOT_MONITOR"
+export XDG_DATA_DIRS="$appdir/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+qt_modules_present() {
+    for module in QtQuick/Controls QtQuick/Layouts QtQuick/Shapes \
+        org/kde/kirigami org/kde/plasma/core org/kde/plasma/components; do
+        if [ ! -f "$1/$module/qmldir" ]; then return 1; fi
+    done
+}
+
+qt_platform_present() {
+    for plugin_dir in "$1" /usr/lib/x86_64-linux-gnu/qt6/plugins \
+        /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do
+        if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = wayland ]; then
+            for platform in "$plugin_dir"/platforms/libqwayland*.so; do
+                if [ -f "$platform" ] && /lib64/ld-linux-x86-64.so.2 --list "$platform" >/dev/null 2>&1; then
+                    return 0
+                fi
+            done
+        fi
+        if [ -n "${DISPLAY:-}" ] && [ -f "$plugin_dir/platforms/libqxcb.so" ] &&
+            /lib64/ld-linux-x86-64.so.2 --list "$plugin_dir/platforms/libqxcb.so" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+qt_panel_available() {
+    panel="$client/plasma/corepilot-plasma"
+    desktop=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr '[:lower:]' '[:upper:]')
+    case $desktop in *KDE*) ;; *) return 1 ;; esac
+    [ "${COREPILOT_APPIMAGE_GTK_ONLY:-0}" != 1 ] &&
+        [ -x "$panel" ] &&
+        /lib64/ld-linux-x86-64.so.2 --list "$panel" >/dev/null 2>&1 || return 1
+    qt_qml=
+    qt_plugins=
+    if command -v qtpaths6 >/dev/null 2>&1; then
+        qt_qml=$(qtpaths6 --query QT_INSTALL_QML 2>/dev/null) || qt_qml=
+        qt_plugins=$(qtpaths6 --query QT_INSTALL_PLUGINS 2>/dev/null) || qt_plugins=
+    fi
+    qt_platform_present "$qt_plugins" || return 1
+    for qml_dir in "$qt_qml" /usr/lib/x86_64-linux-gnu/qt6/qml \
+        /usr/lib64/qt6/qml /usr/lib/qt6/qml; do
+        if [ -n "$qml_dir" ] && qt_modules_present "$qml_dir"; then return 0; fi
+    done
+    return 1
+}
+
+if [ -x "$appdir/opt/corepilot-gtk/corepilot" ] && ! qt_panel_available; then
+    client="$appdir/opt/corepilot-gtk"
+fi
+
+template="$appdir/usr/lib/corepilot/pixbuf-loaders.cache.in"
+if [ ! -s "$template" ] || [ -n "${GDK_PIXBUF_MODULE_FILE:-}" ]; then
+    exec "$client/corepilot" "$@"
+fi
+
+# The pixbuf cache stores absolute module paths. Write it in a private directory.
+cache=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/corepilot-pixbuf.XXXXXXXX" 2>/dev/null) ||
+    cache=$(mktemp -d "${TMPDIR:-/tmp}/corepilot-pixbuf.XXXXXXXX")
+trap 'rm -rf -- "$cache"' EXIT
+cache_path=$(printf '%s' "$appdir" | sed 's/[\\"]/\\&/g; s/[|&\\]/\\&/g')
+sed "s|@APPDIR@|$cache_path|g" "$template" > "$cache/loaders.cache"
+export GDK_PIXBUF_MODULE_FILE="$cache/loaders.cache"
+
+"$client/corepilot" "$@" <&0 &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; exit 143' TERM
+trap 'kill -INT "$pid" 2>/dev/null || true; wait "$pid" || true; exit 130' INT
+status=0
+wait "$pid" || status=$?
+exit "$status"
