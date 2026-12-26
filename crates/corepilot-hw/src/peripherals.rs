@@ -1,0 +1,688 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Read-only GPU, fan, battery, and CPU peripheral sampler.
+
+use crate::pci_names;
+use corepilot_protocol::round_digits;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+const MIB: f64 = 1_048_576.0;
+const POWER_LIMITS: &[(&str, &str)] = &[
+    ("enforced.power.limit", "power_limit_enforced"),
+    ("power.default_limit", "power_limit_default"),
+    ("power.max_limit", "power_limit_max"),
+];
+
+fn read_text(path: &Path) -> Option<String> {
+    let s = fs::read_to_string(path).ok()?;
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+fn read_num(path: &Path, divisor: f64) -> Option<f64> {
+    let v: f64 = read_text(path)?.parse::<i64>().ok()? as f64;
+    Some(if divisor == 1.0 { v } else { v / divisor })
+}
+
+fn read_int(path: &Path) -> Option<i64> {
+    read_text(path)?.parse().ok()
+}
+
+fn first_num(root: &Path, names: &[&str], divisor: f64) -> Option<f64> {
+    for name in names {
+        if let Some(v) = read_num(&root.join(name), divisor) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn percent(val: Option<f64>, total: Option<f64>) -> Option<f64> {
+    let (v, t) = (val?, total?);
+    if t <= 0.0 {
+        return None;
+    }
+    Some(round_digits((100.0 * v / t).clamp(0.0, 100.0), 2))
+}
+
+fn sample_battery(path: &Path) -> Value {
+    let status = read_text(&path.join("status"));
+    let volts = read_num(&path.join("voltage_now"), 1e6);
+    let nominal = read_num(&path.join("voltage_min_design"), 1e6).or(volts);
+    let mut amps = first_num(path, &["current_now", "current_avg"], 1e6);
+    let mut watts = first_num(path, &["power_now", "power_avg"], 1e6);
+    if let Some(a) = amps {
+        let a = a.abs();
+        amps = Some(a);
+        if watts.is_none()
+            && let Some(v) = volts
+            && v > 0.0
+        {
+            watts = Some(a * v);
+        }
+    }
+    if let Some(w) = watts {
+        let w = w.abs();
+        watts = Some(w);
+        if amps.is_none()
+            && let Some(v) = volts
+            && v > 0.0
+        {
+            amps = Some(w / v);
+        }
+    }
+    let keys = ["now", "full", "full_design"];
+    let mut energy: [Option<f64>; 3] = keys.map(|k| read_num(&path.join(format!("energy_{k}")), 1e6));
+    let charge: [Option<f64>; 3] = keys.map(|k| read_num(&path.join(format!("charge_{k}")), 1e6));
+    for i in 0..3 {
+        if energy[i].is_none()
+            && let (Some(ah), Some(nom)) = (charge[i], nominal)
+            && nom > 0.0
+        {
+            energy[i] = Some(ah * nom);
+        }
+    }
+    let [wh, full_wh, design_wh] = energy;
+    let [now, full, design] = if charge[0].is_some() && charge[1].is_some_and(|x| x > 0.0) {
+        charge
+    } else {
+        energy
+    };
+    let cap = read_int(&path.join("capacity")).filter(|&c| (0..=100).contains(&c)).map(|c| c as f64);
+    let pct = cap.or_else(|| percent(now, full));
+    let health = percent(full, design).or_else(|| percent(full_wh, design_wh));
+
+    let mut seconds: Option<i64> = None;
+    if matches!(status.as_deref(), Some("Charging" | "Discharging")) {
+        let charging = status.as_deref() == Some("Charging");
+        let prefix = if charging { "time_to_full_" } else { "time_to_empty_" };
+        seconds = first_num(path, &[&format!("{prefix}now"), &format!("{prefix}avg")], 1.0)
+            .map(|v| v as i64)
+            .filter(|&v| v > 0);
+        if seconds.is_none() {
+            for (arr, rate) in [(charge, amps), (energy, watts)] {
+                if let (Some(r), Some(level)) = (rate.filter(|&x| x > 0.0), arr[0])
+                    && (!charging || arr[1].is_some_and(|m| m > 0.0))
+                {
+                    let remaining = if charging { arr[1].unwrap() - level } else { level };
+                    seconds = Some((remaining.max(0.0) * 3600.0 / r).round() as i64);
+                    break;
+                }
+            }
+        }
+    }
+    json!({
+        "name": path.file_name().unwrap_or_default().to_string_lossy(),
+        "status": status,
+        "percent": pct,
+        "volts": volts,
+        "amps": amps,
+        "watts": watts,
+        "wh": wh,
+        "full_wh": full_wh,
+        "design_wh": design_wh,
+        "cycles": read_int(&path.join("cycle_count")),
+        "seconds": seconds,
+        "health": health,
+        "wear": health.map(|h| round_digits(100.0 - h, 2)),
+        "charge_start": read_int(&path.join("charge_control_start_threshold")),
+        "charge_end": read_int(&path.join("charge_control_end_threshold")),
+    })
+}
+
+fn read_supplies() -> (Vec<Value>, Option<bool>) {
+    let mut batteries = Vec::new();
+    let mut online = Vec::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir("/sys/class/power_supply")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if read_text(&path.join("scope")).as_deref() == Some("Device") {
+            continue;
+        }
+        let kind = read_text(&path.join("type")).unwrap_or_default();
+        if kind == "Battery" && read_int(&path.join("present")) != Some(0) {
+            batteries.push(sample_battery(&path));
+        } else if matches!(kind.as_str(), "Mains" | "Wireless") || kind.starts_with("USB") {
+            if let Some(v) = read_int(&path.join("online"))
+                && matches!(v, 0 | 1)
+            {
+                online.push(v == 1);
+            }
+        }
+    }
+    let ac = if online.is_empty() { None } else { Some(online.into_iter().any(|b| b)) };
+    (batteries, ac)
+}
+
+fn sample_cpu() -> Value {
+    let cpu = Path::new("/sys/devices/system/cpu");
+    let mut policies: Vec<PathBuf> = fs::read_dir(cpu.join("cpufreq"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("policy"))
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    policies.sort();
+    let values = |name: &str| -> Vec<String> {
+        let set: BTreeSet<String> = policies.iter().filter_map(|p| read_text(&p.join(name))).collect();
+        set.into_iter().collect()
+    };
+    let choices = |name: &str| -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for line in values(name) {
+            for w in line.split_whitespace() {
+                set.insert(w.to_string());
+            }
+        }
+        set.into_iter().collect()
+    };
+    let join_opt = |v: Vec<String>| if v.is_empty() { None } else { Some(v.join(", ")) };
+    let min_mhz = policies
+        .iter()
+        .filter_map(|p| read_num(&p.join("scaling_min_freq"), 1000.0))
+        .reduce(f64::min);
+    let max_mhz = policies
+        .iter()
+        .filter_map(|p| read_num(&p.join("scaling_max_freq"), 1000.0))
+        .reduce(f64::max);
+    let disabled = read_int(&cpu.join("intel_pstate/no_turbo"));
+    let boost = read_int(&cpu.join("cpufreq/boost"));
+    let turbo = match disabled {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => match boost {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+    };
+    let acpi = Path::new("/sys/firmware/acpi");
+    let pp_choices: Vec<String> = read_text(&acpi.join("platform_profile_choices"))
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    json!({
+        "driver": join_opt(values("scaling_driver")),
+        "governor": join_opt(values("scaling_governor")),
+        "epp": join_opt(values("energy_performance_preference")),
+        "platform_profile": read_text(&acpi.join("platform_profile")),
+        "min_mhz": min_mhz,
+        "max_mhz": max_mhz,
+        "turbo": turbo,
+        "governors": choices("scaling_available_governors"),
+        "epp_choices": choices("energy_performance_available_preferences"),
+        "platform_profiles": pp_choices,
+    })
+}
+
+fn discover_gpus() -> BTreeMap<String, Map<String, Value>> {
+    let mut devices = BTreeMap::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir("/sys/bus/pci/devices")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for dev in entries {
+        if !read_text(&dev.join("class")).is_some_and(|c| c.starts_with("0x03")) {
+            continue;
+        }
+        let Some(vendor) = read_text(&dev.join("vendor")) else { continue };
+        if vendor.len() != 6 || !vendor.starts_with("0x") || !vendor[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let driver = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let device = read_text(&dev.join("device")).unwrap_or_default();
+        let pci_id = format!(
+            "{}:{}",
+            vendor.strip_prefix("0x").unwrap_or(&vendor),
+            device.strip_prefix("0x").unwrap_or(&device)
+        );
+        let company = match vendor.to_ascii_lowercase().as_str() {
+            "0x10de" => "NVIDIA".to_string(),
+            "0x1002" => "AMD".to_string(),
+            "0x8086" => "Intel".to_string(),
+            _ => pci_names::lookup(&pci_id, None)
+                .remove("vendor")
+                .unwrap_or_else(|| vendor.clone()),
+        };
+        let model = if device.is_empty() {
+            String::new()
+        } else {
+            pci_names::lookup(&pci_id, None)
+                .remove("model")
+                .unwrap_or_else(|| device.clone())
+        };
+        let pci = dev.file_name().unwrap().to_string_lossy().into_owned();
+        let state = read_text(&dev.join("power/runtime_status")).unwrap_or_else(|| "unknown".into());
+        let name = format!("{company} {model}").trim().to_string();
+        let mut gpu = Map::new();
+        for k in [
+            "temp", "load", "mhz", "memory_mhz", "memory_used", "memory_total", "watts",
+            "power_limit_enforced", "power_limit_default", "power_limit_max",
+            "fan_pct", "active_pct", "memory_load", "pstate", "clock_reasons",
+        ] {
+            gpu.insert(k.into(), Value::Null);
+        }
+        gpu.insert("pci".into(), Value::String(pci.clone()));
+        gpu.insert("vendor".into(), Value::String(company));
+        gpu.insert("driver".into(), driver.map(Value::String).unwrap_or(Value::Null));
+        gpu.insert("name".into(), Value::String(name));
+        gpu.insert("state".into(), Value::String(state));
+        devices.insert(pci, gpu);
+    }
+    devices
+}
+
+fn gpu_is_active(gpu: &mut Map<String, Value>) -> bool {
+    if gpu.get("state").and_then(Value::as_str) != Some("active") {
+        return false;
+    }
+    let pci = gpu.get("pci").and_then(Value::as_str).unwrap_or("");
+    let st = read_text(&PathBuf::from(format!("/sys/bus/pci/devices/{pci}/power/runtime_status")))
+        .unwrap_or_else(|| "unknown".into());
+    let active = st == "active";
+    gpu.insert("state".into(), Value::String(st));
+    active
+}
+
+fn smi_val(raw: &str) -> Option<f64> {
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn smi_query(limits: bool, reasons: bool) -> Result<String, ()> {
+    let mut fields = String::from(
+        "pci.bus_id,name,temperature.gpu,utilization.gpu,clocks.current.graphics,\
+         clocks.current.memory,memory.used,memory.total,power.draw,fan.speed,\
+         utilization.memory,pstate",
+    );
+    if limits {
+        for &(k, _) in POWER_LIMITS {
+            fields.push(',');
+            fields.push_str(k);
+        }
+    }
+    if reasons {
+        fields.push_str(",clocks_throttle_reasons.active");
+    }
+    let output = Command::new("/usr/bin/nvidia-smi")
+        .arg(format!("--query-gpu={fields}"))
+        .arg("--format=csv,noheader,nounits")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn apply_nvidia_rows(devices: &mut BTreeMap<String, Map<String, Value>>, output: &str) {
+    let keys = [
+        "temp", "load", "mhz", "memory_mhz", "memory_used", "memory_total",
+        "watts", "fan_pct", "memory_load",
+    ];
+    for line in output.lines() {
+        let row: Vec<&str> = line.split(',').map(str::trim).collect();
+        if !matches!(row.len(), 12 | 13 | 15 | 16) {
+            continue;
+        }
+        let pci_raw = row[0].to_ascii_lowercase();
+        let pci = if pci_raw.len() >= 12 { &pci_raw[pci_raw.len() - 12..] } else { &pci_raw };
+        let Some(gpu) = devices.get_mut(pci) else { continue };
+        if gpu.get("vendor").and_then(Value::as_str) != Some("NVIDIA") {
+            continue;
+        }
+        if !row[1].is_empty() {
+            gpu.insert("name".into(), Value::String(row[1].to_string()));
+        }
+        let pstate = if row[11].starts_with('P') {
+            Value::String(row[11].to_string())
+        } else {
+            Value::Null
+        };
+        gpu.insert("pstate".into(), pstate);
+        for (&k, &raw) in keys.iter().zip(&row[2..11]) {
+            if let Some(v) = smi_val(raw) {
+                gpu.insert(k.into(), Value::from(v));
+            }
+        }
+        if row.len() >= 15 {
+            for (&(_, k), &raw) in POWER_LIMITS.iter().zip(&row[12..15]) {
+                gpu.insert(k.into(), smi_val(raw).map(Value::from).unwrap_or(Value::Null));
+            }
+        }
+        if matches!(row.len(), 13 | 16) {
+            let s = row[row.len() - 1];
+            let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                s.parse::<u64>().ok()
+            };
+            if let Some(v) = parsed {
+                gpu.insert("clock_reasons".into(), Value::from(v));
+            }
+        }
+    }
+}
+
+fn read_dpm_mhz(path: &Path) -> Option<f64> {
+    let text = read_text(path)?;
+    for line in text.lines() {
+        if !line.contains('*') {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let lower = tok.to_ascii_lowercase();
+            if let Some(num) = lower.strip_suffix("mhz")
+                && let Some(v) = smi_val(num)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn read_fans(hw: &Path) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir(hw)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("fan") && n.ends_with("_input"))
+        })
+        .collect();
+    entries.sort();
+    let source = read_text(&hw.join("name"))
+        .unwrap_or_else(|| hw.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    for path in entries {
+        let fname = path.file_name().unwrap().to_string_lossy();
+        let number = fname.split('_').next().unwrap_or("").to_string();
+        let Some(rpm) = read_int(&path).filter(|&v| v >= 0) else { continue };
+        let label = read_text(&hw.join(format!("{number}_label"))).unwrap_or_else(|| number.clone());
+        let max_rpm = read_int(&hw.join(format!("{number}_max")));
+        out.push((
+            number,
+            json!({
+                "name": label,
+                "rpm": rpm,
+                "source": source,
+                "max_rpm": max_rpm,
+            }),
+        ));
+    }
+    out
+}
+
+pub struct Peripherals {
+    origin: Instant,
+    counters: HashMap<PathBuf, (f64, Option<f64>)>,
+    previous: HashMap<PathBuf, (f64, Option<f64>)>,
+    retry: f64,
+    limits_retry: f64,
+    reasons_retry: f64,
+}
+
+impl Default for Peripherals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Peripherals {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            counters: HashMap::new(),
+            previous: HashMap::new(),
+            retry: 0.0,
+            limits_retry: 0.0,
+            reasons_retry: 0.0,
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+
+    fn rate(&mut self, path: PathBuf) -> Option<f64> {
+        let val = read_num(&path, 1.0);
+        let now = self.now();
+        let prev = self.previous.get(&path).copied();
+        self.counters.insert(path, (now, val));
+        if let (Some((start, Some(old))), Some(v)) = (prev, val)
+            && v >= old
+            && now > start
+        {
+            return Some((v - old) / (now - start));
+        }
+        None
+    }
+
+    fn sample_nvidia(&mut self, devices: &mut BTreeMap<String, Map<String, Value>>) {
+        let has_nv = devices.values().any(|g| {
+            g.get("vendor").and_then(Value::as_str) == Some("NVIDIA")
+                && g.get("driver").and_then(Value::as_str) == Some("nvidia")
+        });
+        if !has_nv {
+            return;
+        }
+        let all_active = |devs: &mut BTreeMap<String, Map<String, Value>>| -> bool {
+            devs.values_mut()
+                .filter(|g| g.get("vendor").and_then(Value::as_str) == Some("NVIDIA"))
+                .all(gpu_is_active)
+        };
+        if !all_active(devices) {
+            return;
+        }
+        let now = self.now();
+        let limits = now >= self.limits_retry;
+        let reasons = now >= self.reasons_retry;
+        let mut attempts = vec![(limits, reasons)];
+        if reasons {
+            attempts.push((limits, false));
+        }
+        if limits {
+            attempts.push((false, reasons));
+        }
+        if limits && reasons {
+            attempts.push((false, false));
+        }
+        for (idx, (try_limits, try_reasons)) in attempts.into_iter().enumerate() {
+            if idx > 0 && !all_active(devices) {
+                return;
+            }
+            if let Ok(output) = smi_query(try_limits, try_reasons) {
+                if limits && !try_limits {
+                    self.limits_retry = now + 300.0;
+                }
+                if reasons && !try_reasons {
+                    self.reasons_retry = now + 300.0;
+                }
+                apply_nvidia_rows(devices, &output);
+                return;
+            }
+        }
+        self.retry = now + 15.0;
+    }
+
+    pub fn sample(&mut self) -> Value {
+        self.previous = std::mem::take(&mut self.counters);
+        let mut devices = discover_gpus();
+        let mut fans = Vec::new();
+        let mut hwmons: Vec<PathBuf> = fs::read_dir("/sys/class/hwmon")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        hwmons.sort();
+
+        for hw in hwmons {
+            if let Ok(resolved) = fs::canonicalize(&hw) {
+                let matched_pci = resolved
+                    .components()
+                    .rev()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .find(|s| devices.contains_key(*s))
+                    .map(str::to_string);
+                if let Some(pci) = matched_pci {
+                    let gpu = devices.get_mut(&pci).unwrap();
+                    if gpu_is_active(gpu) {
+                        if let Some(t) = read_num(&hw.join("temp1_input"), 1000.0)
+                            && (-50.0..=150.0).contains(&t)
+                        {
+                            gpu.insert("temp".into(), Value::from(t));
+                        }
+                        let mut pwr = first_num(&hw, &["power1_average", "power1_input"], 1e6);
+                        if pwr.is_none()
+                            && let Some(r) = self.rate(hw.join("energy1_input"))
+                        {
+                            pwr = Some(r / 1e6);
+                        }
+                        if let Some(p) = pwr
+                            && p >= 0.0
+                        {
+                            gpu.insert("watts".into(), Value::from(p));
+                        }
+                        for &(k, name) in &[("mhz", "freq1_input"), ("memory_mhz", "freq2_input")] {
+                            if let Some(f) = read_num(&hw.join(name), 1e6) {
+                                gpu.insert(k.into(), Value::from(f));
+                            }
+                        }
+                    }
+                }
+            }
+            fans.extend(read_fans(&hw));
+        }
+
+        let pcis: Vec<String> = devices.keys().cloned().collect();
+        for pci in pcis {
+            let dev = PathBuf::from(format!("/sys/bus/pci/devices/{pci}"));
+            let active = gpu_is_active(devices.get_mut(&pci).unwrap());
+            if !active {
+                continue;
+            }
+            let vendor = devices[&pci]
+                .get("vendor")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut intel_active = None;
+            let mut intel_mhz = None;
+            if vendor == "Intel" {
+                let mut cards: Vec<PathBuf> = fs::read_dir(dev.join("drm"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("card"))
+                    })
+                    .collect();
+                cards.sort();
+                for card in cards {
+                    if let Some(f) = first_num(
+                        &card,
+                        &["gt_act_freq_mhz", "gt/gt0/rps_act_freq_mhz", "gt_cur_freq_mhz"],
+                        1.0,
+                    ) {
+                        intel_mhz = Some(f);
+                    }
+                    let gt = card.join("gt/gt0");
+                    if read_int(&gt.join("rc6_enable")).is_some_and(|v| v != 0)
+                        && let Some(r) = self.rate(gt.join("rc6_residency_ms"))
+                    {
+                        intel_active = Some(round_digits((100.0 - r / 10.0).clamp(0.0, 100.0), 2));
+                    }
+                }
+                if intel_mhz.is_none() {
+                    intel_mhz = first_num(&dev, &["tile0/gt0/freq0/act_freq", "tile0/gt0/freq0/cur_freq"], 1.0);
+                }
+            }
+            let gpu = devices.get_mut(&pci).unwrap();
+            if let Some(v) = read_num(&dev.join("gpu_busy_percent"), 1.0) {
+                gpu.insert("load".into(), Value::from(v));
+            }
+            if let Some(v) = read_num(&dev.join("mem_busy_percent"), 1.0) {
+                gpu.insert("memory_load".into(), Value::from(v));
+            }
+            if let Some(v) = read_num(&dev.join("mem_info_vram_used"), MIB) {
+                gpu.insert("memory_used".into(), Value::from(v));
+            }
+            if let Some(v) = read_num(&dev.join("mem_info_vram_total"), MIB) {
+                gpu.insert("memory_total".into(), Value::from(v));
+            }
+            if vendor == "AMD" {
+                for &(k, name) in &[("mhz", "pp_dpm_sclk"), ("memory_mhz", "pp_dpm_mclk")] {
+                    if gpu.get(k).is_none_or(Value::is_null)
+                        && let Some(f) = read_dpm_mhz(&dev.join(name))
+                    {
+                        gpu.insert(k.into(), Value::from(f));
+                    }
+                }
+            }
+            if let Some(f) = intel_mhz {
+                gpu.insert("mhz".into(), Value::from(f));
+            }
+            if let Some(a) = intel_active {
+                gpu.insert("active_pct".into(), Value::from(a));
+            }
+        }
+
+        if self.now() >= self.retry {
+            self.sample_nvidia(&mut devices);
+        }
+
+        let aw_channels: BTreeSet<String> = fans
+            .iter()
+            .filter(|(_, f)| f.get("source").and_then(Value::as_str) == Some("alienware_wmi"))
+            .map(|(ch, _)| ch.clone())
+            .collect();
+        let filtered_fans: Vec<Value> = fans
+            .into_iter()
+            .filter(|(ch, f)| {
+                f.get("source").and_then(Value::as_str) != Some("dell_smm") || !aw_channels.contains(ch)
+            })
+            .map(|(_, f)| f)
+            .collect();
+
+        let (batteries, ac) = read_supplies();
+        let first_bat = batteries.first().cloned().unwrap_or(Value::Null);
+        let gpus: Vec<Value> = devices.into_values().map(Value::Object).collect();
+        json!({
+            "gpus": gpus,
+            "fans": filtered_fans,
+            "ac": ac,
+            "cpu": sample_cpu(),
+            "batteries": batteries,
+            "battery": first_bat,
+        })
+    }
+}

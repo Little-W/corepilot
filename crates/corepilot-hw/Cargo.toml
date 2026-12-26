@@ -1,0 +1,18 @@
+[package]
+name = "corepilot-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+corepilot-protocol = { path = "../corepilot-protocol" }
+libc.workspace = true
+libloading.workspace = true
+log.workspace = true
+lzma-rust2.workspace = true
+memmap2.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "corepilot-automation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+corepilot-protocol = { path = "../corepilot-protocol" }
+serde_json.workspace = true

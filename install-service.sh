@@ -7,22 +7,39 @@ if [ "$owner" -eq 0 ]; then
     exit 1
 fi
 lib=/opt/corepilot
-/usr/bin/python3 -I -S - "$lib" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-for directory in [*reversed(root.parents), root]:
-    if directory.is_symlink() or (directory.exists() and (
-            not directory.is_dir() or directory.stat().st_uid or directory.stat().st_mode & 0o022)):
-        raise SystemExit(f"系统服务目录需要由 root 管理，无法安装到 {directory}")
-PY
+check_root_dir() {
+    dir="$1"
+    while :; do
+        if [ -L "$dir" ]; then
+            echo "系统服务目录需要由 root 管理，无法安装到 $dir" >&2
+            exit 1
+        fi
+        if [ -e "$dir" ]; then
+            if [ ! -d "$dir" ]; then
+                echo "系统服务目录需要由 root 管理，无法安装到 $dir" >&2
+                exit 1
+            fi
+            uid="$(stat -c '%u' "$dir")"
+            mode="$(stat -c '%a' "$dir")"
+            if [ "$uid" -ne 0 ] || [ $((0$mode & 022)) -ne 0 ]; then
+                echo "系统服务目录需要由 root 管理，无法安装到 $dir" >&2
+                exit 1
+            fi
+        fi
+        [ "$dir" = "/" ] && break
+        dir="$(dirname -- "$dir")"
+    done
+}
+check_root_dir "$lib"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/gpu}"
 ./gpu/build.sh
+rust_target="${COREPILOT_RUST_TARGET_DIR:-$PWD/build/rust}"
+CARGO_TARGET_DIR="$rust_target" cargo build --release --locked -p corepilot-service
 unit="$(mktemp)"
 trap 'unlink "$unit"' EXIT
-/usr/bin/python3 -I -S -B -c 'import sys; sys.path.insert(0, "."); import service'
 sudo install -d -m 755 -o root -g root "$lib"
 sudo install -m 755 -o root -g root "$CARGO_TARGET_DIR/release/corepilot-gpu" "$lib/"
+sudo install -m 755 -o root -g root "$rust_target/release/corepilot-service" "$lib/"
 sudo install -m 644 -o root -g root gpu/LICENSE.LACT "$lib/"
 sudo install -m 644 -o root -g root gpu/io.corepilot.CorePilot.gpu.policy /usr/share/polkit-1/actions/
 sed "s/@uid@/$owner/g" corepilot-gpu.service > "$unit"
@@ -30,32 +47,45 @@ sudo install -m 644 -o root -g root "$unit" /etc/systemd/system/corepilot-gpu.se
 sudo systemctl daemon-reload
 
 # Only import a trusted, root-managed configuration on the first installation.
-sudo /usr/bin/python3 -I -S - <<'PYGPU'
-import os, shutil
-from pathlib import Path
-source = Path("/etc/lact/config.yaml")
-target = Path("/etc/corepilot/gpu/config.yaml")
-for item in (target.parent.parent, target.parent, target):
-    if item.is_symlink() or (item.exists() and (item.stat().st_uid or item.stat().st_mode & 0o022)):
-        raise SystemExit(f"显卡服务配置必须由 root 管理，无法使用 {item}")
-if not target.exists() and source.is_file():
-    for item in (source.parent, source):
-        if item.is_symlink() or item.stat().st_uid or item.stat().st_mode & 0o022:
-            raise SystemExit(f"无法从 {item} 安全导入显卡方案")
-    os.umask(0o077)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with source.open("rb") as src, target.with_suffix(".tmp").open("wb") as dest:
-        shutil.copyfileobj(src, dest)
-    target.with_suffix(".tmp").replace(target)
-    print("已导入显卡方案")
-PYGPU
+sudo sh -eu <<'SHGPU'
+check_root_path() {
+    p="$1"
+    if [ -L "$p" ]; then
+        echo "显卡服务配置必须由 root 管理，无法使用 $p" >&2
+        exit 1
+    fi
+    if [ -e "$p" ]; then
+        uid="$(stat -c '%u' "$p")"
+        mode="$(stat -c '%a' "$p")"
+        if [ "$uid" -ne 0 ] || [ $((8#$mode & 022)) -ne 0 ]; then
+            echo "显卡服务配置必须由 root 管理，无法使用 $p" >&2
+            exit 1
+        fi
+    fi
+}
+source="/etc/lact/config.yaml"
+target="/etc/corepilot/gpu/config.yaml"
+for item in /etc/corepilot /etc/corepilot/gpu "$target"; do
+    check_root_path "$item"
+done
+if [ ! -e "$target" ] && [ -f "$source" ]; then
+    for item in /etc/lact "$source"; do
+        check_root_path "$item"
+    done
+    umask 077
+    mkdir -p /etc/corepilot/gpu
+    install -m 600 -o root -g root "$source" "$target.tmp"
+    mv -f "$target.tmp" "$target"
+    echo "已导入显卡方案"
+fi
+SHGPU
 
 previous=0
 if systemctl is-active --quiet lactd.service; then
     previous=1
 fi
 if ! sudo systemctl restart corepilot-gpu.service ||
-    ! /usr/bin/python3 -I -S -B -c 'import sys; sys.path.insert(0, "."); import lact_client; lact_client.list_profiles()'; then
+    ! "$lib/corepilot-service" check-lact; then
     sudo systemctl stop corepilot-gpu.service
     if [ "$previous" = 1 ]; then sudo systemctl start lactd.service; fi
     echo "显卡服务未能启动，请查看 journalctl -u corepilot-gpu.service" >&2
@@ -65,26 +95,10 @@ if systemctl is-enabled --quiet lactd.service 2>/dev/null; then
     sudo systemctl disable lactd.service
 fi
 sudo systemctl enable corepilot-gpu.service
-sudo install -m 644 -o root -g root i18n.py service.py power_owner.py helper.py controller.py gpu_target.py gpu_boost.py hardware.py \
-    telemetry.py peripherals.py profiles.py automation.py dell.py firmware.py memory_ifr.py memory_rom.py board_inventory.py pci_names.py lact_client.py "$lib/"
+sudo rm -rf "$lib"/__pycache__ "$lib"/*.py
 sed "s/@uid@/$owner/g" corepilot.service > "$unit"
 sudo install -m 644 -o root -g root "$unit" /etc/systemd/system/corepilot.service
 sudo systemctl daemon-reload
 sudo systemctl enable corepilot.service
 sudo systemctl restart corepilot.service
-/usr/bin/python3 -I - <<'PY'
-import json, socket, time
-for attempt in range(60):
-    try:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(3)
-            sock.connect("/run/corepilot/control.sock")
-            msg = json.loads(sock.makefile("rb").readline())
-            if msg.get("protocol") == 2:
-                print("已连接 CorePilot 系统服务")
-                break
-    except (OSError,ValueError):
-        time.sleep(.1)
-else:
-    raise SystemExit("连接服务失败。请查看 journalctl -u corepilot.service")
-PY
+"$lib/corepilot-service" wait-ready
