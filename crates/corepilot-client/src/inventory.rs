@@ -160,17 +160,29 @@ pub fn usage() -> Map<String, Value> {
         ("Zswap", "zswap"),
         ("Zswapped", "zswapped"),
     ];
-    let mut raw_map: HashMap<&str, u64> = HashMap::new();
-    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let Some((k, rest)) = line.split_once(':') else { continue };
-            if let Some(&(_, dst)) = KEYS.iter().find(|&&(src, _)| src == k) {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() == 2 && parts[1] == "kB"
-                    && let Ok(kb) = parts[0].parse::<u64>()
-                {
-                    raw_map.insert(dst, kb.saturating_mul(1024));
-                }
+    let mut raw_map: HashMap<&str, u64> = HashMap::with_capacity(KEYS.len());
+    let mut mem_buf = [0u8; 4096];
+    let text_opt = fs::File::open("/proc/meminfo").ok().and_then(|mut f| {
+        use std::io::Read;
+        let n = f.read(&mut mem_buf).ok()?;
+        (n < mem_buf.len()).then(|| std::str::from_utf8(&mem_buf[..n]).ok()).flatten()
+    });
+    let owned;
+    let text = match text_opt {
+        Some(t) => t,
+        None => {
+            owned = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            owned.as_str()
+        }
+    };
+    for line in text.lines() {
+        let Some((k, rest)) = line.split_once(':') else { continue };
+        if let Some(&(_, dst)) = KEYS.iter().find(|&&(src, _)| src == k) {
+            let mut parts = rest.split_whitespace();
+            if let (Some(num), Some("kB"), None) = (parts.next(), parts.next(), parts.next())
+                && let Ok(kb) = num.parse::<u64>()
+            {
+                raw_map.insert(dst, kb.saturating_mul(1024));
             }
         }
     }

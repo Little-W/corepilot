@@ -68,8 +68,15 @@ fn hex_id(dev: &Path, name: &str, width: usize) -> Option<String> {
 }
 
 #[derive(Default)]
+struct CachedGpu {
+    static_fields: Map<String, Value>,
+    pcie_max: Option<String>,
+    vbios: Option<String>,
+}
+
+#[derive(Default)]
 pub struct GpuInventory {
-    cache: HashMap<String, Map<String, Value>>,
+    cache: HashMap<String, CachedGpu>,
 }
 
 impl GpuInventory {
@@ -90,46 +97,54 @@ impl GpuInventory {
                 continue;
             };
             let dev = Path::new(PCI_ROOT).join(&pci);
-            let mut card = Map::new();
-            let pci_id = match (hex_id(&dev, "vendor", 4), hex_id(&dev, "device", 4)) {
-                (Some(v), Some(d)) => Some(format!("{v}:{d}")),
-                _ => None,
-            };
-            let sub_id = match (
-                hex_id(&dev, "subsystem_vendor", 4),
-                hex_id(&dev, "subsystem_device", 4),
-            ) {
-                (Some(v), Some(d)) => Some(format!("{v}:{d}")),
-                _ => None,
-            };
-            let driver = fs::read_link(dev.join("driver"))
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .or_else(|| obj.get("driver").and_then(Value::as_str).map(str::to_string));
+            let entry = self.cache.entry(pci.clone()).or_insert_with(|| {
+                let mut static_fields = Map::new();
+                let pci_id = match (hex_id(&dev, "vendor", 4), hex_id(&dev, "device", 4)) {
+                    (Some(v), Some(d)) => Some(format!("{v}:{d}")),
+                    _ => None,
+                };
+                let sub_id = match (
+                    hex_id(&dev, "subsystem_vendor", 4),
+                    hex_id(&dev, "subsystem_device", 4),
+                ) {
+                    (Some(v), Some(d)) => Some(format!("{v}:{d}")),
+                    _ => None,
+                };
+                let driver = fs::read_link(dev.join("driver"))
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .or_else(|| obj.get("driver").and_then(Value::as_str).map(str::to_string));
 
-            if let Some(ref pid) = pci_id {
-                card.insert("pci_id".into(), Value::String(pid.clone()));
-                for (k, v) in pci_names::lookup(pid, sub_id.as_deref()) {
-                    card.insert(k, Value::String(v));
+                if let Some(ref pid) = pci_id {
+                    static_fields.insert("pci_id".into(), Value::String(pid.clone()));
+                    for (k, v) in pci_names::lookup(pid, sub_id.as_deref()) {
+                        static_fields.insert(k, Value::String(v));
+                    }
                 }
-            }
-            if let Some(ref sid) = sub_id {
-                card.insert("subsystem_id".into(), Value::String(sid.clone()));
-            }
-            if let Some(rev) = hex_id(&dev, "revision", 2) {
-                card.insert("revision".into(), Value::String(rev));
-            }
-            if let Some(ref drv) = driver {
-                card.insert("driver".into(), Value::String(drv.clone()));
-            }
+                if let Some(ref sid) = sub_id {
+                    static_fields.insert("subsystem_id".into(), Value::String(sid.clone()));
+                }
+                if let Some(rev) = hex_id(&dev, "revision", 2) {
+                    static_fields.insert("revision".into(), Value::String(rev));
+                }
+                if let Some(ref drv) = driver {
+                    static_fields.insert("driver".into(), Value::String(drv.clone()));
+                }
+                if let Some(dver) = read_clean(&dev.join("driver/module/version")) {
+                    static_fields.insert("driver_version".into(), Value::String(dver));
+                }
+                CachedGpu {
+                    static_fields,
+                    pcie_max: None,
+                    vbios: None,
+                }
+            });
+            let mut card = entry.static_fields.clone();
             if let Some(name) = obj.get("name").and_then(Value::as_str).and_then(clean_text) {
                 card.entry("model".to_string()).or_insert(Value::String(name));
             }
             if let Some(v) = obj.get("vendor").and_then(Value::as_str).and_then(clean_text) {
                 card.entry("vendor".to_string()).or_insert(Value::String(v));
-            }
-            if let Some(dver) = read_clean(&dev.join("driver/module/version")) {
-                card.insert("driver_version".into(), Value::String(dver));
             }
             if let Some(vram) = obj.get("memory_total").and_then(Value::as_f64).filter(|&x| x > 0.0) {
                 card.insert("vram_mib".into(), Value::from(vram));
@@ -143,26 +158,22 @@ impl GpuInventory {
                 if let Some(l) = cur_link {
                     card.insert("pcie_current".into(), Value::String(l));
                 }
-                let entry = self.cache.entry(pci.clone()).or_default();
-                if !entry.contains_key("pcie_max")
-                    && let Some(m) = format_link(
+                if entry.pcie_max.is_none() {
+                    entry.pcie_max = format_link(
                         active_read(&dev, "max_link_speed").as_deref(),
                         active_read(&dev, "max_link_width").as_deref(),
-                    )
-                {
-                    entry.insert("pcie_max".into(), Value::String(m));
+                    );
                 }
-                if !entry.contains_key("vbios")
-                    && let Some(vb) = active_read(&dev, "vbios_version")
-                {
-                    entry.insert("vbios".into(), Value::String(vb));
+                if entry.vbios.is_none() {
+                    entry.vbios = active_read(&dev, "vbios_version");
                 }
             }
 
-            if let Some(cached) = self.cache.get(&pci) {
-                for (k, v) in cached {
-                    card.entry(k.clone()).or_insert_with(|| v.clone());
-                }
+            if let Some(ref m) = entry.pcie_max {
+                card.entry("pcie_max".to_string()).or_insert_with(|| Value::String(m.clone()));
+            }
+            if let Some(ref vb) = entry.vbios {
+                card.entry("vbios".to_string()).or_insert_with(|| Value::String(vb.clone()));
             }
             out.insert(pci, Value::Object(card));
         }
