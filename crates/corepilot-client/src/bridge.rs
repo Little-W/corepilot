@@ -9,7 +9,7 @@ use corepilot_hw::telemetry::Telemetry;
 use corepilot_protocol::{MAX_LINE_BYTES, PROTOCOL_VERSION, SOCKET_PATH};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,11 +58,42 @@ fn send_event(
     }
 }
 
+fn create_stop_event() -> Option<Arc<OwnedFd>> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    (fd >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn signal_stop_event(efd: Option<&OwnedFd>) {
+    if let Some(fd) = efd {
+        let val = 1u64.to_ne_bytes();
+        unsafe {
+            libc::write(fd.as_raw_fd(), val.as_ptr().cast(), val.len());
+        }
+    }
+}
+
+fn wait_for_stop(efd: Option<&OwnedFd>, timeout: Duration) {
+    if let Some(fd) = efd {
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        unsafe {
+            libc::poll(&mut pfd, 1, ms);
+        }
+    } else {
+        thread::sleep(timeout);
+    }
+}
+
 pub struct Bridge {
     ready: Arc<AtomicBool>,
     lease: Arc<Mutex<Option<UnixStream>>>,
     sampling: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    stop_event: Option<Arc<OwnedFd>>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
     pending_poll: Arc<AtomicU8>,
     out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
@@ -105,6 +136,7 @@ impl Bridge {
         let ready = Arc::new(AtomicBool::new(false));
         let sampling = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = create_stop_event();
         let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let pending_poll = Arc::new(AtomicU8::new(0));
@@ -120,6 +152,7 @@ impl Bridge {
         let net_ready = ready.clone();
         let net_sampling = sampling.clone();
         let net_stop = stop.clone();
+        let net_stop_event = stop_event.clone();
         let net_events = event_tx.clone();
         let net_wake = wake.clone();
         let net_wake_pending = wake_pending.clone();
@@ -135,6 +168,7 @@ impl Bridge {
                     &net_ready,
                     &net_sampling,
                     &net_stop,
+                    net_stop_event.as_deref(),
                     &net_events,
                     &net_wake,
                     &net_wake_pending,
@@ -154,12 +188,7 @@ impl Bridge {
                         &net_wake_pending,
                         BridgeEvent::Disconnected(message(&err)),
                     );
-                    for _ in 0..30 {
-                        if net_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
+                    wait_for_stop(net_stop_event.as_deref(), Duration::from_secs(3));
                 }
             }
         });
@@ -248,6 +277,7 @@ impl Bridge {
             lease,
             sampling,
             stop,
+            stop_event,
             cmd_tx,
             pending_poll,
             out_tx,
@@ -345,7 +375,9 @@ impl Bridge {
 
     pub fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        *self.out_tx.lock().unwrap() = None;
         *self.wake.lock().unwrap() = None;
+        signal_stop_event(self.stop_event.as_deref());
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
         if let Some(h) = self.net_thread.take() {
             let _ = h.join();
@@ -368,6 +400,7 @@ fn run_socket_session(
     ready: &AtomicBool,
     sampling: &AtomicBool,
     stop: &AtomicBool,
+    stop_event: Option<&OwnedFd>,
     events: &mpsc::Sender<BridgeEvent>,
     wake: &Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     wake_pending: &AtomicBool,
@@ -396,48 +429,127 @@ fn run_socket_session(
             }
         }
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
+    let mut writer_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => return e.to_string(),
+    };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     *out_slot.lock().unwrap() = Some(tx);
+    let writer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let writer_err_slot = writer_err.clone();
+    let writer = thread::Builder::new()
+        .name("corepilot-bridge-tx".into())
+        .spawn(move || {
+            while let Ok(pkt) = rx.recv() {
+                if let Err(e) = writer_stream.write_all(&pkt) {
+                    *writer_err_slot.lock().unwrap() = Some(e.to_string());
+                    break;
+                }
+            }
+        });
+    let writer = match writer {
+        Ok(w) => w,
+        Err(e) => {
+            *out_slot.lock().unwrap() = None;
+            return e.to_string();
+        }
+    };
 
     let mut buf = Vec::with_capacity(65536);
     let mut tmp = [0u8; 32768];
     let mut hello_seen = false;
     let started = Instant::now();
+    let mut err_msg = String::new();
 
     while !stop.load(Ordering::Relaxed) {
-        while let Ok(pkt) = rx.try_recv() {
-            if let Err(e) = stream.write_all(&pkt) {
-                return e.to_string();
+        if let Some(err) = writer_err.lock().unwrap().take() {
+            err_msg = err;
+            break;
+        }
+        let timeout_ms = if hello_seen {
+            if stop_event.is_some() { -1 } else { 250 }
+        } else {
+            let rem = Duration::from_secs(5).saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                err_msg = tr("系统服务没有响应", "The system service did not respond").into();
+                break;
             }
+            let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+            if stop_event.is_some() { ms } else { ms.min(250) }
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_event.map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if stop_event.is_some() { 2 } else { 1 };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            err_msg = e.to_string();
+            break;
+        }
+        if rc == 0 {
+            if !hello_seen && started.elapsed() >= Duration::from_secs(5) {
+                err_msg = tr("系统服务没有响应", "The system service did not respond").into();
+                break;
+            }
+            continue;
+        }
+        if nfds == 2 && (fds[1].revents & libc::POLLIN) != 0 {
+            break;
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+            continue;
         }
         match stream.read(&mut tmp) {
             Ok(0) => {
-                return tr("系统服务已断开", "System service disconnected").into();
+                err_msg = tr("系统服务已断开", "System service disconnected").into();
+                break;
             }
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=pos).collect();
-                    let val: Value = match serde_json::from_slice(&line) {
+                let mut consumed = 0usize;
+                let mut failed = false;
+                while let Some(rel) = buf[consumed..].iter().position(|&b| b == b'\n') {
+                    let end = consumed + rel + 1;
+                    let val: Value = match serde_json::from_slice(&buf[consumed..end]) {
                         Ok(v) => v,
-                        Err(e) => return e.to_string(),
+                        Err(e) => {
+                            err_msg = e.to_string();
+                            failed = true;
+                            break;
+                        }
                     };
+                    consumed = end;
                     let Some(obj) = val.as_object().cloned() else {
-                        return tr("服务响应无效", "Invalid service response").into();
+                        err_msg = tr("服务响应无效", "Invalid service response").into();
+                        failed = true;
+                        break;
                     };
                     let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
                     if !hello_seen {
                         if op != "hello"
                             || obj.get("protocol").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION))
                         {
-                            return obj
+                            err_msg = obj
                                 .get("error")
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                                 .unwrap_or_else(|| tr("系统服务版本不匹配", "Service version mismatch").into());
+                            failed = true;
+                            break;
                         }
                         hello_seen = true;
                         ready.store(true, Ordering::SeqCst);
@@ -460,19 +572,27 @@ fn run_socket_session(
                         BridgeEvent::Message(localize_reply(obj)),
                     );
                 }
+                if failed {
+                    break;
+                }
+                if consumed > 0 {
+                    buf.drain(..consumed);
+                }
                 if buf.len() > MAX_LINE_BYTES * 2 {
-                    return tr("系统服务响应过长", "The service response is too large").into();
+                    err_msg = tr("系统服务响应过长", "The service response is too large").into();
+                    break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                if !hello_seen && started.elapsed() > Duration::from_secs(5) {
-                    return tr("系统服务没有响应", "The system service did not respond").into();
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                err_msg = e.to_string();
+                break;
             }
-            Err(e) => return e.to_string(),
         }
     }
-    String::new()
+    *out_slot.lock().unwrap() = None;
+    let _ = writer.join();
+    err_msg
 }
 
 #[cfg(test)]
@@ -499,5 +619,60 @@ mod tests {
         queue_poll(&tx, &pending, false);
         assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Poll)));
         assert_eq!(pending.swap(0, Ordering::AcqRel), POLL_QUEUED);
+    }
+
+    #[test]
+    fn socket_bridge_wakes_immediately_and_closes_without_polling() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("corepilot-bridge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = json!({"op": "hello", "protocol": PROTOCOL_VERSION});
+            writeln!(stream, "{hello}").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["op"], "status");
+                let reply = json!({"op": "status", "ok": true});
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut bridge = Bridge::new(Some(sock_path.to_str().unwrap()));
+        bridge.set_wake(move || {
+            let _ = wake_tx.send(Instant::now());
+        });
+        let started = Instant::now();
+        let mut saw_hello = false;
+        while !saw_hello && started.elapsed() < Duration::from_secs(2) {
+            if let Ok(events) = wake_rx.recv_timeout(Duration::from_millis(50)) {
+                let _ = events;
+            }
+            for ev in bridge.drain_events() {
+                if matches!(ev, BridgeEvent::Message(ref m) if m.get("op") == Some(&json!("hello"))) {
+                    saw_hello = true;
+                }
+            }
+        }
+        assert!(bridge.is_ready() && saw_hello);
+        let send_at = Instant::now();
+        assert!(bridge.send_op("status"));
+        let woke_at = wake_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(woke_at.duration_since(send_at) < Duration::from_millis(200));
+        let events = bridge.drain_events();
+        assert!(events.iter().any(|ev| matches!(ev, BridgeEvent::Message(m) if m.get("op") == Some(&json!("status")))));
+        let close_at = Instant::now();
+        bridge.close();
+        assert!(close_at.elapsed() < Duration::from_millis(250));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
