@@ -89,61 +89,143 @@ fn clock_readings(s: &Value, shared: Option<SharedReadings>) -> (Option<f64>, [S
     )
 }
 
-#[derive(Default)]
-struct Plot {
-    history: VecDeque<Reading>,
-    hover: Option<f64>,
-    fraction: f64,
-    metric: usize,
+struct PlotGridCache {
+    width: i32,
+    height: i32,
+    scale: i32,
+    ink_bits: [u32; 3],
+    max_bits: u64,
+    span_bits: u64,
+    surface: cairo::ImageSurface,
 }
 
-impl Plot {
-    fn draw(&self, area: &gtk::DrawingArea, c: &cairo::Context, w: f64, h: f64) {
-        let Some(last) = self.history.back() else {
-            return;
-        };
-        let (unit, max) = [("%", 100.), ("°C", 100.), ("GHz", 3.), ("W", 150.)][self.metric];
-        let span = self
-            .history
-            .front()
-            .map(|s| (last.at - s.at).max(4.))
-            .unwrap_or(4.);
-        let mut data: Vec<_> = self.history.iter().map(|s| s.values[self.metric]).collect();
-        let n = data.len();
-        if n > 1
-            && let (Some(a), Some(b)) = (data[n - 2], data[n - 1])
-        {
-            data[n - 1] = Some(a + (b - a) * self.fraction);
-        }
-        let max = data.iter().flatten().copied().fold(max, f64::max);
-        let ink = area.color();
-        let accent = adw::StyleManager::default().accent_color_rgba();
+impl PlotGridCache {
+    fn matches(
+        &self,
+        w: i32,
+        h: i32,
+        scale: i32,
+        ink: [u32; 3],
+        max_bits: u64,
+        span_bits: u64,
+    ) -> bool {
+        self.width == w
+            && self.height == h
+            && self.scale == scale
+            && self.ink_bits == ink
+            && self.max_bits == max_bits
+            && self.span_bits == span_bits
+    }
+
+    fn build(w: i32, h: i32, scale: i32, ink: gdk::RGBA, max: f64, span: f64) -> Option<Self> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w * scale, h * scale).ok()?;
+        surface.set_device_scale(f64::from(scale), f64::from(scale));
+        let c = cairo::Context::new(&surface).ok()?;
+        let (wf, hf) = (f64::from(w), f64::from(h));
+        let width = wf - 72.;
+        let height = hf - 46.;
         c.set_font_size(11.);
         c.set_line_width(1.);
-        let width = w - 72.;
-        let height = h - 46.;
         for i in 0..5 {
-            let f = i as f64 / 4.;
+            let f = f64::from(i) / 4.;
             let (x, y) = (48. + width * f, 14. + height * (1. - f));
-            color(c, ink, 0.12);
-            line(c, 48., y, w - 24., y);
-            line(c, x, 14., x, h - 32.);
-            color(c, ink, 0.76);
+            color(&c, ink, 0.12);
+            line(&c, 48., y, wf - 24., y);
+            line(&c, x, 14., x, hf - 32.);
+            color(&c, ink, 0.76);
             text(
-                c,
+                &c,
                 41.,
                 y + 4.,
                 &((max * f * 100.).round() / 100.).to_string(),
                 1.,
             );
             text(
-                c,
+                &c,
                 x,
-                h - 11.,
+                hf - 11.,
                 &format!("{} s", ((f - 1.) * span).round() as i32),
                 0.5,
             );
         }
+        drop(c);
+        surface.flush();
+        Some(Self {
+            width: w,
+            height: h,
+            scale,
+            ink_bits: [ink.red().to_bits(), ink.green().to_bits(), ink.blue().to_bits()],
+            max_bits: max.to_bits(),
+            span_bits: span.to_bits(),
+            surface,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Plot {
+    history: VecDeque<Reading>,
+    hover: Option<f64>,
+    fraction: f64,
+    metric: usize,
+    grid_cache: Option<PlotGridCache>,
+    last_tooltip: Option<String>,
+}
+
+impl Plot {
+    fn draw(&mut self, area: &gtk::DrawingArea, c: &cairo::Context, wi: i32, hi: i32) {
+        if wi <= 0 || hi <= 0 {
+            return;
+        }
+        let Some(last) = self.history.back() else {
+            return;
+        };
+        let (w, h) = (f64::from(wi), f64::from(hi));
+        let (unit, base_max) = [("%", 100.), ("°C", 100.), ("GHz", 3.), ("W", 150.)][self.metric];
+        let span = self
+            .history
+            .front()
+            .map(|s| (last.at - s.at).max(4.))
+            .unwrap_or(4.);
+        let n = self.history.len();
+        let last_interp = if n > 1
+            && let (Some(a), Some(b)) = (
+                self.history[n - 2].values[self.metric],
+                self.history[n - 1].values[self.metric],
+            ) {
+            Some(a + (b - a) * self.fraction)
+        } else {
+            last.values[self.metric]
+        };
+        let max = self
+            .history
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                if idx + 1 == n {
+                    last_interp
+                } else {
+                    s.values[self.metric]
+                }
+            })
+            .fold(base_max, f64::max);
+        let ink = area.color();
+        let scale = area.scale_factor().clamp(1, 2);
+        let ink_bits = [ink.red().to_bits(), ink.green().to_bits(), ink.blue().to_bits()];
+        if self
+            .grid_cache
+            .as_ref()
+            .is_none_or(|g| !g.matches(wi, hi, scale, ink_bits, max.to_bits(), span.to_bits()))
+        {
+            self.grid_cache = PlotGridCache::build(wi, hi, scale, ink, max, span);
+        }
+        if let Some(grid) = self.grid_cache.as_ref() {
+            let _ = c.set_source_surface(&grid.surface, 0., 0.);
+            let _ = c.paint();
+        }
+        let accent = adw::StyleManager::default().accent_color_rgba();
+        let width = w - 72.;
+        let height = h - 46.;
         let gradient = cairo::LinearGradient::new(0., 14., 0., h - 32.);
         for (t, a) in [(0., 0.29), (1., 0.02)] {
             gradient.add_color_stop_rgba(
@@ -168,7 +250,12 @@ impl Plot {
         let mut distance = f64::MAX;
         let mut selected = None;
         let mut start = None;
-        for (s, v) in self.history.iter().zip(data) {
+        for (idx, s) in self.history.iter().enumerate() {
+            let v = if idx + 1 == n {
+                last_interp
+            } else {
+                s.values[self.metric]
+            };
             if let Some(y) = v {
                 let (x, py) = (
                     48. + width * (1. + (s.at - last.at) / span),
@@ -199,10 +286,13 @@ impl Plot {
             c.set_line_width(1.);
             line(c, x, 14., x, h - 32.);
             dot(c, x, y, 4.);
-            area.set_tooltip_text(Some(&format!(
-                "{time}    {} {unit}",
-                (v * 1000.).round() / 1000.
-            )));
+            let tip = format!("{time}    {} {unit}", (v * 1000.).round() / 1000.);
+            if self.last_tooltip.as_deref() != Some(tip.as_str()) {
+                area.set_tooltip_text(Some(&tip));
+                self.last_tooltip = Some(tip);
+            }
+        } else if self.last_tooltip.take().is_some() {
+            area.set_tooltip_text(None);
         }
         if let Some((x, y)) = selected {
             for (r, a) in [(10., 0.2), (5., 1.)] {
@@ -215,6 +305,7 @@ impl Plot {
 
 pub(super) struct Monitor {
     pub root: gtk::Box,
+    area: gtk::DrawingArea,
     values: Vec<gtk::Label>,
     clock_memory_titles: [gtk::Label; 3],
     more: gtk::Label,
@@ -242,24 +333,34 @@ impl Monitor {
         root.append(&area);
         let plot = Rc::new(RefCell::new(Plot::default()));
         let data = plot.clone();
-        area.set_draw_func(move |a, c, w, h| data.borrow().draw(a, c, w as f64, h as f64));
+        area.set_draw_func(move |a, c, w, h| data.borrow_mut().draw(a, c, w, h));
         let data = plot.clone();
         let a = area.clone();
         select.connect_selected_notify(move |dd| {
-            data.borrow_mut().metric = (dd.selected() as usize).min(3);
+            let mut p = data.borrow_mut();
+            p.metric = (dd.selected() as usize).min(3);
+            p.grid_cache = None;
+            drop(p);
             a.queue_draw();
         });
         let motion = gtk::EventControllerMotion::new();
         let data = plot.clone();
         motion.connect_motion(move |m, x, _| {
-            data.borrow_mut().hover = Some(x);
-            if let Some(a) = m.widget() {
-                a.queue_draw()
+            let mut p = data.borrow_mut();
+            if p.hover != Some(x) {
+                p.hover = Some(x);
+                drop(p);
+                if let Some(a) = m.widget() {
+                    a.queue_draw()
+                }
             }
         });
         let data = plot.clone();
         motion.connect_leave(move |m| {
-            data.borrow_mut().hover = None;
+            let mut p = data.borrow_mut();
+            p.hover = None;
+            p.last_tooltip = None;
+            drop(p);
             if let Some(a) = m.widget() {
                 a.set_tooltip_text(None);
                 a.queue_draw()
@@ -313,6 +414,7 @@ impl Monitor {
         root.append(&more);
         Self {
             root,
+            area,
             values,
             clock_memory_titles: [titles[1].clone(), titles[2].clone(), titles[3].clone()],
             more,
@@ -331,14 +433,19 @@ impl Monitor {
             discrete_titles()
         };
         for (label, title) in self.clock_memory_titles.iter().zip(titles) {
-            label.set_text(title);
+            if label.text() != title {
+                label.set_text(title);
+            }
         }
-        self.clock_memory_titles[2].set_tooltip_text(shared.map(|_| {
+        let tip = shared.map(|_| {
             tr(
                 "DRM 客户端在系统内存中的驻留用量估算",
                 "Estimated resident system memory used by DRM clients",
             )
-        }));
+        });
+        if self.clock_memory_titles[2].tooltip_text().as_deref() != tip {
+            self.clock_memory_titles[2].set_tooltip_text(tip);
+        }
         let watts = s["power"]["current"]
             .as_f64()
             .or(s["power"]["average"].as_f64());
@@ -364,6 +471,7 @@ impl Monitor {
                 time,
                 values: [load, temp, mhz.map(|v| v / 1000.), watts],
             });
+            data.fraction = if self.area.is_mapped() { 0. } else { 1. };
         }
         let readings = [
             format!("{} %", fmt_opt(load, 0)),
@@ -380,7 +488,10 @@ impl Monitor {
             ),
         ];
         for (l, t) in self.values.iter().zip(readings) {
-            l.set_text(if t.starts_with('—') { "—" } else { &t });
+            let display = if t.starts_with('—') { "—" } else { &t };
+            if l.text() != display {
+                l.set_text(display);
+            }
         }
         let mut extra = vec![];
         if let Some(temps) = s["temps"].as_object() {
@@ -418,10 +529,15 @@ impl Monitor {
                 }
             }
         }
-        self.more.set_text(&extra.join("     "));
+        let more_txt = extra.join("     ");
+        if self.more.text() != more_txt {
+            self.more.set_text(&more_txt);
+        }
         self.more.set_visible(!extra.is_empty());
-        self.animation.reset();
-        self.animation.play();
+        if self.area.is_mapped() {
+            self.animation.reset();
+            self.animation.play();
+        }
     }
 
     #[cfg(test)]

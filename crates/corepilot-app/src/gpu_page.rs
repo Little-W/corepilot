@@ -616,20 +616,15 @@ impl Panel {
             self.enable();
         }
         let generation = self.generation.get();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(task());
-        });
         let weak = Rc::downgrade(self);
         let mut complete = Some(done);
-        glib::timeout_add_local(Duration::from_millis(40), move || {
+        let id = {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        };
+        let mut finish_job = move |result: Result<T, String>| {
             let Some(p) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let result = match rx.try_recv() {
-                Ok(r) => r,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => Err(tr("显卡服务请求失败", "GPU service request failed").to_owned()),
+                return;
             };
             if poll {
                 p.polling.set(false)
@@ -639,7 +634,11 @@ impl Panel {
             }
             if generation == p.generation.get() {
                 match result {
-                    Ok(v) => complete.take().unwrap()(&p, v),
+                    Ok(v) => {
+                        if let Some(done) = complete.take() {
+                            done(&p, v);
+                        }
+                    }
                     Err(err) => {
                         if !p.loaded.get() {
                             p.status.set_text(tr(
@@ -659,8 +658,55 @@ impl Panel {
                 }
                 p.enable();
             }
-            glib::ControlFlow::Break
+        };
+        thread_local! {
+            static PENDING: RefCell<std::collections::HashMap<u64, Box<dyn FnOnce(Box<dyn std::any::Any>)>>> =
+                RefCell::default();
+        }
+        PENDING.with(|map| {
+            map.borrow_mut().insert(
+                id,
+                Box::new(move |boxed| {
+                    if let Ok(result) = boxed.downcast::<Result<T, String>>() {
+                        finish_job(*result);
+                    }
+                }),
+            );
         });
+        let worker = {
+            static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> =
+                std::sync::OnceLock::new();
+            TX.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+                let _ = std::thread::Builder::new()
+                    .name("corepilot-gpu-worker".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            job();
+                        }
+                    });
+                tx
+            })
+        };
+        if worker
+            .send(Box::new(move || {
+                let result = task();
+                glib::MainContext::default().invoke(move || {
+                    let cb = PENDING.with(|map| map.borrow_mut().remove(&id));
+                    if let Some(cb) = cb {
+                        cb(Box::new(result));
+                    }
+                });
+            }))
+            .is_err()
+        {
+            let cb = PENDING.with(|map| map.borrow_mut().remove(&id));
+            if let Some(cb) = cb {
+                cb(Box::new(Err::<T, String>(
+                    tr("显卡服务请求失败", "GPU service request failed").to_owned(),
+                )));
+            }
+        }
     }
     fn load(self: &Rc<Self>, id: Value) {
         if self.pending.borrow().is_some() || self.busy.get() {

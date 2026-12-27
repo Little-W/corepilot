@@ -305,7 +305,10 @@ impl GpuGraph {
 
     pub fn refresh(&self, history: &History) {
         if let Some(kind) = self.kind.get() {
-            self.axis.set_text(&kind.scale_label(kind.scale(history)));
+            let text = kind.scale_label(kind.scale(history));
+            if self.axis.text() != text {
+                self.axis.set_text(&text);
+            }
             self.drawing.queue_draw();
         }
     }
@@ -381,14 +384,21 @@ fn draw(
     for &(read, dashed) in traces {
         cr.set_dash(if dashed { &[4.0, 2.5] } else { &[] }, 0.0);
         cr.set_source_rgba(rgb.0, rgb.1, rgb.2, if dashed { 0.7 } else { 1.0 });
-        let mut segment = Vec::new();
+        let mut pending: Option<(f64, f64)> = None;
+        let mut drawing = false;
         let mut last = None;
         for &(at, sample) in &history.samples {
             let value = read(&sample);
             if value.is_none() || last.is_some_and(|time| at.duration_since(time) > MAX_SAMPLE_GAP)
             {
-                draw_segment(cr, &segment);
-                segment.clear();
+                if drawing {
+                    let _ = cr.stroke();
+                    drawing = false;
+                } else if let Some((x, y)) = pending.take() {
+                    cr.arc(x, y, 1.4, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
+                pending = None;
             }
             let Some(value) = value else {
                 last = None;
@@ -397,26 +407,22 @@ fn draw(
             let elapsed = end.duration_since(at).as_secs_f64() / HISTORY_SPAN.as_secs_f64();
             let x = width * (1.0 - elapsed);
             let y = height * (1.0 - (value / scale).clamp(0.0, 1.0));
-            segment.push((x, y));
+            if drawing {
+                cr.line_to(x, y);
+            } else if let Some((px, py)) = pending.take() {
+                cr.move_to(px, py);
+                cr.line_to(x, y);
+                drawing = true;
+            } else {
+                pending = Some((x, y));
+            }
             last = Some(at);
         }
-        draw_segment(cr, &segment);
-    }
-}
-
-fn draw_segment(cr: &cairo::Context, points: &[(f64, f64)]) {
-    match points {
-        [] => (),
-        &[(x, y)] => {
+        if drawing {
+            let _ = cr.stroke();
+        } else if let Some((x, y)) = pending {
             cr.arc(x, y, 1.4, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
-        }
-        [first, rest @ ..] => {
-            cr.move_to(first.0, first.1);
-            for &(x, y) in rest {
-                cr.line_to(x, y);
-            }
-            let _ = cr.stroke();
         }
     }
 }
