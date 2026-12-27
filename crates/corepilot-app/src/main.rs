@@ -1076,12 +1076,14 @@ fn main() {
             }
 
             let (sender, quick_commands) = std::sync::mpsc::channel();
-            let gtk_panel = Rc::new(quick::QuickPanel::new(&win, move |op, value| {
-                let _ = sender.send(plasma::PlasmaCommand {
-                    op: op.to_string(),
-                    value: value.to_string(),
-                });
-            }));
+            let gtk_panel = (!state.borrow().plasma.is_supported()).then(|| {
+                Rc::new(quick::QuickPanel::new(&win, move |op, value| {
+                    let _ = sender.send(plasma::PlasmaCommand {
+                        op: op.to_string(),
+                        value: value.to_string(),
+                    });
+                }))
+            });
             let quick_action: Rc<dyn Fn(i32, i32)> = {
                 let state = state.clone();
                 let gtk_panel = gtk_panel.clone();
@@ -1090,7 +1092,7 @@ fn main() {
                     let panel = build_plasma_state(&st);
                     if st.plasma.is_supported() {
                         st.plasma.toggle(x, y, panel)
-                    } else {
+                    } else if let Some(ref gtk_panel) = gtk_panel {
                         drop(st);
                         gtk_panel.toggle(x, y, &panel);
                     }
@@ -1879,7 +1881,7 @@ fn main() {
                             _ => {}
                         }
                     }
-                    if gtk_panel.is_visible() {
+                    if let Some(gtk_panel) = gtk_panel.as_ref().filter(|panel| panel.is_visible()) {
                         gtk_panel.update(&build_plasma_state(&st));
                     }
                     if st.plasma.is_visible() {
