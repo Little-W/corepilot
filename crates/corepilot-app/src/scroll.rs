@@ -6,11 +6,9 @@ use gtk4::{self as gtk, gdk, glib, prelude::*};
 use libadwaita as adw;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-const FREQUENCY: f64 = 35.0;
+const WHEEL_US: i64 = 200_000;
+const FAST_WHEEL_US: i64 = 160_000;
 const MAX_FRAME_US: i64 = 25_000;
-const FIRST_RAMP_US: i64 = 20_000;
-const MIN_REPEAT_US: i64 = 52_000;
-const MAX_REPEAT_US: i64 = 110_000;
 
 #[derive(Debug, PartialEq)]
 enum Route {
@@ -64,16 +62,18 @@ impl Viewport {
     }
 }
 
-/// The wheel supplies a succession of short linear ramps. The viewport follows
-/// them as a critically damped second-order system in logical pixels.
+/// Wheel motion in logical pixels. A new step extends the target and starts
+/// a Hermite segment with the current position and velocity.
 struct Motion {
     position: f64,
     velocity: f64,
-    reference: f64,
-    speed: f64,
+    origin: f64,
+    tangent: f64,
     destination: f64,
     frame_us: i64,
     input_us: i64,
+    elapsed_us: i64,
+    duration_us: i64,
     last_delta: f64,
     direction: f64,
     painted: f64,
@@ -86,11 +86,13 @@ impl Motion {
         Self {
             position: view.value,
             velocity: 0.0,
-            reference: view.value,
-            speed: 0.0,
+            origin: view.value,
+            tangent: 0.0,
             destination: view.value,
             frame_us: now,
             input_us: now,
+            elapsed_us: 0,
+            duration_us: WHEEL_US,
             last_delta: 0.0,
             direction: 0.0,
             painted: view.value,
@@ -99,36 +101,33 @@ impl Motion {
         }
     }
 
-    fn integrate(&mut self, dt: f64) {
-        // Exact step and ramp responses for x'' + 2ωx' + ω²x = ω²r(t).
-        let z = FREQUENCY * dt;
-        let decay = (-z).exp();
-        let step = 1.0 - (1.0 + z) * decay;
-        let ramp = dt * (1.0 + decay) - 2.0 * (1.0 - decay) / FREQUENCY;
-        let distance = self.reference - self.position;
-        self.position += step * distance + dt * decay * self.velocity + ramp * self.speed;
-        self.velocity =
-            decay * ((1.0 - z) * self.velocity + FREQUENCY * z * distance) + step * self.speed;
-        self.reference += dt * self.speed;
-    }
-
     fn advance(&mut self, now: i64) {
         if now <= self.frame_us {
             return;
         }
-        let dt = (now - self.frame_us).min(MAX_FRAME_US) as f64 * 1e-6;
+        self.elapsed_us += (now - self.frame_us).min(MAX_FRAME_US);
         self.frame_us = now;
-        if self.speed != 0.0 {
-            let remaining = ((self.destination - self.reference) / self.speed).max(0.0);
-            if remaining <= dt {
-                self.integrate(remaining);
-                self.reference = self.destination;
-                self.speed = 0.0;
-                self.integrate(dt - remaining);
-                return;
-            }
+        if self.elapsed_us >= self.duration_us {
+            self.position = self.destination;
+            self.velocity = 0.0;
+            return;
         }
-        self.integrate(dt);
+        let t = self.elapsed_us as f64 / self.duration_us as f64;
+        let u = 1.0 - t;
+        let distance = self.destination - self.origin;
+        // Blend cubic and quintic smoothstep equally from rest. Fade out
+        // the quintic as incoming momentum approaches the average speed.
+        let soft = 0.5
+            * (distance.abs() - self.tangent.abs())
+                .max(0.0)
+                .copysign(distance);
+        let cubic = distance - soft;
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let smoother = t * t * t * (10.0 + t * (6.0 * t - 15.0));
+        self.position = self.origin + cubic * smooth + soft * smoother + self.tangent * t * u * u;
+        self.velocity = u
+            * (6.0 * t * (cubic + 5.0 * soft * t * u) + self.tangent * (1.0 - 3.0 * t))
+            / self.duration_us as f64;
     }
 
     /// GTK can move a virtual list's visible row while refining height estimates.
@@ -142,7 +141,7 @@ impl Motion {
         self.content_end = view.upper;
         if resized > 0.0 && shift.abs() <= resized + 1.0 {
             self.position += shift;
-            self.reference += shift;
+            self.origin += shift;
             self.destination += shift;
             self.painted = view.value;
             return true;
@@ -165,38 +164,40 @@ impl Motion {
             self.destination += carry;
         }
         self.advance(now);
+        // Closely spaced wheel events need less time to settle. Events within
+        // the same frame share one segment and add their full travel.
         let interval = now - self.input_us;
+        if reverse && running {
+            self.duration_us = FAST_WHEEL_US;
+        } else if self.last_delta != 0.0 && interval > 0 {
+            self.duration_us = FAST_WHEEL_US + interval.min(WHEEL_US - FAST_WHEEL_US);
+        }
         self.input_us = now;
         self.last_delta = delta;
         self.destination = view.clamp(self.destination + delta * view.page.powf(2.0 / 3.0));
         self.direction = self.destination - view.value;
-        if self.direction * self.velocity < 0.0 {
-            self.velocity = 0.0;
-            self.position = view.value;
-        }
-        let distance = self.destination - self.reference;
-        if distance * self.direction > 0.0 {
-            let repeating =
-                (1..=MAX_REPEAT_US).contains(&interval) || (interval == 0 && self.speed != 0.0);
-            let span = if repeating {
-                interval.max(MIN_REPEAT_US)
-            } else {
-                FIRST_RAMP_US
-            };
-            self.speed = 1e6 * distance / span as f64;
+        self.origin = self.position;
+        self.elapsed_us = 0;
+        let distance = self.destination - self.origin;
+        // With zero terminal velocity, slopes in [0, 3] give monotone motion.
+        self.tangent = if distance * self.velocity > 0.0 {
+            (self.velocity.abs() * self.duration_us as f64)
+                .min(3.0 * distance.abs())
+                .copysign(distance)
         } else {
-            self.reference = self.destination;
-            self.speed = 0.0;
-        }
+            0.0
+        };
     }
 
     fn frame(&mut self, view: Viewport, now: i64, animations: bool) -> (f64, bool) {
-        self.destination = view.clamp(self.destination);
         self.advance(now);
-        let remaining = self.destination - self.position;
+        let target = view.clamp(self.destination);
         let mut done = !animations
-            || self.direction * remaining <= 0.0
-            || (remaining.abs() < 0.04 && self.velocity.abs() < 0.8);
+            || self.elapsed_us >= self.duration_us
+            || self.direction * (target - self.position) <= 0.0;
+        if done {
+            self.destination = target;
+        }
         let mut value = if done {
             self.destination
         } else {
@@ -641,7 +642,7 @@ mod tests {
         let mut m = Motion::new(VIEW, 0, false);
         m.wheel(VIEW, 1.0, 0, false);
         let mut view = VIEW;
-        let distances = (1..=16)
+        let distances = (1..=31)
             .map(|i| {
                 let (v, done) = m.frame(view, 6250 * i, true);
                 assert!(!done && v > view.value);
@@ -656,7 +657,7 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .unwrap()
             .0;
-        assert!((4..9).contains(&peak));
+        assert!((15..=16).contains(&peak));
         assert!(distances[..=peak].is_sorted());
         assert!(distances[peak..].windows(2).all(|w| w[0] >= w[1]));
         assert_eq!(settle(&mut m, view), 5064.0);
@@ -701,51 +702,103 @@ mod tests {
     }
 
     #[test]
-    fn frame_positions_under_mixed_wheel_input() {
-        // Position in logical pixels for a full step, a half step and a reversal.
-        let trace = [
-            (6_060, 450.130913404, 450.0),
-            (12_120, 450.945107691, 451.0),
-            (18_180, 452.884929669, 453.0),
-            (24_240, 456.152425370, 456.0),
-            (30_300, 460.400570057, 460.0),
-            (36_360, 465.137842047, 465.0),
-            (42_420, 470.022115859, 470.0),
-            (48_480, 474.829155923, 475.0),
-            (54_540, 479.489608676, 479.0),
-            (60_600, 484.018659851, 484.0),
-            (66_660, 488.432522133, 488.0),
-            (72_720, 488.429387350, 488.0),
-            (78_780, 488.337493610, 488.0),
-            (84_840, 488.018029807, 488.0),
-            (90_900, 487.384379117, 487.0),
-            (96_960, 486.439746345, 486.0),
-            (223_000, 481.561285116, 481.0),
-        ];
-        for list in [false, true] {
-            let mut view = Viewport {
-                value: 450.0,
-                ..VIEW
-            };
-            let mut m = Motion::new(view, 0, list);
-            m.wheel(view, 1.0, 0, false);
-            for (time, pixels, row) in trace {
-                match time {
-                    48_480 => m.wheel(view, 0.5, 45_000, true),
-                    72_720 => m.wheel(view, -0.25, 70_000, true),
-                    _ => {}
+    fn wheel_step_matches_browser_easing_across_refresh_rates() {
+        // Fraction of a wheel step at quarter points of the animation.
+        for hz in [60, 90, 120, 144, 165, 240] {
+            let mut m = Motion::new(VIEW, 0, false);
+            m.wheel(VIEW, 1.0, 0, false);
+            let mut view = VIEW;
+            let mut n = 1;
+            for (time, fraction) in [
+                (50_000, 0.13),
+                (100_000, 0.5),
+                (150_000, 0.87),
+                (200_000, 1.0),
+            ] {
+                while n * 1_000_000 / hz < time {
+                    view.value = m.frame(view, n * 1_000_000 / hz, true).0;
+                    n += 1;
                 }
                 let (value, done) = m.frame(view, time, true);
-                let expected = if list { row } else { pixels };
-                assert!(
-                    !done && (value - expected).abs() < 1e-8,
-                    "{time}: {value} vs {expected}"
-                );
+                assert!(((value - VIEW.value) / 64.0 - fraction).abs() < 0.01);
+                assert_eq!(done, time == 200_000);
                 view.value = value;
             }
-            let target = if list { 472.0 } else { 472.432522133 };
-            assert!((settle(&mut m, view) - target).abs() < 1e-8);
+            assert_eq!(m.velocity, 0.0);
         }
+    }
+
+    #[test]
+    fn repeated_steps_keep_velocity_and_reverse_from_visible_position() {
+        for list in [false, true] {
+            let mut view = VIEW;
+            let mut m = Motion::new(view, 0, list);
+            m.wheel(view, 1.0, 0, false);
+            for i in 1..=8 {
+                view.value = m.frame(view, i * 6060, true).0;
+            }
+            let speed = m.velocity;
+            let position = m.position;
+            m.wheel(view, 0.5, 48_480, true);
+            assert_eq!(m.origin, position);
+            assert!((m.tangent / m.duration_us as f64 - speed).abs() < 1e-12);
+            assert_eq!(m.destination, VIEW.value + 96.0);
+            for i in 9..=15 {
+                let (value, done) = m.frame(view, i * 6060, true);
+                assert!(!done && value > view.value);
+                view.value = value;
+            }
+            let visible = view.value;
+            m.wheel(view, -1.0, 15 * 6060, true);
+            for i in 16..=17 {
+                let (value, done) = m.frame(view, i * 6060, true);
+                assert!(!done && value <= view.value);
+                view.value = value;
+            }
+            assert!(view.value < visible);
+            assert!((settle(&mut m, view) - (visible - 64.0)).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn wheel_cadence_changes_gradually_and_coalesced_steps_keep_distance() {
+        for interval in [30_000, 60_000, 85_000, 105_000, 110_000, 115_000, 130_000] {
+            let mut m = Motion::new(VIEW, 0, false);
+            let mut view = VIEW;
+            let mut next = 0;
+            let mut speeds = Vec::new();
+            for frame in 1..=330 {
+                let now = frame * 1_000_000 / 165;
+                while next <= now {
+                    m.wheel(view, 1.0, next, next > 0);
+                    next += interval;
+                }
+                let (value, done) = m.frame(view, now, true);
+                assert!(!done && value > view.value);
+                if now > 400_000 {
+                    speeds.push(value - view.value);
+                }
+                view.value = value;
+            }
+            let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+            let variance =
+                speeds.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / speeds.len() as f64;
+            assert!(variance.sqrt() / mean < 0.1, "interval {interval}");
+        }
+        let mut split = Motion::new(VIEW, 0, false);
+        let mut single = Motion::new(VIEW, 0, false);
+        single.wheel(VIEW, 1.0, 0, false);
+        for i in 0..8 {
+            split.wheel(VIEW, 0.125, 0, i > 0);
+        }
+        let mut view = VIEW;
+        for frame in 1..=34 {
+            let now = frame * 6060;
+            let step = single.frame(view, now, true);
+            assert_eq!(split.frame(view, now, true), step);
+            view.value = step.0;
+        }
+        assert_eq!(view.value, VIEW.value + 64.0);
     }
 
     #[test]
