@@ -445,20 +445,31 @@ impl Dial {
     }
     fn show(&self, m: &Metric, v: Option<f64>, peak: Option<f64>, active: bool) {
         let text = m.format(v);
-        self.title.set_label(m.title);
-        self.unit.set_label(m.unit);
-        self.value.set_label(&text);
-        self.peak
-            .set_label(&format!("{}  {}", tr("峰值", "Peak"), m.format(peak)));
-        self.btn
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} {text} {}",
-                m.title, m.unit
-            ))]);
-        if active {
-            self.btn.add_css_class("chosen")
-        } else {
-            self.btn.remove_css_class("chosen")
+        if self.title.text() != m.title {
+            self.title.set_label(m.title);
+        }
+        if self.unit.text() != m.unit {
+            self.unit.set_label(m.unit);
+        }
+        let changed = self.value.text() != text;
+        if changed {
+            self.value.set_label(&text);
+            self.btn
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{} {text} {}",
+                    m.title, m.unit
+                ))]);
+        }
+        let peak_text = format!("{}  {}", tr("峰值", "Peak"), m.format(peak));
+        if self.peak.text() != peak_text {
+            self.peak.set_label(&peak_text);
+        }
+        if self.btn.has_css_class("chosen") != active {
+            if active {
+                self.btn.add_css_class("chosen");
+            } else {
+                self.btn.remove_css_class("chosen");
+            }
         }
         let target = (v.unwrap_or_default() / m.max).clamp(0., 1.);
         let a = &self.animation;
@@ -561,36 +572,117 @@ impl CoreRow {
                 .filter(|m| *m > 0.)
                 .or(package_tjmax.filter(|m| *m > 0.));
             let fraction = percent(temperature, max);
-            self.bar.set_sensitive(fraction.is_some());
-            self.bar.set_fraction(fraction.unwrap_or_default() / 100.);
-            self.load
-                .set_label(&temperature.map_or_else(|| "—".to_owned(), |t| format!("{t:.0} °C")));
+            let sensitive = fraction.is_some();
+            if self.bar.is_sensitive() != sensitive {
+                self.bar.set_sensitive(sensitive);
+            }
+            let frac = fraction.unwrap_or_default() / 100.;
+            if (self.bar.fraction() - frac).abs() > f64::EPSILON {
+                self.bar.set_fraction(frac);
+            }
+            let temp_txt = temperature.map_or_else(|| "—".to_owned(), |t| format!("{t:.0} °C"));
+            if self.load.text() != temp_txt {
+                self.load.set_label(&temp_txt);
+            }
             let headroom = max
                 .zip(temperature)
                 .map(|(m, t)| (m - t).max(0.))
                 .or_else(|| reading(core.get("dts"), 150.));
-            self.frequency.set_label(&headroom.map_or_else(
+            let freq_txt = headroom.map_or_else(
                 || "—".into(),
                 |v| format!("{} {v:.0} °C", tr("余量", "Headroom")),
-            ));
+            );
+            if self.frequency.text() != freq_txt {
+                self.frequency.set_label(&freq_txt);
+            }
             return;
         }
         let load = core["load"].as_f64().map(|n| n.clamp(0., 100.));
-        self.bar.set_sensitive(load.is_some());
-        self.bar.set_fraction(load.unwrap_or_default() / 100.);
-        self.load
-            .set_label(&load.map_or_else(|| "—".into(), |n| format!("{n:.0}%")));
-        self.frequency.set_label(
-            &core["mhz"]
-                .as_f64()
-                .filter(|n| *n > 0.)
-                .map_or_else(|| "—".into(), |n| format!("{:.2} GHz", n / 1000.)),
-        );
-        self.temperature.set_label(
-            &core["temp"]
-                .as_f64()
-                .map_or_else(|| "—".into(), |n| format!("{n:.0} °C")),
-        );
+        let sensitive = load.is_some();
+        if self.bar.is_sensitive() != sensitive {
+            self.bar.set_sensitive(sensitive);
+        }
+        let frac = load.unwrap_or_default() / 100.;
+        if (self.bar.fraction() - frac).abs() > f64::EPSILON {
+            self.bar.set_fraction(frac);
+        }
+        let load_txt = load.map_or_else(|| "—".into(), |n| format!("{n:.0}%"));
+        if self.load.text() != load_txt {
+            self.load.set_label(&load_txt);
+        }
+        let freq_txt = core["mhz"]
+            .as_f64()
+            .filter(|n| *n > 0.)
+            .map_or_else(|| "—".into(), |n| format!("{:.2} GHz", n / 1000.));
+        if self.frequency.text() != freq_txt {
+            self.frequency.set_label(&freq_txt);
+        }
+        let temp_txt = core["temp"]
+            .as_f64()
+            .map_or_else(|| "—".into(), |n| format!("{n:.0} °C"));
+        if self.temperature.text() != temp_txt {
+            self.temperature.set_label(&temp_txt);
+        }
+    }
+}
+
+struct GridCache {
+    width: i32,
+    height: i32,
+    scale: i32,
+    fg_bits: [u32; 3],
+    seconds_bits: u64,
+    surface: cairo::ImageSurface,
+}
+
+impl GridCache {
+    fn matches(&self, w: i32, h: i32, scale: i32, fg: [u32; 3], seconds_bits: u64) -> bool {
+        self.width == w
+            && self.height == h
+            && self.scale == scale
+            && self.fg_bits == fg
+            && self.seconds_bits == seconds_bits
+    }
+
+    fn build(w: i32, h: i32, scale: i32, fg: gtk::gdk::RGBA, seconds: f64) -> Option<Self> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w * scale, h * scale).ok()?;
+        surface.set_device_scale(f64::from(scale), f64::from(scale));
+        let c = cairo::Context::new(&surface).ok()?;
+        let (wf, hf) = (f64::from(w), f64::from(h));
+        let (fr, fg_g, fb) = (f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()));
+        c.set_line_width(1.);
+        c.set_font_size(11.);
+        c.set_source_rgba(fr, fg_g, fb, 0.10);
+        for i in 0..5 {
+            let y = (hf - 20.) * f64::from(i) / 4. + 0.5;
+            c.move_to(0., y);
+            c.line_to(wf, y);
+        }
+        for i in 0..7 {
+            let x = (wf - 1.) * f64::from(i) / 6. + 0.5;
+            c.move_to(x, 0.);
+            c.line_to(x, hf - 20.);
+        }
+        let _ = c.stroke();
+        c.set_source_rgba(fr, fg_g, fb, 0.65);
+        for i in 0..7 {
+            let x = (wf - 1.) * f64::from(i) / 6. + 0.5;
+            let t = format!("{:.0}s", seconds * f64::from(6 - i) / 6.);
+            if let Ok(ext) = c.text_extents(&t) {
+                c.move_to((wf - ext.width() - 1.).min(x - 11.).max(0.), hf - 3.);
+                let _ = c.show_text(&t);
+            }
+        }
+        drop(c);
+        surface.flush();
+        Some(Self {
+            width: w,
+            height: h,
+            scale,
+            fg_bits: [fg.red().to_bits(), fg.green().to_bits(), fg.blue().to_bits()],
+            seconds_bits: seconds.to_bits(),
+            surface,
+        })
     }
 }
 
@@ -610,6 +702,7 @@ struct View {
     legend: gtk::Label,
     span: gtk::Label,
     chart: gtk::DrawingArea,
+    grid_cache: RefCell<Option<GridCache>>,
     cursor: gtk::DrawingArea,
     pointer: Cell<Option<f64>>,
     fan: gtk::Label,
@@ -749,6 +842,7 @@ impl DashboardPage {
             legend,
             span,
             chart,
+            grid_cache: RefCell::new(None),
             cursor,
             pointer: Cell::new(None),
             fan,
@@ -874,7 +968,7 @@ impl View {
         let weak = Rc::downgrade(self);
         self.chart.set_draw_func(move |a, c, w, h| {
             if let Some(v) = weak.upgrade() {
-                v.draw(c, w as f64, h as f64, a.color())
+                v.draw(c, w, h, a.scale_factor().clamp(1, 2), a.color())
             }
         });
         let weak = Rc::downgrade(self);
@@ -1026,13 +1120,18 @@ impl View {
         self.metric.set_selected(self.selected[group].get() as u32);
         self.syncing.set(false);
         let metric = &m[key];
-        self.span.set_label(&format!(
+        let span_txt = format!(
             "{} {:.0} {}",
             tr("量程", "Scale"),
             metric.max / metric.scale,
             metric.unit
-        ));
-        self.hover(self.pointer.get());
+        );
+        if self.span.text() != span_txt {
+            self.span.set_label(&span_txt);
+        }
+        if self.pointer.get().is_some() || !self.legend.text().is_empty() {
+            self.hover(self.pointer.get());
+        }
         self.chart.queue_draw();
         let show_cores = matches!(group, PERFORMANCE | COOLING);
         self.core_group.set_visible(show_cores);
@@ -1044,22 +1143,33 @@ impl View {
         }
         let cooling = group == COOLING;
         if cooling {
-            self.core_group
-                .set_title(tr("核心温度", "Core temperatures"));
+            let title = tr("核心温度", "Core temperatures");
+            if self.core_group.title() != title {
+                self.core_group.set_title(title);
+            }
             let cpu = data.sources.fan_speed(0, reading(s.get("fan"), f64::MAX)).0;
             let gpu = data.sources.fan_speed(1, None).0;
-            self.fan.set_label(&format!(
+            let fan_txt = format!(
                 "CPU  {} RPM   ·   GPU  {} RPM",
                 fmt_opt(cpu, 0),
                 fmt_opt(gpu, 0)
-            ));
+            );
+            if self.fan.text() != fan_txt {
+                self.fan.set_label(&fan_txt);
+            }
         } else {
-            self.core_group.set_title(tr("物理核心", "Physical cores"));
-            self.fan.set_label(&format!(
+            let title = tr("物理核心", "Physical cores");
+            if self.core_group.title() != title {
+                self.core_group.set_title(title);
+            }
+            let fan_txt = format!(
                 "{}  {} RPM",
                 tr("风扇", "Fan"),
                 fmt_opt(s.get("fan").and_then(Value::as_f64), 0)
-            ));
+            );
+            if self.fan.text() != fan_txt {
+                self.fan.set_label(&fan_txt);
+            }
         }
         let cores = s
             .get("cores")
@@ -1096,20 +1206,25 @@ impl View {
             }
             .into();
         }
-        self.reason
-            .set_label(&format!("{}    {limits}", tr("当前限制", "Active limits")));
+        let reason_txt = format!("{}    {limits}", tr("当前限制", "Active limits"));
+        if self.reason.text() != reason_txt {
+            self.reason.set_label(&reason_txt);
+        }
         let tip = data
             .limits
             .iter()
             .map(|(k, t)| format!("{}   {t}", limit_name(k)))
             .collect::<Vec<_>>()
             .join("\n");
-        self.reason
-            .set_tooltip_text((!tip.is_empty()).then_some(&tip));
+        let new_tip = (!tip.is_empty()).then_some(tip.as_str());
+        if self.reason.tooltip_text().as_deref() != new_tip {
+            self.reason.set_tooltip_text(new_tip);
+        }
     }
     fn hover(&self, x: Option<f64>) {
-        self.pointer.set(x);
-        self.cursor.queue_draw();
+        if self.pointer.replace(x) != x {
+            self.cursor.queue_draw();
+        }
         let data = self.data.borrow();
         let text = x
             .and_then(|x| {
@@ -1121,41 +1236,38 @@ impl View {
                 format!("{}   {} {}", r.time, m.format(r.values[key]), m.unit)
             })
             .unwrap_or_default();
-        self.legend.set_label(&text);
+        if self.legend.text() != text {
+            self.legend.set_label(&text);
+        }
     }
-    fn draw(&self, c: &cairo::Context, w: f64, h: f64, fg: gtk::gdk::RGBA) {
+    fn draw(&self, c: &cairo::Context, width: i32, height: i32, scale: i32, fg: gtk::gdk::RGBA) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let (w, h) = (f64::from(width), f64::from(height));
         let key = self.key();
         let seconds = self.duration();
-        let max = self.data.borrow().metrics(false)[key].max;
-        let (r, g, b) = COLORS[key % 4];
-        let (fr, fg, fb) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
-        c.set_line_width(1.);
-        c.set_font_size(11.);
-        c.set_source_rgba(fr, fg, fb, 0.10);
-        for i in 0..5 {
-            let y = (h - 20.) * i as f64 / 4. + 0.5;
-            c.move_to(0., y);
-            c.line_to(w, y);
-        }
-        for i in 0..7 {
-            let x = (w - 1.) * i as f64 / 6. + 0.5;
-            c.move_to(x, 0.);
-            c.line_to(x, h - 20.);
-        }
-        let _ = c.stroke();
-        c.set_source_rgba(fr, fg, fb, 0.65);
-        for i in 0..7 {
-            let x = (w - 1.) * i as f64 / 6. + 0.5;
-            let t = format!("{:.0}s", seconds * (6 - i) as f64 / 6.);
-            if let Ok(ext) = c.text_extents(&t) {
-                c.move_to((w - ext.width() - 1.).min(x - 11.).max(0.), h - 3.);
-                let _ = c.show_text(&t);
+        let fg_bits = [fg.red().to_bits(), fg.green().to_bits(), fg.blue().to_bits()];
+        let seconds_bits = seconds.to_bits();
+        {
+            let mut cache = self.grid_cache.borrow_mut();
+            if cache
+                .as_ref()
+                .is_none_or(|g| !g.matches(width, height, scale, fg_bits, seconds_bits))
+            {
+                *cache = GridCache::build(width, height, scale, fg, seconds);
+            }
+            if let Some(grid) = cache.as_ref() {
+                let _ = c.set_source_surface(&grid.surface, 0., 0.);
+                let _ = c.paint();
             }
         }
         let data = self.data.borrow();
         let Some(now) = data.records.back().map(|rec| rec.at) else {
             return;
         };
+        let max = data.metrics(false)[key].max;
+        let (r, g, b) = COLORS[key % 4];
         let fill = cairo::LinearGradient::new(0., 0., 0., h);
         fill.add_color_stop_rgba(0., r, g, b, 0.42);
         fill.add_color_stop_rgba(1., r, g, b, 0.05);
@@ -1174,22 +1286,82 @@ impl View {
         };
         let mut start = None;
         let mut last = (0., 0.);
+        let mut bucket_px: Option<i32> = None;
+        let mut bucket_min: (f64, f64) = (0., 0.);
+        let mut bucket_max: (f64, f64) = (0., 0.);
+        let mut bucket_last: (f64, f64) = (0., 0.);
+        let flush_bucket = |c: &cairo::Context,
+                            start: &mut Option<f64>,
+                            last: &mut (f64, f64),
+                            bmin: (f64, f64),
+                            bmax: (f64, f64),
+                            blast: (f64, f64)| {
+            let emit = |c: &cairo::Context, start: &mut Option<f64>, last: &mut (f64, f64), pt: (f64, f64)| {
+                if start.is_none() {
+                    *start = Some(pt.0);
+                    c.new_path();
+                    c.move_to(pt.0, pt.1);
+                } else {
+                    c.line_to(pt.0, pt.1);
+                }
+                *last = pt;
+            };
+            if bmin.0 <= bmax.0 {
+                emit(c, start, last, bmin);
+                if bmax != bmin {
+                    emit(c, start, last, bmax);
+                }
+            } else {
+                emit(c, start, last, bmax);
+                emit(c, start, last, bmin);
+            }
+            if blast != bmin && blast != bmax {
+                emit(c, start, last, blast);
+            }
+        };
         let first = data.records.partition_point(|r| r.at < now - seconds);
+        let plot_w = w - 4.;
+        let plot_h = h - 26.;
         for rec in data.records.range(first..) {
             if let Some(value) = rec.values[key] {
-                let x = 1. + (1. - (now - rec.at) / seconds) * (w - 4.);
-                let y = 3. + (h - 26.) * (1. - (value / max).min(1.));
-                if start.is_none() {
-                    start = Some(x);
-                    c.new_path();
-                    c.move_to(x, y);
-                } else {
-                    c.line_to(x, y);
+                let x = 1. + (1. - (now - rec.at) / seconds) * plot_w;
+                let y = 3. + plot_h * (1. - (value / max).min(1.));
+                let px = x.floor() as i32;
+                match bucket_px {
+                    Some(cur) if cur == px => {
+                        if y < bucket_min.1 {
+                            bucket_min = (x, y);
+                        }
+                        if y > bucket_max.1 {
+                            bucket_max = (x, y);
+                        }
+                        bucket_last = (x, y);
+                    }
+                    Some(_) => {
+                        flush_bucket(c, &mut start, &mut last, bucket_min, bucket_max, bucket_last);
+                        bucket_px = Some(px);
+                        bucket_min = (x, y);
+                        bucket_max = (x, y);
+                        bucket_last = (x, y);
+                    }
+                    None => {
+                        bucket_px = Some(px);
+                        bucket_min = (x, y);
+                        bucket_max = (x, y);
+                        bucket_last = (x, y);
+                    }
                 }
-                last = (x, y);
-            } else if let Some(x) = start.take() {
-                finish(x, last);
+            } else {
+                if bucket_px.take().is_some() {
+                    flush_bucket(c, &mut start, &mut last, bucket_min, bucket_max, bucket_last);
+                }
+                if let Some(x) = start.take() {
+                    finish(x, last);
+                }
             }
+        }
+        if bucket_px.take().is_some() {
+            flush_bucket(c, &mut start, &mut last, bucket_min, bucket_max, bucket_last);
         }
         if let Some(x) = start {
             finish(x, last);

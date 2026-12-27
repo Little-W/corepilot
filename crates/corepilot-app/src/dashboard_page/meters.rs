@@ -52,12 +52,21 @@ impl Meter {
             self.bar
                 .update_property(&[gtk::accessible::Property::Label(title)]);
         }
-        self.bar.set_sensitive(value.is_some());
-        self.bar
-            .set_fraction((value.unwrap_or_default() / 100.).clamp(0., 1.));
-        self.percent
-            .set_label(&value.map_or_else(|| "—".into(), |v| format!("{v:.1}%")));
-        self.detail.set_label(detail);
+        let sensitive = value.is_some();
+        if self.bar.is_sensitive() != sensitive {
+            self.bar.set_sensitive(sensitive);
+        }
+        let frac = (value.unwrap_or_default() / 100.).clamp(0., 1.);
+        if (self.bar.fraction() - frac).abs() > f64::EPSILON {
+            self.bar.set_fraction(frac);
+        }
+        let pct_txt = value.map_or_else(|| "—".into(), |v| format!("{v:.1}%"));
+        if self.percent.text() != pct_txt {
+            self.percent.set_label(&pct_txt);
+        }
+        if self.detail.text() != detail {
+            self.detail.set_label(detail);
+        }
     }
 }
 
