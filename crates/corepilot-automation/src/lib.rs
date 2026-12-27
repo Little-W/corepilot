@@ -227,55 +227,69 @@ pub fn running_in(proc_root: &Path, uid: u32, targets: &BTreeSet<String>) -> BTr
     let Ok(entries) = fs::read_dir(proc_root) else {
         return found;
     };
-    let check_name = |name: &str, found: &mut BTreeSet<String>| {
+    let has_windows = !windows.is_empty();
+    let has_long = targets.iter().any(|t| t.len() >= 15);
+    let mut comm_buf = [0u8; 64];
+    let check_name = |name: &str, found: &mut BTreeSet<String>| -> bool {
+        let mut matched = false;
         if targets.contains(name) {
             found.insert(name.to_string());
+            matched = true;
         }
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe") {
-            if let Some(matched) = windows.get(&lower) {
-                for t in matched {
-                    found.insert((*t).clone());
+        if has_windows || has_long {
+            let is_exe = name.len() >= 4
+                && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe");
+            if is_exe {
+                if has_windows {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(list) = windows.get(&lower) {
+                        for t in list {
+                            found.insert((*t).clone());
+                        }
+                        matched = true;
+                    }
                 }
-            }
-            if name.len() >= 15 {
-                let mut cut = 15;
-                while cut > 0 && !name.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                if cut == 15 {
+                if has_long && name.len() >= 15 && name.is_char_boundary(15) {
                     let prefix = &name[..15];
                     if targets.contains(prefix) {
                         found.insert(prefix.to_string());
+                        matched = true;
                     }
                 }
             }
         }
+        matched
     };
 
     for entry in entries.flatten() {
         let fname = entry.file_name();
-        let Some(s) = fname.to_str() else { continue };
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        let bytes = fname.as_encoded_bytes();
+        if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
         if meta.uid() != uid {
             continue;
         }
-        let p = entry.path();
-        if let Ok(comm) = fs::read_to_string(p.join("comm")) {
-            let comm = comm.trim_end_matches('\n');
-            check_name(comm, &mut found);
+        let mut comm_matched = false;
+        if let Ok(mut file) = fs::File::open(p.join("comm"))
+            && let Ok(n) = file.read(&mut comm_buf)
+            && let Ok(raw) = std::str::from_utf8(&comm_buf[..n])
+        {
+            let comm = raw.trim_end_matches('\n');
+            comm_matched = check_name(comm, &mut found);
         }
-        if let Ok(exe_target) = fs::read_link(p.join("exe"))
+        if (!comm_matched || has_windows)
+            && let Ok(exe_target) = fs::read_link(p.join("exe"))
             && let Some(raw_name) = exe_target.file_name().and_then(|x| x.to_str())
         {
             let name = raw_name.strip_suffix(" (deleted)").unwrap_or(raw_name);
             check_name(name, &mut found);
-            if WINE_LOADERS.contains(&name)
+            if has_windows
+                && WINE_LOADERS.contains(&name)
                 && let Some(image) = wine_image(&p)
             {
                 check_name(&image, &mut found);
@@ -496,5 +510,35 @@ mod tests {
             engine.evaluate(&cool, &empty, 600, 120.0),
             Some((-1, "均衡".into()))
         );
+    }
+
+    #[test]
+    fn running_in_matches_short_renamed_long_and_windows_names() {
+        let dir = std::env::temp_dir().join(format!("corepilot-auto-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let uid = fs::symlink_metadata(&dir).unwrap().uid();
+        let make_proc = |pid: &str, comm: &str, exe: &str, cmdline: &[u8]| {
+            let p = dir.join(pid);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+            std::os::unix::fs::symlink(exe, p.join("exe")).unwrap();
+            fs::write(p.join("cmdline"), cmdline).unwrap();
+        };
+        make_proc("101", "shortapp", "/usr/bin/shortapp", b"/usr/bin/shortapp\0");
+        make_proc("102", "worker", "/usr/bin/renamed_bin", b"/usr/bin/renamed_bin\0");
+        make_proc("103", "VeryLongGameNam", "/opt/VeryLongGameName.exe", b"/opt/VeryLongGameName.exe\0");
+        make_proc("104", "wine64-preload", "/usr/bin/wine64-preloader", b"/usr/bin/wine64-preloader\0C:\\Games\\Demo.EXE\0");
+
+        let targets: BTreeSet<String> = ["shortapp", "renamed_bin", "VeryLongGameNam", "demo.exe"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let matched = running_in(&dir, uid, &targets);
+        assert_eq!(matched, targets);
+
+        let short_only: BTreeSet<String> = ["shortapp"].into_iter().map(String::from).collect();
+        assert_eq!(running_in(&dir, uid, &short_only), short_only);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
