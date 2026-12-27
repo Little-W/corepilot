@@ -329,6 +329,13 @@ impl GpuPage {
     pub fn load(&self, settings: &Map<String, Value>) {
         self.panel.policy.load(settings)
     }
+    pub fn recover_profiles(&self, fields: &Map<String, Value>) {
+        let p = &self.panel;
+        p.policy.update_profiles(fields);
+        if self.root.is_mapped() && !p.loaded.get() && !p.busy.get() {
+            p.load(Value::Null);
+        }
+    }
     pub fn has_edits(&self) -> bool {
         self.panel.pages.borrow().as_ref().is_some_and(Pages::dirty)
     }

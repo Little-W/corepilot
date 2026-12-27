@@ -17,6 +17,7 @@ mod inspector_page;
 mod modes_page;
 mod plasma;
 mod prefs_page;
+mod profile;
 mod quick;
 mod screen_idle;
 mod scroll;
@@ -60,6 +61,8 @@ struct AppState {
     bridge: Bridge,
     plasma: PlasmaHost,
     settings: Map<String, Value>,
+    profile_recovery: Option<profile::Recovery>,
+    verification: profile::Verification,
     startup: Map<String, Value>,
     undo: Map<String, Value>,
     previous: Map<String, Value>,
@@ -418,6 +421,8 @@ fn main() {
                 bridge,
                 plasma,
                 settings: Map::new(),
+                profile_recovery: None,
+                verification: profile::Verification::default(),
                 startup: Map::new(),
                 undo: Map::new(),
                 previous: Map::new(),
@@ -776,44 +781,7 @@ fn main() {
                 let st_ap = state.clone();
                 let sh_ap = shell_slot_c.clone();
                 Rc::new(move |name| {
-                    let mut st = st_ap.borrow_mut();
-                    if !available(&st) {
-                        return;
-                    }
-                    let desired = st
-                        .config
-                        .borrow()
-                        .get("profiles")
-                        .and_then(|p| p.get(name))
-                        .and_then(Value::as_object)
-                        .cloned();
-                    let Some(d) = desired else { return };
-                    match mode_diff(&st.settings, &d) {
-                        Ok(changes) if !changes.is_empty() => {
-                            let patch = mode_patch(&st.settings, &d, &changes);
-                            let exp = expected(&st.settings, &patch);
-                            st.working = st.bridge.send_json(json!({
-                                "op": "activate_profile",
-                                "name": name,
-                                "patch": patch,
-                                "expected": exp,
-                            }));
-                        }
-                        Ok(_) => {
-                            remember(&st, name);
-                            if let Some(ref s) = *sh_ap.borrow() {
-                                s.toast(tr(
-                                    "当前参数已符合所选方案。",
-                                    "This profile is already active.",
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(ref s) = *sh_ap.borrow() {
-                                s.toast(&e);
-                            }
-                        }
-                    }
+                    profile::select(&mut st_ap.borrow_mut(), name, sh_ap.borrow().as_ref());
                 })
             };
 
@@ -862,9 +830,12 @@ fn main() {
             let gpu_modes = modes_pages.clone();
             gpu_page.set_on_profiles(move |fields| {
                 let mut st = gpu_status.borrow_mut();
-                if st.pending || st.working || !st.settings.contains_key("lact_profile") {
+                if st.pending || st.working
+                    || !(st.settings.contains_key("lact_profile") || st.settings.contains_key("lact_error"))
+                {
                     return;
                 }
+                st.settings.remove("lact_error");
                 st.settings.extend(fields.clone());
                 let settings = st.settings.clone();
                 drop(st);
@@ -1090,6 +1061,9 @@ fn main() {
                 Rc::new(move |x, y| {
                     let mut st = state.borrow_mut();
                     let panel = build_plasma_state(&st);
+                    if !st.plasma.is_visible() && !gtk_panel.as_ref().is_some_and(|p| p.is_visible()) {
+                        st.verification.panel_opened(Instant::now());
+                    }
                     if st.plasma.is_supported() {
                         st.plasma.toggle(x, y, panel)
                     } else if let Some(ref gtk_panel) = gtk_panel {
@@ -1379,6 +1353,10 @@ fn main() {
                                 bios_t.update_settings(&Map::new());
                                 let mut st = st_tick.borrow_mut();
                                 st.power_owner.clear();
+                                st.profile_recovery = None;
+                                st.verification = profile::Verification::default();
+                                st.revision = None;
+                                st.service.clear();
                                 st.working = false;
                                 st.pending = false;
                                 if sh_tick.owner_lbl.text() != reason {
@@ -1402,13 +1380,38 @@ fn main() {
                             }
                         }
                         BridgeEvent::Message(msg) => {
+                            let mut requested_profile = None;
                             let op = msg
                                 .get("op")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            if let Some(svc) = msg.get("service").and_then(Value::as_object) {
-                                st_tick.borrow_mut().service = svc.clone();
+                            {
+                                let mut st = st_tick.borrow_mut();
+                                let verifying = op == "read" && st.verification.finish_read();
+                                if let Some(svc) = msg.get("service").and_then(Value::as_object) {
+                                    if st.verification.observe(svc) {
+                                        st.service = svc.clone();
+                                    } else if matches!(op.as_str(), "sample" | "profile_changed" | "read") {
+                                        // The periodic comparison needs an initial settings snapshot.
+                                        if verifying {
+                                            st.verification.take_selection();
+                                        }
+                                        if op == "read" && st.revision.is_none() {
+                                            st.bridge.send_op("read");
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if verifying {
+                                    requested_profile = st.verification.take_selection();
+                                    if !available(&st) || st.quick_editing
+                                        || fw_t.has_edits() || gpu_t.has_edits()
+                                        || has_control_changes(&ctrl_t, &dell_t, &gpu_t)
+                                    {
+                                        continue;
+                                    }
+                                }
                             }
                             if let Some(po) = msg
                                 .get("power_owner")
@@ -1493,7 +1496,10 @@ fn main() {
                                         }
                                         notify(&app_tick, &sh_tick, &cfg, &text, true, false);
                                     }
-                                    st.bridge.send_op("read");
+                                    drop(st);
+                                    if !control_edits_tick.get() {
+                                        profile::verify(&mut st_tick.borrow_mut(), Instant::now(), false);
+                                    }
                                 }
                                 "read" | "activate_profile" | "apply" | "fan_override" | "keep"
                                 | "revert" | "timeout" | "firmware" | "initialize_rgb" => {
@@ -1504,6 +1510,7 @@ fn main() {
                                         if let Some(s_obj) =
                                             msg.get("settings").and_then(Value::as_object)
                                         {
+                                            st.profile_recovery = profile::Recovery::for_settings(s_obj);
                                             st.settings = s_obj.clone();
                                             if st.startup.is_empty() {
                                                 st.startup = snapshot(s_obj);
@@ -1514,8 +1521,10 @@ fn main() {
                                                     .entry("profile_reference")
                                                     .or_insert_with(|| json!(st.startup));
                                             }
-                                            let next =
-                                                st.service.get("revision").and_then(Value::as_u64);
+                                            let next = msg.get("service")
+                                                .and_then(|s| s.get("revision"))
+                                                .and_then(Value::as_u64)
+                                                .or(st.revision);
                                             if (op == "activate_profile"
                                                 || (op == "read"
                                                     && st.revision != next
@@ -1616,6 +1625,11 @@ fn main() {
                                         gpu_t.load(s_obj);
                                         fw_t.load(s_obj);
                                         bios_t.update_settings(s_obj);
+                                        if let Some(request) = requested_profile
+                                            && !msg.contains_key("error")
+                                        {
+                                            profile::resume_selection(&mut st_tick.borrow_mut(), request, &sh_tick);
+                                        }
                                         if sh_tick.current() == "bios_regs" && s_obj.contains_key("ratios") {
                                             st_tick.borrow().bridge.request_bios_registers();
                                         }
@@ -1799,6 +1813,9 @@ fn main() {
                         }
                         st.bridge.poll(do_devs);
                     }
+                    if st.profile_recovery.is_some() {
+                        profile::poll(&mut st, &sh_tick, &gpu_t, &modes_t, now);
+                    }
                     let mut cmds = st.plasma.drain_commands();
                     cmds.extend(quick_commands.try_iter());
                     for cmd in cmds {
@@ -1818,34 +1835,7 @@ fn main() {
                                     st.working = st.bridge.send_op("revert");
                                 }
                             }
-                            "profile" => {
-                                if !available(&st) {
-                                    continue;
-                                }
-                                let desired = st
-                                    .config
-                                    .borrow()
-                                    .get("profiles")
-                                    .and_then(|p| p.get(&cmd.value))
-                                    .and_then(Value::as_object)
-                                    .cloned();
-                                if let Some(d) = desired
-                                    && let Ok(changes) = mode_diff(&st.settings, &d)
-                                {
-                                    if changes.is_empty() {
-                                        remember(&st, &cmd.value);
-                                        continue;
-                                    }
-                                    let patch = mode_patch(&st.settings, &d, &changes);
-                                    let exp = expected(&st.settings, &patch);
-                                    st.working = st.bridge.send_json(json!({
-                                        "op": "activate_profile",
-                                        "name": cmd.value,
-                                        "patch": patch,
-                                        "expected": exp,
-                                    }));
-                                }
-                            }
+                            "profile" => profile::select(&mut st, &cmd.value, Some(&sh_tick)),
                             "fans" => {
                                 if st.working
                                     || st.bench_running
@@ -1956,7 +1946,8 @@ fn main() {
                         && st.bridge.is_ready()
                         && !monitor
                         && (!st.pending || st.temporary_fans);
-                    screen_idle.set_active(inhibit_sleep(selected, &cfg, managing));
+                    let idle_profile = idle_profile(&st.service, &saved, selected);
+                    screen_idle.set_active(inhibit_sleep(idle_profile, &cfg, managing));
                     let title = sh_tick.mode_lbl.text();
                     modes_t.set_selection(
                         selected,
@@ -2068,6 +2059,12 @@ fn main() {
                                 prior_power_menu = Some(power_key);
                             }
                         }
+                    }
+                    if !control_edits {
+                        let mismatch = needs_profile_check(&st.service, &saved, selected, &st.settings);
+                        drop(cfg);
+                        drop(st);
+                        profile::verify(&mut st_tick.borrow_mut(), now, mismatch);
                     }
                 }
                 glib::ControlFlow::Continue
@@ -2382,6 +2379,23 @@ fn selection<'a>(st: &AppState, saved: &'a Map<String, Value>) -> &'a str {
     selected_profile(saved, current, &st.service, &st.config.borrow())
 }
 
+// A running program owns the idle policy for its applied profile, including
+// while the desktop is refreshing individual hardware readings.
+fn idle_profile<'a>(
+    service: &'a Map<String, Value>,
+    saved: &Map<String, Value>,
+    selected: &'a str,
+) -> &'a str {
+    if service.get("program_active") == Some(&Value::Bool(true))
+        && service.get("enabled") != Some(&Value::Bool(false))
+        && let Some(active) = service.get("active").and_then(Value::as_str)
+        && saved.contains_key(active)
+    {
+        return active;
+    }
+    selected
+}
+
 fn inhibit_sleep(selected: &str, config: &Map<String, Value>, managing: bool) -> bool {
     managing
         && !selected.is_empty()
@@ -2395,6 +2409,27 @@ fn profile_matches(settings: &Map<String, Value>, profile: &Map<String, Value>) 
     !profile.is_empty() && mode_diff(settings, profile).is_ok_and(|diff| diff.is_empty())
 }
 
+fn needs_profile_check(
+    service: &Map<String, Value>,
+    saved: &Map<String, Value>,
+    selected: &str,
+    current: &Map<String, Value>,
+) -> bool {
+    let active = service
+        .get("active")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    !active.is_empty()
+        && saved
+            .get(active)
+            .and_then(Value::as_object)
+            .is_some_and(|p| active != selected || profile::needs_timeout(current, p))
+        && service
+            .get("issue")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+}
+
 fn selected_profile<'a>(
     saved: &'a Map<String, Value>,
     current: &Map<String, Value>,
@@ -2402,12 +2437,22 @@ fn selected_profile<'a>(
     cfg: &Map<String, Value>,
 ) -> &'a str {
     let active = service.get("active").and_then(Value::as_str).unwrap_or("");
+    let program = service.get("program_active") == Some(&Value::Bool(true));
     let confirmed = saved
         .get_key_value(active)
         .filter(|(_, profile)| {
-            profile
-                .as_object()
-                .is_some_and(|p| profile_matches(current, p))
+            profile.as_object().is_some_and(|p| {
+                // Only the program already applied by the service can retain its
+                // name while the keyboard timeout is unavailable. Writes and
+                // matching unrelated profiles still require a complete reading.
+                if program && profile::needs_timeout(current, p) {
+                    let mut readable = p.clone();
+                    readable.remove("dell_timeout");
+                    profile_matches(current, &readable)
+                } else {
+                    profile_matches(current, p)
+                }
+            })
         })
         .filter(|_| {
             service
@@ -2421,7 +2466,7 @@ fn selected_profile<'a>(
         .and_then(Value::as_str)
         .unwrap_or("");
     if let Some(name) = confirmed
-        && (name == remembered || service.get("program_active") == Some(&Value::Bool(true)))
+        && (name == remembered || program)
     {
         return name;
     }
@@ -2875,6 +2920,68 @@ mod profile_tests {
                 ""
             );
         }
+    }
+
+    #[test]
+    fn program_profile_is_verified_against_the_current_settings() {
+        let saved = object(json!({
+            "性能优先":{"lact_profile":"auto","gpu_dynamic_boost":false},
+            "游戏模式":{"lact_profile":"name:CorePilot 游戏","gpu_dynamic_boost":true}
+        }));
+        let cfg = object(json!({"selected_profile":"性能优先"}));
+        let mut service = object(json!({"active":"游戏模式","program_active":true,"issue":""}));
+        let mut current =
+            object(json!({"lact_profile":"name:CorePilot 游戏","gpu_dynamic_boost":false}));
+        assert_eq!(selected_profile(&saved, &current, &service, &cfg), "");
+        assert!(needs_profile_check(&service, &saved, "", &current));
+        current.insert("gpu_dynamic_boost".into(), json!(true));
+        assert_eq!(
+            selected_profile(&saved, &current, &service, &cfg),
+            "游戏模式"
+        );
+        assert!(!needs_profile_check(&service, &saved, "游戏模式", &current));
+        service.insert("issue".into(), json!("Unverified settings"));
+        assert!(!needs_profile_check(&service, &saved, "", &current));
+        service.insert("issue".into(), json!(""));
+        service.insert("active".into(), json!("已删除的方案"));
+        assert!(!needs_profile_check(&service, &saved, "", &current));
+    }
+
+    #[test]
+    fn program_keyboard_timeout_and_desktop_idle_policy_are_independent() {
+        let service = object(json!({"active":"游戏模式","program_active":true,"issue":""}));
+        let saved =
+            object(json!({"游戏模式":{"turbo":true,"dell_timeout":60},"办公":{"turbo":false}}));
+        let cfg = object(json!({"sleep_inhibit_profiles":["游戏模式"],"selected_profile":"办公"}));
+        for (data, title, refresh) in [
+            (json!({"turbo":true}), "游戏模式", true),
+            (json!({"turbo":true,"dell_timeout":60}), "游戏模式", false),
+            (json!({"turbo":true,"dell_timeout":300}), "", true),
+            (json!({"turbo":false}), "", true),
+        ] {
+            let current = object(data);
+            let selected = selected_profile(&saved, &current, &service, &cfg);
+            assert_eq!(selected, title);
+            assert_eq!(
+                needs_profile_check(&service, &saved, selected, &current),
+                refresh
+            );
+            let requested = idle_profile(&service, &saved, selected);
+            assert!(inhibit_sleep(requested, &cfg, true));
+            assert!(!inhibit_sleep(requested, &cfg, false));
+            assert!(!inhibit_sleep(requested, &Map::new(), true));
+        }
+        let returned = object(json!({"active":"办公","program_active":false}));
+        assert!(!inhibit_sleep(
+            idle_profile(&returned, &saved, "办公"),
+            &cfg,
+            true
+        ));
+        assert_eq!(idle_profile(&service, &Map::new(), ""), "");
+        let manual = object(json!({"active":"游戏模式","program_active":false}));
+        let missing = object(json!({"turbo":true}));
+        assert_eq!(selected_profile(&saved, &missing, &manual, &cfg), "");
+        assert!(mode_diff(&missing, saved["游戏模式"].as_object().unwrap()).is_err());
     }
 
     #[test]

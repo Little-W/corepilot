@@ -76,8 +76,11 @@ impl SystemPolicy {
         }
     }
     pub fn sync_profiles(&self, state: &Value) -> Option<Map<String, Value>> {
-        let current = &state["current_profile"];
-        let profile = if state["auto_switch"] == true {
+        let current = state.get("current_profile")?;
+        if !(current.is_null() || current.is_string()) {
+            return None;
+        }
+        let profile = if state["auto_switch"].as_bool()? {
             "auto".to_owned()
         } else if let Some(name) = current.as_str() {
             format!("name:{name}")
@@ -90,20 +93,25 @@ impl SystemPolicy {
             ("lact_profile".to_owned(), json!(profile)),
             ("lact_profiles".to_owned(), json!(names)),
         ]);
+        self.update_profiles(&patch).then_some(patch)
+    }
+    pub fn update_profiles(&self, patch: &Map<String, Value>) -> bool {
         if self.changes().contains_key("lact_profile") {
-            return None;
+            return false;
         }
         let mut settings = self.settings.borrow_mut();
-        if !settings.contains_key("lact_profile")
+        if !(settings.contains_key("lact_profile") || settings.contains_key("lact_error"))
             || patch.iter().all(|(k, v)| settings.get(k) == Some(v))
         {
-            return None;
+            return false;
         }
+        settings.remove("lact_error");
         settings.extend(patch.clone());
         self.loading.set(true);
         self.load_profiles(&settings);
+        self.group.set_visible(true);
         self.loading.set(false);
-        Some(patch)
+        true
     }
     fn load_profiles(&self, s: &Map<String, Value>) {
         let mut keys = vec!["auto".to_owned(), "default".to_owned()];
@@ -607,6 +615,43 @@ pub(super) fn build(p: &Rc<Panel>, state: &Value, selection: Option<&str>) -> gt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn recovering_profiles_preserves_pending_edits() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let policy = SystemPolicy::new(|| {});
+            let profiles = json!({
+                "current_profile":"Work","auto_switch":false,"profiles":{"Work":null}
+            });
+            assert!(policy.sync_profiles(&profiles).is_none());
+            policy.load(json!({"lact_error":"offline"}).as_object().unwrap());
+            assert!(!policy.group.get_visible());
+            let patch = policy.sync_profiles(&profiles).unwrap();
+            assert_eq!(patch["lact_profile"], "name:Work");
+            assert!(policy.group.get_visible());
+            assert!(policy.lact.get_sensitive());
+            assert!(!policy.settings.borrow().contains_key("lact_error"));
+            assert!(policy.changes().is_empty());
+
+            let settings = json!({
+                "lact_error":"offline", "gpu_temp_target":0, "gpu_dynamic_boost":false
+            });
+            policy.load(settings.as_object().unwrap());
+            policy.target.set_selected(1);
+            policy.boost.set_active(true);
+            let edits = policy.changes();
+            assert_eq!(edits.len(), 2);
+            assert!(policy.update_profiles(&patch));
+            assert_eq!(policy.changes(), edits);
+            policy.lact.set_selected(0);
+            assert_eq!(policy.changes()["lact_profile"], "auto");
+            let other = json!({"current_profile":null,"auto_switch":false,"profiles":{}});
+            assert!(policy.sync_profiles(&other).is_none());
+            assert_eq!(policy.changes()["lact_profile"], "auto");
+        });
+    }
+
     #[test]
     fn validate_rules() {
         assert!(valid_rule(
