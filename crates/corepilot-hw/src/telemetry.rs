@@ -825,6 +825,7 @@ pub struct Telemetry {
     energy: EnergyMap,
     last_time: f64,
     msr_files: HashMap<u32, File>,
+    msr_retry_at: Option<Instant>,
     pkg_units: HashMap<i64, f64>,
     pkg_ratio: HashMap<i64, u64>,
     topo_cache: Option<TopologyCache>,
@@ -886,6 +887,7 @@ impl Telemetry {
             energy: EnergyMap::new(),
             last_time: 0.0,
             msr_files: HashMap::new(),
+            msr_retry_at: None,
             pkg_units: HashMap::new(),
             pkg_ratio: HashMap::new(),
             topo_cache: None,
@@ -948,13 +950,29 @@ impl Telemetry {
         if !(self.intel || self.aperf) {
             return snap;
         }
+        if self.msr_files.is_empty()
+            && self.msr_retry_at.is_some_and(|t| Instant::now() < t)
+        {
+            return snap;
+        }
         self.msr_files.retain(|cpu, _| topology.contains_key(cpu));
         for (&cpu, &(pkg, core)) in topology {
             if !self.msr_files.contains_key(&cpu) {
-                let Ok(file) = File::open(format!("/dev/cpu/{cpu}/msr")) else {
-                    continue;
-                };
-                self.msr_files.insert(cpu, file);
+                match File::open(format!("/dev/cpu/{cpu}/msr")) {
+                    Ok(file) => {
+                        self.msr_retry_at = None;
+                        self.msr_files.insert(cpu, file);
+                    }
+                    Err(e) => {
+                        if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+                            && self.msr_files.is_empty()
+                        {
+                            self.msr_retry_at = Some(Instant::now() + DISCOVERY_TTL);
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
             let mut stale = false;
             let mut tr = ThreadRegs::default();
