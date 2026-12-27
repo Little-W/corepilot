@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [desktop, gpu, monitor, jammy]
+        component: [desktop, gpu, monitor, tables, jammy]
     env:
       CARGO_BUILD_JOBS: 3
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
@@ -83,9 +83,10 @@ jobs:
       - name: Create DEB, RPM, AppImage and tar.gz packages
         run: |
           .github/scripts/dependencies.sh package
-          for part in desktop gpu monitor jammy; do
+          for part in desktop gpu monitor tables jammy; do
             tar -xzf "build/ci/$part.tar.gz"
           done
+          sha256sum -c build/gtk/out/tables/system.sha256
           packaging/export.sh
           packaging/compat.sh
           cat build/packages/dist/SHA256SUMS
@@ -93,6 +94,7 @@ jobs:
         run: |
           apt-get -s install ./build/packages/dist/corepilot_*.deb
           dpkg-deb -x build/packages/dist/corepilot_*.deb "$RUNNER_TEMP/desktop"
+          cmp build/gtk/out/tables/libgtk-4.so.1 "$RUNNER_TEMP/desktop/opt/corepilot/monitor/tables/libgtk-4.so.1"
           .github/scripts/check-window.sh "$RUNNER_TEMP/desktop/opt/corepilot/corepilot"
           .github/scripts/check-window.sh "$PWD"/build/packages/dist/*.AppImage --appimage-extract-and-run
       - name: Install and run on Ubuntu 22.04 and 24.04

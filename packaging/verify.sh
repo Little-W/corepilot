@@ -15,6 +15,7 @@ name="CorePilot-$version-linux-x86_64"
 dpkg-deb -x "$deb" "$scratch/deb"
 rpm2cpio "$rpm" | (cd "$scratch/rpm" && cpio -idm --quiet --no-absolute-filenames)
 tar -xzf "$name.tar.gz" -C "$scratch/archive"
+tables="$scratch/archive/opt/corepilot/monitor/tables"
 for root in "$scratch"/{archive,rpm,deb}; do
     app="$root/opt/corepilot"
     [[ $(readlink "$root/usr/bin/corepilot") == /opt/corepilot/corepilot ]]
@@ -32,6 +33,17 @@ for root in "$scratch"/{archive,rpm,deb}; do
     for f in monitor/{libcorepilot_monitor.so,hw.db,missioncenter.gresource,gschemas.compiled,locale/zh/LC_MESSAGES/missioncenter.mo}; do
         test -s "$app/$f"
     done
+    runtime="$app/monitor/tables"
+    if [[ -d $tables || -d $runtime ]]; then
+        test -s "$runtime/COPYING.GTK"
+        grep -Eq '^[0-9a-f]{64}  /[^ ]+/libgtk-4\.so\.1$' "$runtime/system.sha256"
+        grep -aFq corepilot-table "$runtime/libgtk-4.so.1"
+        if [[ $root == "$scratch/deb" ]]; then
+            cmp "$tables/libgtk-4.so.1" "$runtime/libgtk-4.so.1"
+            cmp "$tables/system.sha256" "$runtime/system.sha256"
+        fi
+        [[ $(COREPILOT_SYSTEM_GTK=1 "$app/corepilot" --version) == "$version" ]]
+    fi
     for service in corepilot corepilot-gpu; do
         unit="$root/usr/lib/systemd/system/$service.service"
         grep -Fxq 'EnvironmentFile=/etc/corepilot/owner' "$unit"
@@ -49,4 +61,9 @@ image="$PWD/$name.AppImage"
     test -s squashfs-root/opt/corepilot/monitor/libcorepilot_monitor.so
     test ! -e squashfs-root/opt/corepilot/corepilot-service
     test ! -e squashfs-root/opt/corepilot/corepilot-gpu
+    test ! -e squashfs-root/opt/corepilot/monitor/tables
+    if [[ -d $tables ]]; then
+        grep -aFq corepilot-table squashfs-root/usr/lib/corepilot/libgtk-4.so.1
+        cmp "$tables/COPYING.GTK" squashfs-root/usr/share/licenses/gtk/COPYING
+    fi
 )

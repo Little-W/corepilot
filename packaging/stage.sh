@@ -19,6 +19,11 @@ install -m755 build/plasma/corepilot-plasma "$app/plasma/"
 install -m644 plasma/{Main,PowerPanel}.qml "$app/plasma/"
 install -m755 "$monitor"/{libcorepilot_monitor.so,missioncenter-magpie} "$app/monitor/"
 install -m644 "$monitor"/{COPYING.MissionCenter,LICENSE.*,gschemas.compiled,hw.db,missioncenter.gresource} "$app/monitor/"
+if [[ -d "$monitor/tables" ]]; then
+    sha256sum -c "$monitor/tables/system.sha256"
+    install -Dm755 "$monitor/tables/libgtk-4.so.1" -t "$app/monitor/tables"
+    install -m644 "$monitor/tables"/{system.sha256,COPYING.GTK} "$app/monitor/tables/"
+fi
 for mo in "$monitor"/locale/*/LC_MESSAGES/missioncenter.mo; do
     install -Dm644 "$mo" "$app/monitor/${mo#"$monitor/"}"
 done

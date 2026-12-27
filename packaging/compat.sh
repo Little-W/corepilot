@@ -52,7 +52,7 @@ tar --sort=name --numeric-owner --owner=0 --group=0 -czf "$scratch/dist/$name-co
     rpm2cpio "$rpm" | (cd "$scratch/rpm" && cpio -idm --quiet --no-absolute-filenames)
     dpkg-deb -x "$deb" "$scratch/deb"
     for tree in "$scratch/rpm" "$scratch/deb"; do
-        for file in corepilot corepilot-service corepilot-gpu lib/libdisplay-info.so.3 desktop/AppRun; do
+        for file in corepilot corepilot-service corepilot-gpu lib/libdisplay-info.so.3 desktop/AppRun desktop/usr/lib/corepilot/libgtk-4.so.1; do
             cmp "$tree/opt/corepilot/$file" "$app/$file"
         done
         [[ $("$tree/opt/corepilot/corepilot" --version) == "$version" ]]

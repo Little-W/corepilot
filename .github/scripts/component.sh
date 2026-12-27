@@ -27,6 +27,10 @@ case "${1:-}" in
         monitor/build.sh
         files=(build/gtk/out)
         ;;
-    *) echo 'Expected desktop, gpu or monitor' >&2; exit 2 ;;
+    tables)
+        monitor/build-tables.sh
+        files=(build/gtk/out/tables)
+        ;;
+    *) echo 'Expected desktop, gpu, monitor or tables' >&2; exit 2 ;;
 esac
 tar -czf "build/ci/$1.tar.gz" "${files[@]}"

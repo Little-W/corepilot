@@ -22,6 +22,20 @@ case "${1:-}" in
     gpu)
         packages+=(clang libclang-dev cmake libdrm-dev libdisplay-info-dev libvulkan-dev)
         ;;
+    tables)
+        sudo tee /etc/apt/sources.list.d/gtk-source.sources <<'EOF'
+Types: deb-src
+URIs: https://archive.ubuntu.com/ubuntu
+Suites: resolute resolute-updates resolute-security
+Components: main
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+        packages+=(libgtk-4-dev libvulkan-dev libdrm-dev libxcursor-dev libxinerama-dev
+            libxdamage-dev libjpeg-dev libtiff-dev libpng-dev libxrandr-dev libxi-dev
+            libxfixes-dev libepoxy-dev libxkbcommon-dev libwayland-dev wayland-protocols
+            libharfbuzz-dev libfribidi-dev libglib2.0-dev meson ninja-build glslc
+            gettext patchelf patch dpkg-dev sassc)
+        ;;
     package)
         packages+=(libgtk-4-dev libadwaita-1-dev libgbm1 libdisplay-info3
             liblayershellqtinterface6 libkf6windowsystem6 libqt6quick6 libqt6widgets6
@@ -29,7 +43,7 @@ case "${1:-}" in
             libglib2.0-bin adwaita-icon-theme librsvg2-common dbus-daemon xvfb xauth xdotool gsettings-desktop-schemas libgdk-pixbuf2.0-bin
             libgdk-pixbuf-2.0-dev shared-mime-info)
         ;;
-    *) echo 'Expected desktop, monitor, gpu or package' >&2; exit 2 ;;
+    *) echo 'Expected desktop, monitor, gpu, tables or package' >&2; exit 2 ;;
 esac
 sudo apt-get -o Acquire::Retries=3 update
 sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"

@@ -22,7 +22,7 @@ copy_dependencies() {
     if ! readelf -d -- "$binary" | grep -F '(NEEDED)' >/dev/null; then
         return
     fi
-    if ! listing=$(env -u LD_PRELOAD -u LD_AUDIT "$loader" --glibc-hwcaps-mask '' --list "$binary" 2>&1); then
+    if ! listing=$(env -u LD_PRELOAD -u LD_AUDIT "$loader" --glibc-hwcaps-mask '' "${gtk_search[@]}" --list "$binary" 2>&1); then
         die "Cannot resolve dependencies of $binary"$'\n'"$listing"
     fi
     while IFS=$'\t' read -r name path; do
@@ -118,6 +118,13 @@ bundle_private_glibc() {
 
 bundle_gtk_runtime() {
     local binary file theme loader_dir query optional pixbuf
+    local -a gtk_search=()
+    local tables="$client/monitor/tables"
+    if [[ -d $tables ]]; then
+        sha256sum -c "$tables/system.sha256"
+        gtk_search=(--library-path "$tables")
+        install -Dm644 "$tables/COPYING.GTK" "$share/licenses/gtk/COPYING"
+    fi
     local -a binaries=(
         "$payload/corepilot" "$payload/cpuid_tool"
         "$payload/monitor/libcorepilot_monitor.so" "$payload/monitor/missioncenter-magpie"
@@ -168,6 +175,9 @@ bundle_gtk_runtime() {
         fi
     fi
 
+    if [[ -d $tables ]]; then
+        cmp "$tables/libgtk-4.so.1" "$libdir/libgtk-4.so.1"
+    fi
     for binary in "$libdir"/*.so* "${binaries[@]}"; do
         relative_runpath "$binary"
     done

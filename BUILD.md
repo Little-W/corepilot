@@ -110,9 +110,11 @@ xvfb-run -a -s "-screen 0 1024x768x24" env QT_QPA_PLATFORM=xcb "$(pkg-config --v
 
 ### 高刷新率显示器
 
-使用 GTK 4.24.2 时，可在安装前运行 `./monitor/build-tables.sh`。脚本下载并核对 [GTK 4.24.2 源代码](https://download.gnome.org/sources/gtk/4.24/)，应用[列表补丁](monitor/gtk-tables.patch)，为服务和进程列表按窗口高度保留附近的行。构建需要 Meson、Ninja、patch、patchelf、glslc 和 GTK 的编译依赖，包括 Xcursor 与 Xinerama 的开发包。完成后运行 `./install.sh --client-only`。
+在安装或打包前运行 `./monitor/build-tables.sh`，可为 CorePilot 单独编译带有[滚动优化](monitor/gtk-tables.patch)的 GTK。构建需要 Meson、Ninja、patch、patchelf、glslc 和 GTK 的编译依赖，包括 Xcursor 与 Xinerama 的开发包。Ubuntu 26.04 使用 GTK 4.22 系列，请启用与已安装版本对应的 `deb-src` 软件源并更新 APT 索引。脚本通过 APT 获取包含发行版补丁的源码。在 GTK 4.24.2 环境下，脚本下载并校验 [GNOME 提供的源码](https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz)。
 
-这个版本只供 CorePilot 客户端使用。鼠标在列表项之间移动时，共同的上级控件会保持悬停状态，减少整页的样式计算。系统 GTK 更新后，客户端会使用系统库。设置 `COREPILOT_SYSTEM_GTK=1` 也可以选用系统库。
+滚动时，指针从一个控件移入另一个控件，两者共同的上级控件会保持悬停状态。进程和服务列表按窗口高度保留可见行和附近的行，减少样式计算和布局更新。
+
+完成后运行 `./install.sh --client-only` 或 `./packaging/export.sh`。原生包仅在系统 GTK 的路径与 SHA-256 校验值匹配时使用优化库。系统库更新后会自动使用新系统库，也可以设置 `COREPILOT_SYSTEM_GTK=1` 主动选择系统库。为不同发行版制作原生 RPM 时，可将 `COREPILOT_RPM_TABLES` 指向在目标系统上构建的 `build/gtk/out/tables` 目录。AppImage 和兼容包直接使用随包提供的 GTK。
 
 在 Wayland 桌面，主窗口和 KDE 快捷面板会优先连接 Wayland。主窗口遵循用户指定的 `GDK_BACKEND`。在单独使用 X11 的桌面，两者均可通过 X11 打开。
 

@@ -59,6 +59,12 @@ do
     install -d -m 0755 "$payload/$dir"
 done
 cp -a --no-preserve=ownership,xattr,context -- "$stage/opt/corepilot/." "$payload/opt/corepilot/"
+if [ "$format$variant" = rpm ] && [ -n "${COREPILOT_RPM_TABLES:-}" ]; then
+    tables="$payload/opt/corepilot/monitor/tables"
+    install -d -m 0755 "$tables"
+    install -m 0755 "$COREPILOT_RPM_TABLES/libgtk-4.so.1" "$tables/"
+    install -m 0644 "$COREPILOT_RPM_TABLES/system.sha256" "$COREPILOT_RPM_TABLES/COPYING.GTK" "$tables/"
+fi
 case "$variant" in
     -compat)
         client=desktop/opt/corepilot
