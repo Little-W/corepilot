@@ -5,9 +5,10 @@ use corepilot_protocol::round_digits;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CORE_MODELS: &[u32] = &[
     0x4E, 0x5E, 0x8E, 0x9E, 0xA5, 0xA6, 0x7D, 0x7E, 0x8C, 0x8D, 0xA7, 0x97, 0x9A, 0xB7, 0xBA, 0xBF,
@@ -20,24 +21,54 @@ const PKG_STATES: &[(&str, u64)] = &[
 ];
 const LIMIT_MSRS: &[(&str, u64)] = &[("CORE", 0x64F), ("GPU", 0x6B0), ("RING", 0x6B1)];
 const DOMAINS: &[&str] = &["package", "core", "uncore", "dram", "psys"];
+const DISCOVERY_TTL: Duration = Duration::from_secs(30);
+const SUPPLY_TTL: Duration = Duration::from_secs(10);
+
+fn read_small<'a>(path: &Path, buf: &'a mut [u8]) -> Option<&'a str> {
+    let mut file = File::open(path).ok()?;
+    let n = loop {
+        match file.read(buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    if n == buf.len() {
+        return None;
+    }
+    std::str::from_utf8(&buf[..n]).ok().map(str::trim)
+}
 
 fn read_str(path: &Path) -> String {
+    let mut buf = [0u8; 256];
+    if let Some(s) = read_small(path, &mut buf) {
+        return s.to_string();
+    }
     fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 fn read_i64(path: &Path) -> Option<i64> {
-    read_str(path).parse().ok()
+    let mut buf = [0u8; 64];
+    read_small(path, &mut buf)?.parse().ok()
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
-    read_str(path).parse().ok()
+    let mut buf = [0u8; 64];
+    read_small(path, &mut buf)?.parse().ok()
 }
 
-fn read_msr(file: &File, addr: u64) -> Option<u64> {
+fn read_msr(file: &File, addr: u64) -> (Option<u64>, bool) {
     let mut buf = [0u8; 8];
     match file.read_at(&mut buf, addr) {
-        Ok(8) => Some(u64::from_le_bytes(buf)),
-        _ => None,
+        Ok(8) => (Some(u64::from_le_bytes(buf)), false),
+        Err(e) => {
+            let stale = matches!(
+                e.raw_os_error(),
+                Some(libc::ENXIO | libc::ENODEV | libc::EBADF | libc::ESTALE)
+            );
+            (None, stale)
+        }
+        Ok(_) => (None, false),
     }
 }
 
@@ -115,10 +146,9 @@ fn decode_limits(thermal: u64, reasons: u64) -> Vec<Value> {
     out
 }
 
-fn read_ticks() -> BTreeMap<u32, (u64, u64)> {
-    let mut result = BTreeMap::new();
-    let content = read_str(Path::new("/proc/stat"));
-    for line in content.lines() {
+fn parse_ticks_into(buf: &str, result: &mut BTreeMap<u32, (u64, u64)>) {
+    result.clear();
+    for line in buf.lines() {
         let mut iter = line.split_whitespace();
         let Some(head) = iter.next() else { continue };
         let Some(rest) = head.strip_prefix("cpu") else { continue };
@@ -126,28 +156,126 @@ fn read_ticks() -> BTreeMap<u32, (u64, u64)> {
             continue;
         }
         let Ok(cpu) = rest.parse::<u32>() else { continue };
-        let nums: Vec<u64> = iter.take(8).filter_map(|s| s.parse().ok()).collect();
-        if nums.len() < 4 {
+        let mut total = 0u64;
+        let mut idle = 0u64;
+        let mut count = 0usize;
+        for tok in iter.take(8) {
+            if let Ok(v) = tok.parse::<u64>() {
+                total = total.saturating_add(v);
+                if count == 3 || count == 4 {
+                    idle = idle.saturating_add(v);
+                }
+                count += 1;
+            }
+        }
+        if count < 4 {
             continue;
         }
-        let total: u64 = nums.iter().sum();
-        let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
         result.insert(cpu, (total, total.saturating_sub(idle)));
     }
-    result
 }
 
-fn read_topology(cpus: &BTreeMap<u32, (u64, u64)>) -> BTreeMap<(Option<i64>, i64), Vec<u32>> {
-    let mut groups: BTreeMap<(Option<i64>, i64), Vec<u32>> = BTreeMap::new();
-    for &cpu in cpus.keys() {
-        let root = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/topology"));
-        let pkg = read_i64(&root.join("physical_package_id"));
-        let Some(core) = read_i64(&root.join("core_id")).filter(|&c| c >= 0) else {
-            continue;
-        };
-        groups.entry((pkg, core)).or_default().push(cpu);
+fn read_ticks_into(buf: &mut String, result: &mut BTreeMap<u32, (u64, u64)>) {
+    buf.clear();
+    result.clear();
+    let Ok(mut file) = File::open("/proc/stat") else {
+        return;
+    };
+    if file.read_to_string(buf).is_err() {
+        return;
     }
-    groups
+    parse_ticks_into(buf, result);
+}
+
+struct ThrottlePaths {
+    count: PathBuf,
+    total_time_ms: PathBuf,
+    max_time_ms: PathBuf,
+}
+
+impl ThrottlePaths {
+    fn new(cpu: u32, scope: &str) -> Self {
+        let root = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/thermal_throttle"));
+        Self {
+            count: root.join(format!("{scope}_throttle_count")),
+            total_time_ms: root.join(format!("{scope}_throttle_total_time_ms")),
+            max_time_ms: root.join(format!("{scope}_throttle_max_time_ms")),
+        }
+    }
+
+    fn read(&self) -> Value {
+        json!({
+            "count": read_i64(&self.count),
+            "total_time_ms": read_i64(&self.total_time_ms),
+            "max_time_ms": read_i64(&self.max_time_ms),
+        })
+    }
+}
+
+struct TopologyCache {
+    cpus: Vec<u32>,
+    topology: BTreeMap<u32, (Option<i64>, Option<i64>)>,
+    core_groups: Vec<((Option<i64>, i64), Vec<u32>, ThrottlePaths)>,
+    pkg_ids: BTreeSet<i64>,
+    pkg_throttle: BTreeMap<i64, ThrottlePaths>,
+    base_freq_khz: HashMap<u32, Option<u64>>,
+}
+
+impl TopologyCache {
+    fn build(ticks: &BTreeMap<u32, (u64, u64)>) -> Self {
+        let mut groups: BTreeMap<(Option<i64>, i64), Vec<u32>> = BTreeMap::new();
+        let mut base_freq_khz = HashMap::with_capacity(ticks.len());
+        let cpus: Vec<u32> = ticks.keys().copied().collect();
+        for &cpu in &cpus {
+            let cpu_dir = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}"));
+            let root = cpu_dir.join("topology");
+            let pkg = read_i64(&root.join("physical_package_id"));
+            if let Some(core) = read_i64(&root.join("core_id")).filter(|&c| c >= 0) {
+                groups.entry((pkg, core)).or_default().push(cpu);
+            }
+            base_freq_khz.insert(cpu, read_u64(&cpu_dir.join("cpufreq/base_frequency")));
+        }
+        let mut topology: BTreeMap<u32, (Option<i64>, Option<i64>)> = BTreeMap::new();
+        let mut pkg_ids = BTreeSet::new();
+        for (&(pkg, core), siblings) in &groups {
+            if let Some(p) = pkg {
+                pkg_ids.insert(p);
+            }
+            for &cpu in siblings {
+                topology.insert(cpu, (pkg, Some(core)));
+            }
+        }
+        for &cpu in &cpus {
+            topology.entry(cpu).or_insert((None, None));
+        }
+        let mut pkg_throttle = BTreeMap::new();
+        for &p in &pkg_ids {
+            if let Some((&c, _)) = topology.iter().find(|&(_, &(pp, _))| pp == Some(p)) {
+                pkg_throttle.insert(p, ThrottlePaths::new(c, "package"));
+            }
+        }
+        let mut core_groups: Vec<((Option<i64>, i64), Vec<u32>, ThrottlePaths)> = groups
+            .into_iter()
+            .map(|(key, sibs)| {
+                let tp = ThrottlePaths::new(sibs[0], "core");
+                (key, sibs, tp)
+            })
+            .collect();
+        core_groups.sort_by_key(|(_, sibs, _)| sibs.iter().copied().min().unwrap_or(u32::MAX));
+        Self {
+            cpus,
+            topology,
+            core_groups,
+            pkg_ids,
+            pkg_throttle,
+            base_freq_khz,
+        }
+    }
+
+    fn matches(&self, ticks: &BTreeMap<u32, (u64, u64)>) -> bool {
+        self.cpus.len() == ticks.len()
+            && self.cpus.iter().zip(ticks.keys()).all(|(a, b)| a == b)
+    }
 }
 
 fn is_word_cpu(s: &str) -> bool {
@@ -158,32 +286,61 @@ fn is_word_cpu(s: &str) -> bool {
     })
 }
 
-fn read_sensors() -> (
-    BTreeMap<i64, Option<f64>>,
-    BTreeMap<(i64, i64), Option<f64>>,
-    BTreeMap<i64, f64>,
-    Option<i64>,
-    Vec<Option<f64>>,
-) {
-    let mut packages = BTreeMap::new();
-    let mut cores = BTreeMap::new();
-    let mut targets = BTreeMap::new();
-    let mut extra_temps = Vec::new();
-    let mut fan = None;
+struct SensorCache {
+    scanned_at: Instant,
+    fan_input: Option<PathBuf>,
+    coretemp_pkgs: BTreeMap<i64, (PathBuf, Option<f64>)>,
+    coretemp_cores: BTreeMap<(i64, i64), PathBuf>,
+    extra_tdie: Vec<PathBuf>,
+}
 
-    let hwmon_root = Path::new("/sys/class/hwmon");
-    let mut hwmons: Vec<PathBuf> = fs::read_dir(hwmon_root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("hwmon")))
-        .collect();
-    hwmons.sort();
+impl SensorCache {
+    fn scan() -> Self {
+        let mut fan_input = None;
+        let mut coretemp_pkgs = BTreeMap::new();
+        let mut coretemp_cores = BTreeMap::new();
+        let mut extra_tdie = Vec::new();
 
-    for hw in hwmons {
-        if fan.is_none() {
-            let mut fan_labels: Vec<PathBuf> = fs::read_dir(&hw)
+        let hwmon_root = Path::new("/sys/class/hwmon");
+        let mut hwmons: Vec<PathBuf> = fs::read_dir(hwmon_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("hwmon")))
+            .collect();
+        hwmons.sort();
+
+        for hw in hwmons {
+            if fan_input.is_none() {
+                let mut fan_labels: Vec<PathBuf> = fs::read_dir(&hw)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("fan") && n.ends_with("_label"))
+                    })
+                    .collect();
+                fan_labels.sort();
+                for label in fan_labels {
+                    if is_word_cpu(&read_str(&label)) {
+                        let fname = label.file_name().unwrap().to_string_lossy().replace("label", "input");
+                        let candidate = hw.join(fname);
+                        if read_i64(&candidate).is_some_and(|rpm| rpm >= 0) {
+                            fan_input = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+            let driver = read_str(&hw.join("name"));
+            if !matches!(driver.as_str(), "coretemp" | "k10temp" | "zenpower") {
+                continue;
+            }
+            let mut tlabels: Vec<PathBuf> = fs::read_dir(&hw)
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -191,122 +348,135 @@ fn read_sensors() -> (
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("fan") && n.ends_with("_label"))
+                        .is_some_and(|n| n.starts_with("temp") && n.ends_with("_label"))
                 })
                 .collect();
-            fan_labels.sort();
-            for label in fan_labels {
-                if is_word_cpu(&read_str(&label)) {
-                    let fname = label.file_name().unwrap().to_string_lossy().replace("label", "input");
-                    if let Some(rpm) = read_i64(&hw.join(fname))
-                        && rpm >= 0
-                    {
-                        fan = Some(rpm);
+            tlabels.sort();
+            if driver != "coretemp" {
+                for label in tlabels {
+                    if read_str(&label) == "Tdie" {
+                        let fname = label.file_name().unwrap().to_string_lossy();
+                        extra_tdie.push(hw.join(fname.replace("label", "input")));
                         break;
                     }
                 }
+                continue;
+            }
+            let mut pkg_entry: Option<(i64, PathBuf, Option<f64>)> = None;
+            let mut local_cores = Vec::new();
+            for label in tlabels {
+                let name = read_str(&label);
+                let fname = label.file_name().unwrap().to_string_lossy();
+                let input_p = hw.join(fname.replace("label", "input"));
+                if let Some(idx_s) = name.strip_prefix("Package id ")
+                    && let Ok(idx) = idx_s.parse::<i64>()
+                {
+                    let crit_p = hw.join(fname.replace("label", "crit"));
+                    let crit = read_i64(&crit_p).filter(|&c| c > 0).map(|c| c as f64 / 1000.0);
+                    if pkg_entry.is_none() {
+                        pkg_entry = Some((idx, input_p, crit));
+                    }
+                } else if let Some(rest) = name.strip_prefix("Core ")
+                    && let Ok(cid) = rest.parse::<i64>()
+                {
+                    local_cores.push((cid, input_p));
+                }
+            }
+            if let Some((index, input_p, crit)) = pkg_entry {
+                coretemp_pkgs.insert(index, (input_p, crit));
+                for (cid, cpath) in local_cores {
+                    coretemp_cores.insert((index, cid), cpath);
+                }
             }
         }
-        let driver = read_str(&hw.join("name"));
-        if !matches!(driver.as_str(), "coretemp" | "k10temp" | "zenpower") {
-            continue;
+        Self {
+            scanned_at: Instant::now(),
+            fan_input,
+            coretemp_pkgs,
+            coretemp_cores,
+            extra_tdie,
         }
-        let mut readings: BTreeMap<String, Option<f64>> = BTreeMap::new();
-        let mut tlabels: Vec<PathBuf> = fs::read_dir(&hw)
+    }
+
+    fn is_expired(&self) -> bool {
+        self.scanned_at.elapsed() >= DISCOVERY_TTL
+    }
+}
+
+struct SupplyCache {
+    scanned_at: Instant,
+    batteries: Vec<(PathBuf, PathBuf)>,
+    ac_online: Vec<PathBuf>,
+}
+
+impl SupplyCache {
+    fn scan() -> Self {
+        let mut batteries = Vec::new();
+        let mut ac_online = Vec::new();
+        let root = Path::new("/sys/class/power_supply");
+        let mut entries: Vec<PathBuf> = fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("temp") && n.ends_with("_label"))
-            })
             .collect();
-        tlabels.sort();
-        for label in tlabels {
-            let name = read_str(&label);
-            let fname = label.file_name().unwrap().to_string_lossy();
-            let input_p = hw.join(fname.replace("label", "input"));
-            let val = read_i64(&input_p).map(|v| v as f64 / 1000.0);
-            if driver == "coretemp"
-                && let Some(idx_s) = name.strip_prefix("Package id ")
-                && let Ok(idx) = idx_s.parse::<i64>()
-            {
-                let crit_p = hw.join(fname.replace("label", "crit"));
-                if let Some(crit) = read_i64(&crit_p)
-                    && crit > 0
-                {
-                    targets.insert(idx, crit as f64 / 1000.0);
-                }
+        entries.sort();
+        for src in entries {
+            if read_str(&src.join("scope")) == "Device" {
+                continue;
             }
-            if !name.is_empty() {
-                readings.insert(name, val);
+            let kind = read_str(&src.join("type"));
+            if kind == "Battery" {
+                batteries.push((src.join("present"), src.join("capacity")));
+            } else if kind == "Mains" || kind.starts_with("USB") {
+                ac_online.push(src.join("online"));
             }
         }
-        if driver != "coretemp" {
-            extra_temps.push(readings.get("Tdie").copied().flatten());
-            continue;
-        }
-        let pkg_entry = readings.iter().find_map(|(name, &val)| {
-            let idx = name.strip_prefix("Package id ")?.parse::<i64>().ok()?;
-            Some((idx, val))
-        });
-        if let Some((index, val)) = pkg_entry {
-            packages.insert(index, val);
-            for (name, &cval) in &readings {
-                if let Some(rest) = name.strip_prefix("Core ")
-                    && let Ok(cid) = rest.parse::<i64>()
-                {
-                    cores.insert((index, cid), cval);
-                }
-            }
+        Self {
+            scanned_at: Instant::now(),
+            batteries,
+            ac_online,
         }
     }
-    (packages, cores, targets, fan, extra_temps)
-}
 
-fn read_supply() -> (Option<bool>, Option<f64>) {
-    let mut online = Vec::new();
-    let mut batteries = Vec::new();
-    let root = Path::new("/sys/class/power_supply");
-    let mut entries: Vec<PathBuf> = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for src in entries {
-        if read_str(&src.join("scope")) == "Device" {
-            continue;
+    fn read(&self) -> ((Option<bool>, Option<f64>), bool) {
+        let mut stale = self.scanned_at.elapsed() >= SUPPLY_TTL;
+        let mut online = Vec::with_capacity(self.ac_online.len());
+        for path in &self.ac_online {
+            match read_i64(path) {
+                Some(v @ (0 | 1)) => online.push(v == 1),
+                Some(_) => {}
+                None => stale = true,
+            }
         }
-        let kind = read_str(&src.join("type"));
-        if kind == "Battery" && read_i64(&src.join("present")) != Some(0) {
-            if let Some(cap) = read_i64(&src.join("capacity"))
+        let mut batteries = Vec::with_capacity(self.batteries.len());
+        for (present, capacity) in &self.batteries {
+            let present_val = read_i64(present);
+            if present_val == Some(0) {
+                continue;
+            }
+            if present_val.is_none() && !capacity.exists() {
+                stale = true;
+                continue;
+            }
+            if let Some(cap) = read_i64(capacity)
                 && (0..=100).contains(&cap)
             {
                 batteries.push(cap as f64);
             }
-        } else if kind == "Mains" || kind.starts_with("USB") {
-            if let Some(v) = read_i64(&src.join("online"))
-                && matches!(v, 0 | 1)
-            {
-                online.push(v == 1);
-            }
         }
+        let ac = if online.is_empty() {
+            None
+        } else {
+            Some(online.into_iter().any(|b| b))
+        };
+        let bat = if batteries.is_empty() {
+            None
+        } else {
+            Some(round_digits(batteries.iter().sum::<f64>() / batteries.len() as f64, 1))
+        };
+        ((ac, bat), stale)
     }
-    let ac = if online.is_empty() {
-        None
-    } else {
-        Some(online.into_iter().any(|b| b))
-    };
-    let bat = if batteries.is_empty() {
-        None
-    } else {
-        Some(round_digits(batteries.iter().sum::<f64>() / batteries.len() as f64, 1))
-    };
-    (ac, bat)
 }
 
 #[derive(Clone)]
@@ -319,96 +489,159 @@ struct EnergySample {
 
 type EnergyMap = BTreeMap<(Option<i64>, &'static str), EnergySample>;
 
-fn read_powercap() -> (EnergyMap, Vec<Value>) {
-    let mut energy = EnergyMap::new();
-    let mut constraints = Vec::new();
-    let mut parents: HashMap<String, i64> = HashMap::new();
-    let root = Path::new("/sys/class/powercap");
-    let mut zones: Vec<PathBuf> = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(':')))
-        .collect();
-    zones.sort_by(|a, b| {
-        let na = a.file_name().unwrap().to_string_lossy();
-        let nb = b.file_name().unwrap().to_string_lossy();
-        (na.contains("mmio"), na.matches(':').count(), na.to_string())
-            .cmp(&(nb.contains("mmio"), nb.matches(':').count(), nb.to_string()))
-    });
+struct ConstraintPath {
+    zone: String,
+    package: Option<i64>,
+    domain: &'static str,
+    name: String,
+    watts_path: PathBuf,
+    window_path: PathBuf,
+}
 
-    for zone in zones {
-        let zname = zone.file_name().unwrap().to_string_lossy().into_owned();
-        let name = read_str(&zone.join("name"));
-        let key: (Option<i64>, &'static str) = if let Some(rest) = name.strip_prefix("package-")
-            && let Ok(pkg) = rest.parse::<i64>()
-        {
-            parents.insert(zname.clone(), pkg);
-            (Some(pkg), "package")
-        } else if matches!(name.as_str(), "core" | "uncore" | "dram") {
-            let parent = zname.rsplit_once(':').map(|(p, _)| p).unwrap_or("");
-            let Some(&pkg) = parents.get(parent) else { continue };
-            let dom = match name.as_str() {
-                "core" => "core",
-                "uncore" => "uncore",
-                _ => "dram",
-            };
-            (Some(pkg), dom)
-        } else if name == "psys" {
-            (None, "psys")
-        } else {
-            continue;
-        };
+struct PowercapZone {
+    key: (Option<i64>, &'static str),
+    source: String,
+    energy_path: PathBuf,
+    span: Option<u64>,
+}
 
-        let mut cnames: Vec<PathBuf> = fs::read_dir(&zone)
+struct PowercapCache {
+    scanned_at: Instant,
+    zones: Vec<PowercapZone>,
+    constraints: Vec<ConstraintPath>,
+}
+
+impl PowercapCache {
+    fn scan() -> Self {
+        let mut seen_energy = BTreeSet::new();
+        let mut zones_out = Vec::new();
+        let mut constraints = Vec::new();
+        let mut parents: HashMap<String, i64> = HashMap::new();
+        let root = Path::new("/sys/class/powercap");
+        let mut zones: Vec<PathBuf> = fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("constraint_") && n.ends_with("_name"))
-            })
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(':')))
             .collect();
-        cnames.sort();
-        for cpath in cnames {
-            let prefix = cpath
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .strip_suffix("name")
-                .unwrap()
-                .to_string();
-            let uw = read_i64(&zone.join(format!("{prefix}power_limit_uw")));
-            let us = read_i64(&zone.join(format!("{prefix}time_window_us")));
+        zones.sort_by(|a, b| {
+            let na = a.file_name().unwrap().to_string_lossy();
+            let nb = b.file_name().unwrap().to_string_lossy();
+            (na.contains("mmio"), na.matches(':').count(), na.to_string())
+                .cmp(&(nb.contains("mmio"), nb.matches(':').count(), nb.to_string()))
+        });
+
+        for zone in zones {
+            let zname = zone.file_name().unwrap().to_string_lossy().into_owned();
+            let name = read_str(&zone.join("name"));
+            let key: (Option<i64>, &'static str) = if let Some(rest) = name.strip_prefix("package-")
+                && let Ok(pkg) = rest.parse::<i64>()
+            {
+                parents.insert(zname.clone(), pkg);
+                (Some(pkg), "package")
+            } else if matches!(name.as_str(), "core" | "uncore" | "dram") {
+                let parent = zname.rsplit_once(':').map(|(p, _)| p).unwrap_or("");
+                let Some(&pkg) = parents.get(parent) else { continue };
+                let dom = match name.as_str() {
+                    "core" => "core",
+                    "uncore" => "uncore",
+                    _ => "dram",
+                };
+                (Some(pkg), dom)
+            } else if name == "psys" {
+                (None, "psys")
+            } else {
+                continue;
+            };
+
+            let mut cnames: Vec<PathBuf> = fs::read_dir(&zone)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("constraint_") && n.ends_with("_name"))
+                })
+                .collect();
+            cnames.sort();
+            for cpath in cnames {
+                let prefix = cpath
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .strip_suffix("name")
+                    .unwrap()
+                    .to_string();
+                constraints.push(ConstraintPath {
+                    zone: zname.clone(),
+                    package: key.0,
+                    domain: key.1,
+                    name: read_str(&cpath),
+                    watts_path: zone.join(format!("{prefix}power_limit_uw")),
+                    window_path: zone.join(format!("{prefix}time_window_us")),
+                });
+            }
+            if !seen_energy.contains(&key) {
+                let energy_path = zone.join("energy_uj");
+                if read_u64(&energy_path).is_some() {
+                    let span = read_u64(&zone.join("max_energy_range_uj"));
+                    seen_energy.insert(key);
+                    zones_out.push(PowercapZone {
+                        key,
+                        source: zone.to_string_lossy().into_owned(),
+                        energy_path,
+                        span,
+                    });
+                }
+            }
+        }
+        Self {
+            scanned_at: Instant::now(),
+            zones: zones_out,
+            constraints,
+        }
+    }
+
+    fn read(&self) -> (EnergyMap, Vec<Value>, bool) {
+        let mut stale = self.scanned_at.elapsed() >= DISCOVERY_TTL;
+        let mut energy = EnergyMap::new();
+        let mut constraints = Vec::with_capacity(self.constraints.len());
+        for c in &self.constraints {
+            let uw = read_i64(&c.watts_path);
+            let us = read_i64(&c.window_path);
             constraints.push(json!({
-                "zone": zname,
-                "package": key.0,
-                "domain": key.1,
-                "name": read_str(&cpath),
+                "zone": c.zone,
+                "package": c.package,
+                "domain": c.domain,
+                "name": c.name,
                 "watts": uw.map(|v| v as f64 / 1e6),
                 "seconds": us.map(|v| v as f64 / 1e6),
             }));
         }
-        if energy.contains_key(&key) {
-            continue;
+        for z in &self.zones {
+            if energy.contains_key(&z.key) {
+                continue;
+            }
+            match read_u64(&z.energy_path) {
+                Some(val) => {
+                    energy.insert(
+                        z.key,
+                        EnergySample {
+                            source: z.source.clone(),
+                            value: val,
+                            span: z.span,
+                            unit: 1e-6,
+                        },
+                    );
+                }
+                None => stale = true,
+            }
         }
-        if let Some(val) = read_u64(&zone.join("energy_uj")) {
-            let span = read_u64(&zone.join("max_energy_range_uj"));
-            energy.insert(
-                key,
-                EnergySample {
-                    source: zone.to_string_lossy().into_owned(),
-                    value: val,
-                    span,
-                    unit: 1e-6,
-                },
-            );
-        }
+        (energy, constraints, stale)
     }
-    (energy, constraints)
 }
 
 fn calc_watts(prev: Option<&EnergySample>, curr: &EnergySample, elapsed: f64) -> Option<f64> {
@@ -519,13 +752,17 @@ fn num_val(v: Option<f64>) -> Value {
     }
 }
 
-fn thermal_fields(status: Option<u64>, target: Option<f64>, fallback: Option<f64>) -> (Option<f64>, Option<f64>, Option<f64>, Option<u64>) {
+fn thermal_fields_lazy(
+    status: Option<u64>,
+    target: Option<f64>,
+    fallback: impl FnOnce() -> Option<f64>,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<u64>) {
     let mut dts = status
         .filter(|&s| (s & (1u64 << 31)) != 0)
         .map(|s| ((s >> 16) & 0x7F) as f64);
     let temp = match (target, dts) {
         (Some(t), Some(d)) => Some(t - d),
-        _ => fallback,
+        _ => fallback(),
     };
     if dts.is_none()
         && let (Some(t), Some(cur)) = (target, temp)
@@ -534,15 +771,6 @@ fn thermal_fields(status: Option<u64>, target: Option<f64>, fallback: Option<f64
         dts = Some(round_digits(t - cur, 3));
     }
     (temp, target, dts, status)
-}
-
-fn throttle_info(cpu: u32, scope: &str) -> Value {
-    let root = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/thermal_throttle"));
-    json!({
-        "count": read_i64(&root.join(format!("{scope}_throttle_count"))),
-        "total_time_ms": read_i64(&root.join(format!("{scope}_throttle_total_time_ms"))),
-        "max_time_ms": read_i64(&root.join(format!("{scope}_throttle_max_time_ms"))),
-    })
 }
 
 #[derive(Default, Clone)]
@@ -590,10 +818,19 @@ pub struct Telemetry {
     aperf: bool,
     pln: bool,
     origin: Instant,
+    proc_buf: String,
     ticks: BTreeMap<u32, (u64, u64)>,
+    prev_ticks: BTreeMap<u32, (u64, u64)>,
     last: HwSnapshot,
     energy: EnergyMap,
     last_time: f64,
+    msr_files: HashMap<u32, File>,
+    pkg_units: HashMap<i64, f64>,
+    pkg_ratio: HashMap<i64, u64>,
+    topo_cache: Option<TopologyCache>,
+    sensor_cache: Option<SensorCache>,
+    powercap_cache: Option<PowercapCache>,
+    supply_cache: Option<SupplyCache>,
 }
 
 impl Default for Telemetry {
@@ -604,7 +841,7 @@ impl Default for Telemetry {
 
 impl Telemetry {
     pub fn new() -> Self {
-        let raw = read_str(Path::new("/proc/cpuinfo"));
+        let raw = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let first = raw.split("\n\n").next().unwrap_or("");
         let mut info = HashMap::new();
         for line in first.lines() {
@@ -642,10 +879,19 @@ impl Telemetry {
             aperf: flags.contains("aperfmperf"),
             pln: flags.contains("pln"),
             origin: Instant::now(),
+            proc_buf: String::with_capacity(4096),
             ticks: BTreeMap::new(),
+            prev_ticks: BTreeMap::new(),
             last: HwSnapshot::default(),
             energy: EnergyMap::new(),
             last_time: 0.0,
+            msr_files: HashMap::new(),
+            pkg_units: HashMap::new(),
+            pkg_ratio: HashMap::new(),
+            topo_cache: None,
+            sensor_cache: None,
+            powercap_cache: None,
+            supply_cache: None,
         }
     }
 
@@ -653,97 +899,155 @@ impl Telemetry {
         self.origin.elapsed().as_secs_f64()
     }
 
-    fn read_pkg_energy(&self, file: &File, pkg: i64, energy: &mut EnergyMap) {
+    fn read_pkg_energy(&mut self, cpu: u32, pkg: i64, energy: &mut EnergyMap) -> bool {
         let addrs: &[(&'static str, u64)] = if self.tiger {
             &[("package", 0x611), ("core", 0x639), ("uncore", 0x641), ("psys", 0x64D)]
         } else {
             &[("package", 0x611)]
         };
-        let mut units: Option<u64> = None;
+        let Some(file) = self.msr_files.get(&cpu) else {
+            return false;
+        };
+        let mut stale = false;
+        let mut unit = self.pkg_units.get(&pkg).copied();
         for &(name, addr) in addrs {
             let key = (if name == "psys" { None } else { Some(pkg) }, name);
             if energy.contains_key(&key) {
                 continue;
             }
-            if units.is_none() {
-                units = read_msr(file, 0x606);
-                if units.is_none() {
+            if unit.is_none() {
+                let (raw, is_stale) = read_msr(file, 0x606);
+                stale |= is_stale;
+                let Some(units) = raw else {
                     break;
-                }
+                };
+                let shift = ((units >> 8) & 31) as i32;
+                let u = 2.0_f64.powi(-shift);
+                self.pkg_units.insert(pkg, u);
+                unit = Some(u);
             }
-            if let Some(raw) = read_msr(file, addr) {
-                let shift = ((units.unwrap() >> 8) & 31) as i32;
-                let unit = 2.0_f64.powi(-shift);
+            let (raw, is_stale) = read_msr(file, addr);
+            stale |= is_stale;
+            if let Some(raw) = raw {
                 energy.insert(
                     key,
                     EnergySample {
                         source: "msr".into(),
                         value: raw & 0xFFFF_FFFF,
                         span: Some(1u64 << 32),
-                        unit,
+                        unit: unit.unwrap(),
                     },
                 );
             }
         }
+        stale
     }
 
-    fn read_hardware(&self, topology: &BTreeMap<u32, (Option<i64>, Option<i64>)>, energy: &mut EnergyMap) -> HwSnapshot {
+    fn read_hardware(&mut self, topology: &BTreeMap<u32, (Option<i64>, Option<i64>)>, energy: &mut EnergyMap) -> HwSnapshot {
         let mut snap = HwSnapshot::default();
         if !(self.intel || self.aperf) {
             return snap;
         }
+        self.msr_files.retain(|cpu, _| topology.contains_key(cpu));
         for (&cpu, &(pkg, core)) in topology {
-            let Ok(file) = File::open(format!("/dev/cpu/{cpu}/msr")) else {
-                continue;
-            };
+            if !self.msr_files.contains_key(&cpu) {
+                let Ok(file) = File::open(format!("/dev/cpu/{cpu}/msr")) else {
+                    continue;
+                };
+                self.msr_files.insert(cpu, file);
+            }
+            let mut stale = false;
             let mut tr = ThreadRegs::default();
-            if self.aperf {
-                tr.time = Some(self.monotonic());
-                tr.a = read_msr(&file, 0xE8);
-                tr.m = read_msr(&file, 0xE7);
-            }
-            if self.intel {
-                tr.thermal = read_msr(&file, 0x19C);
-            }
-            if self.core_model {
-                tr.perf = read_msr(&file, 0x198);
-                tr.mod_reg = read_msr(&file, 0x19A);
-                if let Some(cid) = core {
-                    let ckey = (pkg, cid);
-                    snap.cores.entry(ckey).or_insert_with(|| {
-                        let tsc = read_msr(&file, 0x10);
+            let mut read_pkg = None;
+            {
+                let file = &self.msr_files[&cpu];
+                if self.aperf {
+                    tr.time = Some(self.monotonic());
+                    let (a, s1) = read_msr(file, 0xE8);
+                    let (m, s2) = read_msr(file, 0xE7);
+                    tr.a = a;
+                    tr.m = m;
+                    stale |= s1 | s2;
+                }
+                if self.intel {
+                    let (t, s) = read_msr(file, 0x19C);
+                    tr.thermal = t;
+                    stale |= s;
+                }
+                if self.core_model {
+                    let (perf, s1) = read_msr(file, 0x198);
+                    let (mod_reg, s2) = read_msr(file, 0x19A);
+                    tr.perf = perf;
+                    tr.mod_reg = mod_reg;
+                    stale |= s1 | s2;
+                    if let Some(cid) = core
+                        && !snap.cores.contains_key(&(pkg, cid))
+                    {
+                        let (tsc, s) = read_msr(file, 0x10);
+                        stale |= s;
                         let mut states = BTreeMap::new();
                         for &(k, addr) in &self.cc {
-                            states.insert(k, read_msr(&file, addr));
+                            let (v, s) = read_msr(file, addr);
+                            stale |= s;
+                            states.insert(k, v);
                         }
-                        CoreRegs { tsc, states }
-                    });
-                }
-                if let Some(pid) = pkg {
-                    snap.pkgs.entry(pid).or_insert_with(|| {
+                        snap.cores.insert((pkg, cid), CoreRegs { tsc, states });
+                    }
+                    if let Some(pid) = pkg
+                        && !snap.pkgs.contains_key(&pid)
+                    {
                         let mut limits = BTreeMap::new();
                         for &(d, addr) in LIMIT_MSRS {
-                            limits.insert(d, read_msr(&file, addr));
+                            let (v, s) = read_msr(file, addr);
+                            stale |= s;
+                            limits.insert(d, v);
                         }
-                        let thermal = read_msr(&file, 0x1B1);
-                        let ratio = ((read_msr(&file, 0xCE).unwrap_or(0)) >> 8) & 0xFF;
-                        let target = read_msr(&file, 0x1A2);
+                        let (thermal, s1) = read_msr(file, 0x1B1);
+                        let ratio = match self.pkg_ratio.get(&pid).copied() {
+                            Some(r) => r,
+                            None => {
+                                let (raw, s2) = read_msr(file, 0xCE);
+                                stale |= s2;
+                                if let Some(val) = raw {
+                                    let r = (val >> 8) & 0xFF;
+                                    self.pkg_ratio.insert(pid, r);
+                                    r
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        let (target, s3) = read_msr(file, 0x1A2);
                         let before = self.monotonic();
-                        let tsc = read_msr(&file, 0x10);
+                        let (tsc, s4) = read_msr(file, 0x10);
                         let time = Some((before + self.monotonic()) / 2.0);
+                        stale |= s1 | s3 | s4;
                         let mut states = BTreeMap::new();
                         for &(k, addr) in &self.pc {
-                            states.insert(k, read_msr(&file, addr));
+                            let (v, s) = read_msr(file, addr);
+                            stale |= s;
+                            states.insert(k, v);
                         }
-                        self.read_pkg_energy(&file, pid, energy);
                         let turbo_ratios = if self.tiger {
-                            read_msr(&file, crate::hardware::RATIO_MSR).map(u64::to_le_bytes)
+                            let (raw, s) = read_msr(file, crate::hardware::RATIO_MSR);
+                            stale |= s;
+                            raw.map(u64::to_le_bytes)
                         } else {
                             None
                         };
-                        PkgRegs { limits, thermal, ratio, turbo_ratios, target, tsc, time, states }
-                    });
+                        snap.pkgs.insert(
+                            pid,
+                            PkgRegs { limits, thermal, ratio, turbo_ratios, target, tsc, time, states },
+                        );
+                        read_pkg = Some(pid);
+                    }
                 }
+            }
+            if let Some(pid) = read_pkg {
+                stale |= self.read_pkg_energy(cpu, pid, energy);
+            }
+            if stale {
+                self.msr_files.remove(&cpu);
             }
             snap.threads.insert(cpu, tr);
         }
@@ -751,21 +1055,24 @@ impl Telemetry {
     }
 
     pub fn sample(&mut self) -> Value {
-        let ticks = read_ticks();
-        let groups = read_topology(&ticks);
-        let mut topology: BTreeMap<u32, (Option<i64>, Option<i64>)> = BTreeMap::new();
-        for (&(pkg, core), siblings) in &groups {
-            for &cpu in siblings {
-                topology.insert(cpu, (pkg, Some(core)));
-            }
+        std::mem::swap(&mut self.prev_ticks, &mut self.ticks);
+        read_ticks_into(&mut self.proc_buf, &mut self.ticks);
+        if self.topo_cache.as_ref().is_none_or(|c| !c.matches(&self.ticks)) {
+            self.topo_cache = Some(TopologyCache::build(&self.ticks));
         }
-        for &cpu in ticks.keys() {
-            topology.entry(cpu).or_insert((None, None));
+        let topo = self.topo_cache.take().unwrap();
+        let mut ids: BTreeSet<i64> = topo.pkg_ids.clone();
+
+        if self.powercap_cache.as_ref().is_none_or(|c| c.scanned_at.elapsed() >= DISCOVERY_TTL) {
+            self.powercap_cache = Some(PowercapCache::scan());
         }
-        let mut ids: BTreeSet<i64> = groups.keys().filter_map(|&(p, _)| p).collect();
-        let (mut energy, constraints) = read_powercap();
+        let (mut energy, constraints, pc_stale) = self.powercap_cache.as_ref().unwrap().read();
+        if pc_stale {
+            self.powercap_cache = Some(PowercapCache::scan());
+        }
+
         let now = self.monotonic();
-        let snap = self.read_hardware(&topology, &mut energy);
+        let snap = self.read_hardware(&topo.topology, &mut energy);
         for &(pkg, dom) in energy.keys() {
             if dom == "package"
                 && let Some(p) = pkg
@@ -793,11 +1100,11 @@ impl Telemetry {
             watts_map.get(&(None, "psys")).copied().flatten().map(Value::from).unwrap_or(Value::Null),
         );
 
-        let mut deltas = HashMap::new();
-        let mut cycles = HashMap::new();
-        let mut c0_map = HashMap::new();
-        for (&cpu, &(total, busy)) in &ticks {
-            if let Some(&(t, b)) = self.ticks.get(&cpu)
+        let mut deltas = HashMap::with_capacity(self.ticks.len());
+        let mut cycles = HashMap::with_capacity(self.ticks.len());
+        let mut c0_map = HashMap::with_capacity(self.ticks.len());
+        for (&cpu, &(total, busy)) in &self.ticks {
+            if let Some(&(t, b)) = self.prev_ticks.get(&cpu)
                 && total > t
                 && busy >= b
                 && (busy - b) <= (total - t)
@@ -813,12 +1120,12 @@ impl Telemetry {
                     (Some(ca), Some(pa)) if ca >= pa => Some(ca - pa),
                     _ => None,
                 };
-                let pkg = topology[&cpu].0;
+                let pkg = topo.topology[&cpu].0;
                 let ratio = pkg.and_then(|p| snap.pkgs.get(&p)).map(|r| r.ratio).unwrap_or(0);
                 let base = if ratio > 0 {
                     Some(ratio * 100_000)
                 } else {
-                    read_u64(&PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/base_frequency")))
+                    topo.base_freq_khz.get(&cpu).copied().flatten()
                 };
                 if let Some(base_khz) = base
                     && base_khz > 0
@@ -839,18 +1146,40 @@ impl Telemetry {
                 }
             }
         }
-        let all_cpus: Vec<u32> = ticks.keys().copied().collect();
-        let fallback: HashMap<u32, Option<f64>> = if cycles.len() == ticks.len() {
+        let fallback: HashMap<u32, Option<f64>> = if cycles.len() == self.ticks.len() {
             HashMap::new()
         } else {
-            all_cpus.iter().map(|&c| (c, read_frequency(c))).collect()
+            topo.cpus.iter().map(|&c| (c, read_frequency(c))).collect()
         };
-        let (load, mhz, precise) = summarize(&all_cpus, &deltas, &cycles, &fallback);
-        let (pkg_temps, core_temps, sensor_targets, fan, extra_temps) = read_sensors();
-        let (ac, battery) = read_supply();
+        let (load, mhz, precise) = summarize(&topo.cpus, &deltas, &cycles, &fallback);
 
-        let mut packages = Vec::new();
-        let mut pkg_targets: HashMap<i64, Option<f64>> = HashMap::new();
+        if self.sensor_cache.as_ref().is_none_or(SensorCache::is_expired) {
+            self.sensor_cache = Some(SensorCache::scan());
+        }
+        let mut sensors_stale = false;
+        let fan = self
+            .sensor_cache
+            .as_ref()
+            .and_then(|sc| sc.fan_input.as_deref())
+            .and_then(|p| match read_i64(p) {
+                Some(rpm) if rpm >= 0 => Some(rpm),
+                Some(_) => None,
+                None => {
+                    sensors_stale = true;
+                    None
+                }
+            });
+
+        if self.supply_cache.is_none() {
+            self.supply_cache = Some(SupplyCache::scan());
+        }
+        let ((ac, battery), supply_stale) = self.supply_cache.as_ref().unwrap().read();
+        if supply_stale {
+            self.supply_cache = Some(SupplyCache::scan());
+        }
+
+        let mut packages = Vec::with_capacity(ids.len());
+        let mut pkg_targets: HashMap<i64, Option<f64>> = HashMap::with_capacity(ids.len());
         let mut thermal_bits = 0u64;
         let mut reason_bits = 0u64;
         let mut limits_available = false;
@@ -862,10 +1191,27 @@ impl Telemetry {
             let target = if tjmax_raw > 0 {
                 Some(tjmax_raw as f64)
             } else {
-                sensor_targets.get(&p).copied()
+                self.sensor_cache
+                    .as_ref()
+                    .and_then(|sc| sc.coretemp_pkgs.get(&p))
+                    .and_then(|(_, crit)| *crit)
             };
-            let (temp, tjmax, dts, thermal_raw) =
-                thermal_fields(regs.and_then(|r| r.thermal), target, pkg_temps.get(&p).copied().flatten());
+            let (temp, tjmax, dts, thermal_raw) = thermal_fields_lazy(
+                regs.and_then(|r| r.thermal),
+                target,
+                || {
+                    self.sensor_cache
+                        .as_ref()
+                        .and_then(|sc| sc.coretemp_pkgs.get(&p))
+                        .and_then(|(path, _)| match read_i64(path) {
+                            Some(v) => Some(v as f64 / 1000.0),
+                            None => {
+                                sensors_stale = true;
+                                None
+                            }
+                        })
+                },
+            );
             pkg_targets.insert(p, tjmax);
             let offset = if self.tiger && tjmax_raw > 0 {
                 regs.and_then(|r| r.target).map(|t| ((t >> 24) & 63) as f64)
@@ -876,8 +1222,11 @@ impl Telemetry {
                 (Some(t), Some(o)) => Some(t - o),
                 _ => None,
             };
-            let cpu0 = topology.iter().find_map(|(&c, &(pp, _))| (pp == Some(p)).then_some(c));
-            let throttle = cpu0.map(|c| throttle_info(c, "package")).unwrap_or_else(|| json!({}));
+            let throttle = topo
+                .pkg_throttle
+                .get(&p)
+                .map(ThrottlePaths::read)
+                .unwrap_or_else(|| json!({}));
             let mut reasons_obj = Map::new();
             for &(d, _) in LIMIT_MSRS {
                 let raw = regs.and_then(|r| r.limits.get(d).copied().flatten());
@@ -955,10 +1304,26 @@ impl Telemetry {
             }
         };
 
-        let mut threads = Vec::new();
+        let mut core_fallback_cache: HashMap<(i64, i64), Option<f64>> = HashMap::new();
+        let mut core_temp_fallback = |p: i64, c: i64| -> Option<f64> {
+            *core_fallback_cache.entry((p, c)).or_insert_with(|| {
+                self.sensor_cache
+                    .as_ref()
+                    .and_then(|sc| sc.coretemp_cores.get(&(p, c)))
+                    .and_then(|path| match read_i64(path) {
+                        Some(v) => Some(v as f64 / 1000.0),
+                        None => {
+                            sensors_stale = true;
+                            None
+                        }
+                    })
+            })
+        };
+
+        let mut threads = Vec::with_capacity(topo.topology.len());
         let mut max_vid: Option<f64> = None;
         let mut min_mod: Option<f64> = None;
-        for (&cpu, &(pkg, core)) in &topology {
+        for (&cpu, &(pkg, core)) in &topo.topology {
             let regs = snap.threads.get(&cpu);
             let status = regs.and_then(|r| r.thermal);
             if let Some(st) = status {
@@ -986,9 +1351,14 @@ impl Telemetry {
             if let Some(d) = duty {
                 min_mod = Some(min_mod.map_or(d, |m| m.min(d)));
             }
-            let fallback_t = pkg.and_then(|p| core.and_then(|c| core_temps.get(&(p, c)).copied().flatten()));
-            let (temp, tjmax, dts, thermal_raw) =
-                thermal_fields(status, pkg.and_then(|p| pkg_targets.get(&p).copied().flatten()), fallback_t);
+            let (temp, tjmax, dts, thermal_raw) = thermal_fields_lazy(
+                status,
+                pkg.and_then(|p| pkg_targets.get(&p).copied().flatten()),
+                || match (pkg, core) {
+                    (Some(p), Some(c)) => core_temp_fallback(p, c),
+                    _ => None,
+                },
+            );
             threads.push(json!({
                 "id": cpu,
                 "core": core_id_val(pkg, core),
@@ -1009,13 +1379,11 @@ impl Telemetry {
             }));
         }
 
-        let mut core_groups: Vec<(&(Option<i64>, i64), &Vec<u32>)> = groups.iter().collect();
-        core_groups.sort_by_key(|(_, sibs)| sibs.iter().copied().min().unwrap_or(u32::MAX));
-        let mut cores = Vec::new();
-        for (&(pkg, cid), siblings) in core_groups {
+        let mut cores = Vec::with_capacity(topo.core_groups.len());
+        for ((pkg, cid), siblings, throttle_paths) in &topo.core_groups {
             let (c_load, c_mhz, _) = summarize(siblings, &deltas, &cycles, &fallback);
-            let cur_c = snap.cores.get(&(pkg, cid));
-            let prev_c = self.last.cores.get(&(pkg, cid));
+            let cur_c = snap.cores.get(&(*pkg, *cid));
+            let prev_c = self.last.cores.get(&(*pkg, *cid));
             let tsc_d = match (cur_c.and_then(|c| c.tsc), prev_c.and_then(|c| c.tsc)) {
                 (Some(a), Some(b)) if a >= b => Some((a - b) as f64),
                 _ => None,
@@ -1035,16 +1403,18 @@ impl Telemetry {
                 .iter()
                 .filter_map(|c| snap.threads.get(c).and_then(|t| t.thermal))
                 .find(|&s| (s & (1u64 << 31)) != 0);
-            let fallback_t = pkg.and_then(|p| core_temps.get(&(p, cid)).copied().flatten());
-            let (temp, tjmax, dts, thermal_raw) =
-                thermal_fields(status, pkg.and_then(|p| pkg_targets.get(&p).copied().flatten()), fallback_t);
+            let (temp, tjmax, dts, thermal_raw) = thermal_fields_lazy(
+                status,
+                pkg.and_then(|p| pkg_targets.get(&p).copied().flatten()),
+                || pkg.and_then(|p| core_temp_fallback(p, *cid)),
+            );
             cores.push(json!({
-                "id": core_id_val(pkg, Some(cid)),
+                "id": core_id_val(*pkg, Some(*cid)),
                 "package": pkg,
                 "load": c_load,
                 "mhz": c_mhz,
                 "cstates": cstates,
-                "throttle": throttle_info(siblings[0], "core"),
+                "throttle": throttle_paths.read(),
                 "temp": num_val(temp),
                 "tjmax": num_val(tjmax),
                 "dts": num_val(dts),
@@ -1057,20 +1427,30 @@ impl Telemetry {
             .iter()
             .filter_map(|p| p.get("temp").and_then(Value::as_f64))
             .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))));
-        if temp.is_none() {
-            temp = pkg_temps
+        if temp.is_none()
+            && let Some(sc) = self.sensor_cache.as_ref()
+        {
+            temp = sc
+                .coretemp_pkgs
                 .values()
-                .copied()
-                .flatten()
-                .chain(extra_temps.into_iter().flatten())
+                .map(|(p, _)| p)
+                .chain(sc.extra_tdie.iter())
+                .filter_map(|path| match read_i64(path) {
+                    Some(v) => Some(v as f64 / 1000.0),
+                    None => {
+                        sensors_stale = true;
+                        None
+                    }
+                })
                 .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))));
         }
 
         let single_id = single.and_then(|s| s.get("id")).and_then(Value::as_i64);
         let ratio = single_id.and_then(|p| snap.pkgs.get(&p)).map(|r| r.ratio).unwrap_or(0);
         let multiplier = if precise && ratio > 0 {
-            let actual: u64 = all_cpus.iter().filter_map(|c| cycles.get(c).map(|x| x.0)).sum();
-            let reference: u64 = all_cpus
+            let actual: u64 = topo.cpus.iter().filter_map(|c| cycles.get(c).map(|x| x.0)).sum();
+            let reference: u64 = topo
+                .cpus
                 .iter()
                 .filter_map(|c| {
                     let cm = snap.threads.get(c)?.m?;
@@ -1120,10 +1500,62 @@ impl Telemetry {
             "limit_reasons": single.and_then(|s| s.get("limit_reasons")).cloned().unwrap_or(Value::Object(default_reasons)),
         });
 
-        self.ticks = ticks;
+        self.topo_cache = Some(topo);
+        if sensors_stale {
+            self.sensor_cache = None;
+        }
         self.last = snap;
         self.energy = energy;
         self.last_time = now;
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ticks_skips_aggregate_and_computes_busy() {
+        let sample = "\
+cpu  100 10 20 500 50 1 2 3 0 0
+cpu0 10 2 3 100 5 1 2 3 99 99
+cpu1 20 0 0 80
+cpufreq 1 2 3 4
+";
+        let mut out = BTreeMap::new();
+        out.insert(99, (1, 1));
+        parse_ticks_into(sample, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[&0], (126, 21));
+        assert_eq!(out[&1], (100, 20));
+    }
+
+    #[test]
+    fn read_small_trims_and_rejects_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("val");
+        fs::write(&small, "42000\n").unwrap();
+        assert_eq!(read_i64(&small), Some(42000));
+        let large = dir.path().join("large");
+        fs::write(&large, "x".repeat(80)).unwrap();
+        let mut buf = [0u8; 64];
+        assert!(read_small(&large, &mut buf).is_none());
+        assert_eq!(read_str(&large).len(), 80);
+    }
+
+    #[test]
+    fn repeated_samples_preserve_schema_and_reuse_caches() {
+        let mut meter = Telemetry::new();
+        let first = meter.sample();
+        std::thread::sleep(Duration::from_millis(20));
+        let second = meter.sample();
+        assert!(meter.topo_cache.is_some());
+        assert!(meter.sensor_cache.is_some());
+        assert!(meter.powercap_cache.is_some());
+        assert!(meter.supply_cache.is_some());
+        let k1: BTreeSet<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+        let k2: BTreeSet<&str> = second.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(k1, k2);
     }
 }
