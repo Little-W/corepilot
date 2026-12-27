@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 type ClientTx = mpsc::Sender<Vec<u8>>;
 type ClientMap = Arc<Mutex<HashMap<u64, ClientTx>>>;
@@ -139,6 +139,7 @@ async fn handle_client(
     svc: Arc<Mutex<Service>>,
     clients: ClientMap,
     power: Arc<PowerOwner>,
+    watch_wake: Arc<Notify>,
 ) {
     let mut requested_power = false;
     let allowed_uid = {
@@ -175,7 +176,7 @@ async fn handle_client(
         let _ = write_half.shutdown().await;
     });
 
-    let mut meter = Telemetry::new();
+    let mut meter = Some(Telemetry::new());
     let board = tokio::task::spawn_blocking(read_board).await.unwrap_or_default();
     let hello_pkt = {
         let s = svc.lock().await;
@@ -191,7 +192,7 @@ async fn handle_client(
         && tx.send(bytes).await.is_ok()
     {
         let mut reader = BufReader::new(read_half);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(1024);
         loop {
             buf.clear();
             let n = match reader.read_until(b'\n', &mut buf).await {
@@ -221,7 +222,7 @@ async fn handle_client(
                                 Ok(())
                             }
                         };
-                        match valid_req {
+                        let reply = match valid_req {
                             Ok(()) => {
                                 let p_clone = power.clone();
                                 let take_res = tokio::task::spawn_blocking(move || p_clone.take(client_id))
@@ -252,7 +253,9 @@ async fn handle_client(
                                 out.insert("error".into(), Value::String(err));
                                 encode_line(&Value::Object(out))
                             }
-                        }
+                        };
+                        watch_wake.notify_one();
+                        reply
                     } else if matches!(op.as_str(), "inventory" | "ru_guide" | "bios_registers" | "bios_ifr") {
                         let page = msg.get("page").and_then(Value::as_u64);
                         let valid = {
@@ -323,7 +326,14 @@ async fn handle_client(
                             out.insert("error".into(), Value::String("服务正在退出".into()));
                             encode_line(&Value::Object(out))
                         } else {
-                            let sample = meter.sample();
+                            let mut m = meter.take().unwrap_or_default();
+                            let (returned, sample) = tokio::task::spawn_blocking(move || {
+                                let sample = m.sample();
+                                (m, sample)
+                            })
+                            .await
+                            .unwrap_or_else(|_| (Telemetry::new(), Value::Null));
+                            meter = Some(returned);
                             let s = svc.lock().await;
                             let mut extra = Map::new();
                             extra.insert("op".into(), Value::String(op.clone()));
@@ -338,6 +348,7 @@ async fn handle_client(
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
+                        watch_wake.notify_one();
                         match res {
                             Ok(mut reply) => {
                                 reply.insert("op".into(), Value::String(op.clone()));
@@ -408,6 +419,7 @@ async fn handle_client(
         .await;
     }
     svc.lock().await.power_clients.remove(&client_id);
+    watch_wake.notify_one();
 }
 
 async fn run_daemon(uid: u32, socket_path: &str, state_dir: &Path) -> Result<(), String> {
@@ -434,11 +446,13 @@ async fn run_daemon(uid: u32, socket_path: &str, state_dir: &Path) -> Result<(),
         }
     }
 
+    let watch_wake = Arc::new(Notify::new());
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let stop_watch = stop_tx.clone();
     let svc_watch = svc.clone();
     let clients_watch = clients.clone();
     let power_watch = power.clone();
+    let wake_watch = watch_wake.clone();
 
     let watch_task = tokio::spawn(async move {
         let mut due = Instant::now();
@@ -452,10 +466,12 @@ async fn run_daemon(uid: u32, socket_path: &str, state_dir: &Path) -> Result<(),
                 retry_in_flight = false;
             }
             let now = Instant::now();
-            let timeout_due = {
+            let (deadline, needs_tick) = {
                 let s = svc_watch.lock().await;
-                s.session.deadline.is_some_and(|d| now >= d)
+                let active = power_watch.is_active() || s.owned || !s.holds.is_empty();
+                (s.session.deadline, active)
             };
+            let timeout_due = deadline.is_some_and(|d| now >= d);
             if timeout_due {
                 let svc_c = svc_watch.clone();
                 let (writer, fan_override, recovery_failed, packet) = tokio::task::spawn_blocking(move || {
@@ -492,31 +508,54 @@ async fn run_daemon(uid: u32, socket_path: &str, state_dir: &Path) -> Result<(),
                     break;
                 }
             }
-            if now >= due {
-                if power_watch.retry_due() && !retry_in_flight {
-                    retry_in_flight = true;
-                    let pc = power_watch.clone();
-                    let rtx = retry_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = pc.cleanup() {
-                            log::error!("Power service recovery will be retried: {e}");
-                        }
-                        let _ = rtx.blocking_send(());
-                    });
+            let retry_due = power_watch.retry_due();
+            let now = Instant::now();
+            let mut sleep_for = if needs_tick || retry_due {
+                if now >= due {
+                    if retry_due && !retry_in_flight {
+                        retry_in_flight = true;
+                        let pc = power_watch.clone();
+                        let rtx = retry_tx.clone();
+                        let wake = wake_watch.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = pc.cleanup() {
+                                log::error!("Power service recovery will be retried: {e}");
+                            }
+                            let _ = rtx.blocking_send(());
+                            wake.notify_one();
+                        });
+                    }
+                    if needs_tick {
+                        let svc_c = svc_watch.clone();
+                        let events = tokio::task::spawn_blocking(move || {
+                            let mut s = svc_c.blocking_lock();
+                            let mut evs = Vec::new();
+                            s.tick(now, &mut evs);
+                            evs
+                        })
+                        .await
+                        .unwrap_or_default();
+                        deliver_events(&clients_watch, events).await;
+                    }
+                    due = now + Duration::from_secs(1);
                 }
-                let svc_c = svc_watch.clone();
-                let events = tokio::task::spawn_blocking(move || {
-                    let mut s = svc_c.blocking_lock();
-                    let mut evs = Vec::new();
-                    s.tick(now, &mut evs);
-                    evs
-                })
-                .await
-                .unwrap_or_default();
-                deliver_events(&clients_watch, events).await;
-                due = now + Duration::from_secs(1);
+                due.saturating_duration_since(Instant::now())
+            } else {
+                due = now;
+                Duration::from_secs(5)
+            };
+            let current_deadline = svc_watch.lock().await.session.deadline;
+            if let Some(dl) = current_deadline {
+                sleep_for = sleep_for.min(dl.saturating_duration_since(Instant::now()));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            if sleep_for.is_zero() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_for) => {}
+                _ = wake_watch.notified() => {}
+            }
         }
     });
 
@@ -533,7 +572,7 @@ async fn run_daemon(uid: u32, socket_path: &str, state_dir: &Path) -> Result<(),
                 match accepted {
                     Ok((stream, _)) => {
                         let cid = next_id.fetch_add(1, Ordering::Relaxed);
-                        tokio::spawn(handle_client(stream, cid, svc.clone(), clients.clone(), power.clone()));
+                        tokio::spawn(handle_client(stream, cid, svc.clone(), clients.clone(), power.clone(), watch_wake.clone()));
                     }
                     Err(e) => {
                         log::warn!("Accept error: {e}");
@@ -732,7 +771,7 @@ mod client_tests {
             for id in [1, 2] {
                 let (server, client) = UnixStream::pair().unwrap();
                 let (s, c, p) = (svc.clone(), clients.clone(), power.clone());
-                tasks.push(tokio::spawn(handle_client(server, id, s, c, p)));
+                tasks.push(tokio::spawn(handle_client(server, id, s, c, p, Arc::new(Notify::new()))));
                 tasks.push(tokio::spawn(async move {
                     let (input, mut output) = client.into_split();
                     let mut reader = BufReader::new(input);

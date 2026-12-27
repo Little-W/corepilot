@@ -794,22 +794,46 @@ impl Service {
             .policy
             .get("rules")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let names: BTreeSet<String> = rules
-            .iter()
-            .filter_map(|r| r.get("program").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut names = BTreeSet::new();
+        let mut needs_cpu = false;
+        let mut needs_gpu = false;
+        for r in rules {
+            if r.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let Some(prog) = r.get("program").and_then(Value::as_str)
+                && !prog.is_empty()
+            {
+                names.insert(prog.to_string());
+            }
+            if r.get("power").and_then(Value::as_str).is_some_and(|p| p != "any") {
+                needs_cpu = true;
+            }
+            if let Some(metric) = r.get("metric").and_then(Value::as_str)
+                && !metric.is_empty()
+            {
+                if matches!(metric, "gpu" | "gpu_load") {
+                    needs_gpu = true;
+                } else {
+                    needs_cpu = true;
+                }
+            }
+        }
         if self.session.fan_override && self.engine.active.is_none() && names.is_empty() && self.program.is_none() {
             return;
         }
-        let programs = running(self.uid, &names);
-        let mut values = self.meter.sample().as_object().cloned().unwrap_or_default();
-        let needs_gpu = rules
-            .iter()
-            .any(|r| matches!(r.get("metric").and_then(Value::as_str), Some("gpu" | "gpu_load")));
+        let programs = if names.is_empty() {
+            BTreeSet::new()
+        } else {
+            running(self.uid, &names)
+        };
+        let mut values = if needs_cpu {
+            self.meter.sample().as_object().cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
         if needs_gpu {
             let devs = self.devices.sample_for_rules();
             if let Some(gpus) = devs.get("gpus").and_then(Value::as_array) {
