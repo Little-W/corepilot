@@ -4,6 +4,7 @@
 mod about;
 mod bench_page;
 mod bios_regs_page;
+mod canvas;
 mod controls_page;
 mod dashboard_page;
 mod dell_page;

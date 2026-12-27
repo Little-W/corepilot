@@ -3,6 +3,7 @@
 
 mod meters;
 
+use crate::canvas::CachedCanvas;
 use crate::style::*;
 use adw::prelude::*;
 use corepilot_client::i18n::tr;
@@ -387,7 +388,8 @@ impl Dial {
             .hexpand(true)
             .css_classes(["dial"])
             .build();
-        let area = gtk::DrawingArea::builder().content_height(90).build();
+        let area = CachedCanvas::new();
+        area.set_content_height(90);
         let fraction = Rc::new(Cell::new(0.0));
         let value_draw = fraction.clone();
         area.set_draw_func(move |_, c, w, h| {
@@ -428,7 +430,7 @@ impl Dial {
         let f = fraction.clone();
         let target = adw::CallbackAnimationTarget::new(move |v| {
             if f.replace(v) != v {
-                area.queue_draw();
+                area.invalidate();
             }
         });
         let animation = adw::TimedAnimation::new(&btn, 0., 0., 325, target);
@@ -701,9 +703,9 @@ struct View {
     gpu_status: gtk::Label,
     legend: gtk::Label,
     span: gtk::Label,
-    chart: gtk::DrawingArea,
+    chart: CachedCanvas,
     grid_cache: RefCell<Option<GridCache>>,
-    cursor: gtk::DrawingArea,
+    cursor: CachedCanvas,
     pointer: Cell<Option<f64>>,
     fan: gtk::Label,
     core_group: adw::PreferencesGroup,
@@ -791,11 +793,15 @@ impl DashboardPage {
         head.append(&legend);
         head.append(&span);
         trend.append(&head);
-        let chart = gtk::DrawingArea::builder().content_height(146).build();
-        let cursor = gtk::DrawingArea::builder().can_target(false).build();
+        let chart = CachedCanvas::new();
+        chart.set_content_height(146);
+        let cursor = CachedCanvas::new();
+        cursor.set_can_target(false);
+        cursor.set_visible(false);
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&chart));
         overlay.add_overlay(&cursor);
+        overlay.set_clip_overlay(&cursor, true);
         trend.append(&overlay);
         main.append(&trend);
 
@@ -852,6 +858,12 @@ impl DashboardPage {
             grid,
             cores: RefCell::default(),
             reason,
+        });
+        let weak = Rc::downgrade(&view);
+        overlay.connect_get_child_position(move |overlay, _| {
+            // A one-pixel stroke can cover two columns at fractional coordinates.
+            let left = weak.upgrade()?.pointer.get()?.round() as i32 - 1;
+            Some(gtk::gdk::Rectangle::new(left, 0, 2, overlay.height()))
         });
         view.connect();
         view.refresh();
@@ -975,8 +987,8 @@ impl View {
         self.cursor.set_draw_func(move |_, c, _, h| {
             if let Some(v) = weak.upgrade()
                 && let Some(x) = v.pointer.get()
-                && !v.data.borrow().records.is_empty()
             {
+                let x = x - x.round() + 1.;
                 let (r, g, b) = COLORS[v.key() % 4];
                 c.set_line_width(1.);
                 c.set_source_rgba(r, g, b, 0.6);
@@ -1131,8 +1143,9 @@ impl View {
         }
         if self.pointer.get().is_some() || !self.legend.text().is_empty() {
             self.hover(self.pointer.get());
+            self.cursor.invalidate();
         }
-        self.chart.queue_draw();
+        self.chart.invalidate();
         let show_cores = matches!(group, PERFORMANCE | COOLING);
         self.core_group.set_visible(show_cores);
         self.limit_row.set_visible(show_cores);
@@ -1222,10 +1235,21 @@ impl View {
         }
     }
     fn hover(&self, x: Option<f64>) {
-        if self.pointer.replace(x) != x {
-            self.cursor.queue_draw();
-        }
         let data = self.data.borrow();
+        let previous = self.pointer.replace(x);
+        let show = x.is_some() && !data.records.is_empty();
+        if self.cursor.get_visible() != show {
+            self.cursor.set_visible(show);
+        } else if show && let (Some(old), Some(new)) = (previous, x) {
+            if old.round() != new.round()
+                && let Some(overlay) = self.cursor.parent()
+            {
+                overlay.queue_allocate();
+            }
+            if old - old.round() != new - new.round() {
+                self.cursor.invalidate();
+            }
+        }
         let text = x
             .and_then(|x| {
                 data.nearest(self.duration() * (1. - x / (self.chart.width() - 4).max(1) as f64))
@@ -1373,6 +1397,101 @@ impl View {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn cursor_follows_pointer_and_first_sample() {
+        gtk::test_synced(|| {
+            adw::init().unwrap();
+            let page = DashboardPage::new(|| {}, || {});
+            let view = &page.view;
+            let window = adw::ApplicationWindow::builder()
+                .content(&page.root)
+                .default_width(760)
+                .default_height(640)
+                .build();
+            window.present();
+            gtk::test_widget_wait_for_draw(&window);
+            view.hover(Some(25.));
+            assert!(!view.cursor.get_visible());
+            let sample = json!({"monotonic":1,"mhz":2500,"time":"10:00:00"});
+            page.feed(
+                sample.as_object().unwrap(),
+                &Object::new(),
+                &Object::new(),
+                None,
+            );
+            gtk::test_widget_wait_for_draw(&window);
+            assert!(view.cursor.is_mapped());
+            assert!(!view.cursor.can_target());
+            assert_eq!(view.cursor.width(), 2);
+            assert_eq!(view.cursor.height(), view.chart.height());
+            let overlay = view.cursor.parent().unwrap();
+            let scale = view.chart.scale_factor();
+            let height = view.chart.height();
+            let surface = || {
+                let image =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, 32 * scale, height * scale)
+                        .unwrap();
+                image.set_device_scale(scale.into(), scale.into());
+                image
+            };
+            for x in [25., 25.25, 25.5, 25.75, 0., 0.25] {
+                view.hover(Some(x));
+                gtk::test_widget_wait_for_draw(&window);
+                let snapshot = gtk::Snapshot::new();
+                overlay.snapshot_child(&view.cursor, &snapshot);
+                let actual = surface();
+                snapshot
+                    .to_node()
+                    .unwrap()
+                    .draw(&cairo::Context::new(&actual).unwrap());
+                let expected = surface();
+                let cr = cairo::Context::new(&expected).unwrap();
+                let (r, g, b) = COLORS[0];
+                cr.set_source_rgba(r, g, b, 0.6);
+                cr.set_line_width(1.);
+                cr.move_to(x, 0.);
+                cr.line_to(x, f64::from(height) - 20.);
+                cr.stroke().unwrap();
+                drop(cr);
+                assert!(
+                    actual.take_data().unwrap().as_ref() == expected.take_data().unwrap().as_ref(),
+                    "x = {x}"
+                );
+            }
+            let x = view.chart.width() - 4;
+            view.hover(Some(f64::from(x)));
+            gtk::test_widget_wait_for_draw(&window);
+            let bounds = view.cursor.compute_bounds(&view.chart).unwrap();
+            assert_eq!(bounds.x() + 1., x as f32);
+            assert!(view.legend.text().contains("10:00:00"));
+            view.hover(None);
+            assert!(!view.cursor.get_visible());
+            assert!(view.legend.text().is_empty());
+
+            let settings = window.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let dialog = adw::Dialog::new();
+            dialog.present(Some(&window));
+            assert!(window.visible_dialog().is_some());
+            let next = json!({"monotonic":2,"mhz":1600});
+            page.feed(
+                next.as_object().unwrap(),
+                &Object::new(),
+                &Object::new(),
+                None,
+            );
+            assert_eq!(
+                view.dials[0].animation.state(),
+                adw::AnimationState::Playing
+            );
+            dialog.force_close();
+            settings.set_gtk_enable_animations(animations);
+            window.destroy();
+        });
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn core_readings_place_load_next_to_the_bar() {

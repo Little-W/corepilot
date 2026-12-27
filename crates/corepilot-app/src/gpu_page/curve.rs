@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! NVIDIA voltage-frequency editor. LACT © 2023 Ilya Zlobintsev, MIT, see gpu/LICENSE.LACT.
 use super::*;
+use crate::canvas::CachedCanvas;
 use monitor::{color, dot, line, text};
 use std::ops::Range;
 
@@ -190,7 +191,7 @@ pub(super) struct Editor {
     panel: std::rc::Weak<Panel>,
     body: gtk::Box,
     model: RefCell<Model>,
-    area: gtk::DrawingArea,
+    area: CachedCanvas,
     legend: gtk::Label,
     live: gtk::Label,
     hint: gtk::Label,
@@ -237,13 +238,12 @@ impl Editor {
         head.append(&legend);
         head.append(&live);
         body.append(&head);
-        let area = gtk::DrawingArea::builder()
-            .content_height(252)
-            .hexpand(true)
-            .vexpand(true)
-            .focusable(true)
-            .css_classes(["card"])
-            .build();
+        let area = CachedCanvas::new();
+        area.set_content_height(252);
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        area.set_focusable(true);
+        area.add_css_class("card");
         let description = tr(
             "电压频率曲线，横轴为毫伏，纵轴为兆赫",
             "Voltage–frequency curve, voltage in mV on the horizontal axis and frequency in MHz on the vertical axis",
@@ -438,7 +438,7 @@ impl Editor {
                 if active.as_ref() == Some(m) {
                     active.take();
                     editor.hover.set(None);
-                    editor.area.queue_draw();
+                    editor.area.invalidate();
                 }
             }
             m.unparent();
@@ -475,7 +475,7 @@ impl Editor {
     pub fn feed(&self, s: &Value) {
         let v = s["voltage"]["gpu"].as_f64();
         let f = s["clockspeed"]["gpu_clockspeed"].as_f64();
-        self.readings.set((v, f));
+        let changed = self.readings.replace((v, f)) != (v, f);
         let mut items = vec![];
         if let Some(v) = v {
             items.push(format!("{v} mV"))
@@ -491,7 +491,9 @@ impl Editor {
         } else {
             format!("{}  {}", tr("实时", "Live"), items.join("  ·  "))
         });
-        self.area.queue_draw();
+        if changed {
+            self.area.invalidate();
+        }
     }
     fn range(&self) {
         self.finish_drag(true);
@@ -578,7 +580,7 @@ impl Editor {
             ))
         }
         self.hint.set_label(&hint);
-        self.area.queue_draw();
+        self.area.invalidate();
         if let Some((_, b)) = self.window.borrow().as_ref() {
             b.set_visible(editing);
             b.set_sensitive(
@@ -696,15 +698,26 @@ impl Editor {
                 && e.context.borrow().is_none()
             {
                 let hit = e.hit(x, y);
-                e.hover.set(hit);
-                e.area.set_cursor_from_name(Some(if !e.editing() {
+                let hover_changed = e.hover.replace(hit) != hit;
+                let cursor = if !e.editing() {
                     "default"
                 } else if hit.is_some() {
                     "ns-resize"
                 } else {
                     "crosshair"
-                }));
-                e.area.queue_draw();
+                };
+                if hover_changed
+                    || e.area
+                        .cursor()
+                        .and_then(|c| c.name())
+                        .as_deref()
+                        != Some(cursor)
+                {
+                    e.area.set_cursor_from_name(Some(cursor));
+                }
+                if hover_changed {
+                    e.area.invalidate();
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -712,9 +725,9 @@ impl Editor {
             if let Some(e) = weak.upgrade()
                 && e.drag.borrow().is_none()
                 && e.context.borrow().is_none()
+                && e.hover.take().is_some()
             {
-                e.hover.set(None);
-                e.area.queue_draw()
+                e.area.invalidate();
             }
         });
         self.area.add_controller(motion);

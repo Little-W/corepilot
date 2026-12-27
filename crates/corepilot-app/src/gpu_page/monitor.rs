@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
+use crate::canvas::CachedCanvas;
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
@@ -173,7 +174,7 @@ struct Plot {
 }
 
 impl Plot {
-    fn draw(&mut self, area: &gtk::DrawingArea, c: &cairo::Context, wi: i32, hi: i32) {
+    fn draw(&mut self, area: &gtk::Widget, c: &cairo::Context, wi: i32, hi: i32) {
         if wi <= 0 || hi <= 0 {
             return;
         }
@@ -305,7 +306,7 @@ impl Plot {
 
 pub(super) struct Monitor {
     pub root: gtk::Box,
-    area: gtk::DrawingArea,
+    area: CachedCanvas,
     values: Vec<gtk::Label>,
     clock_memory_titles: [gtk::Label; 3],
     more: gtk::Label,
@@ -326,10 +327,9 @@ impl Monitor {
         ]);
         line.append(&select);
         root.append(&line);
-        let area = gtk::DrawingArea::builder()
-            .content_height(202)
-            .hexpand(true)
-            .build();
+        let area = CachedCanvas::new();
+        area.set_content_height(202);
+        area.set_hexpand(true);
         root.append(&area);
         let plot = Rc::new(RefCell::new(Plot::default()));
         let data = plot.clone();
@@ -341,29 +341,31 @@ impl Monitor {
             p.metric = (dd.selected() as usize).min(3);
             p.grid_cache = None;
             drop(p);
-            a.queue_draw();
+            a.invalidate();
         });
         let motion = gtk::EventControllerMotion::new();
         let data = plot.clone();
-        motion.connect_motion(move |m, x, _| {
+        let a = area.downgrade();
+        motion.connect_motion(move |_, x, _| {
             let mut p = data.borrow_mut();
             if p.hover != Some(x) {
                 p.hover = Some(x);
                 drop(p);
-                if let Some(a) = m.widget() {
-                    a.queue_draw()
+                if let Some(a) = a.upgrade() {
+                    a.invalidate()
                 }
             }
         });
         let data = plot.clone();
-        motion.connect_leave(move |m| {
+        let a = area.downgrade();
+        motion.connect_leave(move |_| {
             let mut p = data.borrow_mut();
             p.hover = None;
             p.last_tooltip = None;
             drop(p);
-            if let Some(a) = m.widget() {
+            if let Some(a) = a.upgrade() {
                 a.set_tooltip_text(None);
-                a.queue_draw()
+                a.invalidate()
             }
         });
         area.add_controller(motion);
@@ -372,7 +374,7 @@ impl Monitor {
         let target = adw::CallbackAnimationTarget::new(move |f| {
             data.borrow_mut().fraction = f;
             if let Some(a) = a.upgrade() {
-                a.queue_draw()
+                a.invalidate()
             }
         });
         let animation = adw::TimedAnimation::new(&area, 0., 1., 260, target);
@@ -460,19 +462,23 @@ impl Monitor {
             .and_then(|t| t.format("%H:%M:%S"))
             .map(|s| s.to_string())
             .unwrap_or_default();
-        {
+        let animate = {
             let mut data = self.plot.borrow_mut();
             while data.history.len() >= 120 || data.history.front().is_some_and(|s| at - s.at > 60.)
             {
                 data.history.pop_front();
             }
-            data.history.push_back(Reading {
-                at,
-                time,
-                values: [load, temp, mhz.map(|v| v / 1000.), watts],
-            });
-            data.fraction = if self.area.is_mapped() { 0. } else { 1. };
-        }
+            let values = [load, temp, mhz.map(|v| v / 1000.), watts];
+            let animate = self.area.is_mapped()
+                && data.history.back().is_some_and(|last| {
+                    last.values[data.metric]
+                        .zip(values[data.metric])
+                        .is_some_and(|(a, b)| a != b)
+                });
+            data.history.push_back(Reading { at, time, values });
+            data.fraction = if animate { 0. } else { 1. };
+            animate
+        };
         let readings = [
             format!("{} %", fmt_opt(load, 0)),
             core_clock,
@@ -534,9 +540,14 @@ impl Monitor {
             self.more.set_text(&more_txt);
         }
         self.more.set_visible(!extra.is_empty());
-        if self.area.is_mapped() {
+        if animate {
             self.animation.reset();
             self.animation.play();
+        } else {
+            if self.animation.state() == adw::AnimationState::Playing {
+                self.animation.skip();
+            }
+            self.area.invalidate();
         }
     }
 

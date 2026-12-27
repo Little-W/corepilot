@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
+use crate::canvas::CachedCanvas;
 use monitor::{color, dot, line};
 
 const DEFAULT: [(i32, f64); 5] = [(40, 30.), (50, 35.), (60, 50.), (70, 75.), (80, 100.)];
@@ -115,7 +116,7 @@ struct Controls {
     zero: Option<gtk::Switch>,
     stop: Option<gtk::SpinButton>,
     readings: gtk::Label,
-    plot: gtk::DrawingArea,
+    plot: CachedCanvas,
     points: RefCell<Points>,
     pick: gtk::DropDown,
     x: gtk::SpinButton,
@@ -261,10 +262,9 @@ impl Fans {
         )));
         let body = vbox(8);
         g.add(&body);
-        let plot = gtk::DrawingArea::builder()
-            .hexpand(true)
-            .content_height(262)
-            .build();
+        let plot = CachedCanvas::new();
+        plot.set_hexpand(true);
+        plot.set_content_height(262);
         body.append(&plot);
         let add = button(tr("添加点", "Add point"), "");
         let remove = button(tr("移除末点", "Remove last point"), "");
@@ -548,7 +548,7 @@ impl Controls {
                 .map(|v| format!("{:.1}%", v / 2.55))
                 .unwrap_or_else(missing)
         ));
-        self.plot.queue_draw();
+        self.plot.invalidate();
     }
     fn refresh(&self, i: usize) {
         self.sync.set(true);
@@ -577,7 +577,7 @@ impl Controls {
             .set_sensitive(points.len() < (hi - lo + 1) as usize);
         self.remove.set_sensitive(points.len() > 1);
         self.sync.set(false);
-        self.plot.queue_draw();
+        self.plot.invalidate();
     }
     fn xy(&self, t: f64, d: f64) -> (f64, f64) {
         let (lo, hi, min, max) = self.bounds;
@@ -608,6 +608,12 @@ impl Controls {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|p| p.1)
+    }
+    fn set_hover(&self, hit: Option<usize>) {
+        if self.hover.replace(hit) != hit {
+            self.plot.set_cursor_from_name(hit.map(|_| "move"));
+            self.plot.invalidate();
+        }
     }
     fn connect(self: &Rc<Self>, reset: &gtk::Button) {
         let weak = Rc::downgrade(self);
@@ -665,7 +671,7 @@ impl Controls {
                         c.threshold.set_value(2.);
                     }
                     drop(points);
-                    c.hover.set(None);
+                    c.set_hover(None);
                     c.refresh(i)
                 }
             });
@@ -700,38 +706,37 @@ impl Controls {
             }
         });
         let weak = Rc::downgrade(self);
-        drag.connect_drag_end(move |_, _, _| {
-            if let Some(c) = weak.upgrade() {
-                c.drag.set(None);
-                c.plot
-                    .set_cursor_from_name(c.hover.get().is_some().then_some("move"));
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            if let Some(c) = weak.upgrade()
+                && c.drag.take().is_some()
+            {
+                let hit = gesture.start_point().and_then(|(x, y)| c.hit(x + dx, y + dy));
+                c.set_hover(hit);
             }
         });
         let weak = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             if let Some(c) = weak.upgrade() {
                 c.drag.set(None);
-                c.plot
-                    .set_cursor_from_name(c.hover.get().is_some().then_some("move"));
+                c.set_hover(None);
             }
         });
         self.plot.add_controller(drag);
         let m = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         m.connect_motion(move |_, x, y| {
-            if let Some(c) = weak.upgrade() {
-                c.hover.set(c.hit(x, y));
-                c.plot.set_cursor_from_name(
-                    (c.drag.get().is_some() || c.hover.get().is_some()).then_some("move"),
-                );
-                c.plot.queue_draw()
+            if let Some(c) = weak.upgrade()
+                && c.drag.get().is_none()
+            {
+                c.set_hover(c.hit(x, y));
             }
         });
         let weak = Rc::downgrade(self);
         m.connect_leave(move |_| {
-            if let Some(c) = weak.upgrade() {
-                c.hover.set(None);
-                c.plot.queue_draw()
+            if let Some(c) = weak.upgrade()
+                && c.drag.get().is_none()
+            {
+                c.set_hover(None);
             }
         });
         self.plot.add_controller(m);
