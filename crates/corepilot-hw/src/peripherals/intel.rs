@@ -4,7 +4,9 @@
 use super::{MIB, read_int};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::ffi::c_char;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -85,10 +87,11 @@ fn client_memory(text: &str, pci: &str) -> Option<(u64, u64)> {
 // Group duplicated descriptors by client within one PCI device. The kernel
 // doesn't expose buffer identities in fdinfo, so an imported buffer may
 // contribute to more than one client. This is an estimate, not a VRAM limit.
-fn resident_mib(pci: &str, infos: impl Iterator<Item = String>) -> Option<f64> {
+#[cfg(test)]
+fn resident_mib_from<'a>(pci: &str, infos: impl Iterator<Item = &'a str>) -> Option<f64> {
     let mut clients = HashSet::new();
     let mut total = 0u64;
-    for (id, size) in infos.filter_map(|text| client_memory(&text, pci)) {
+    for (id, size) in infos.filter_map(|text| client_memory(text, pci)) {
         if clients.insert(id) {
             total = total.checked_add(size)?;
         }
@@ -96,9 +99,16 @@ fn resident_mib(pci: &str, infos: impl Iterator<Item = String>) -> Option<f64> {
     (!clients.is_empty()).then_some(total as f64 / MIB)
 }
 
+#[cfg(test)]
+fn resident_mib(pci: &str, infos: impl Iterator<Item = String>) -> Option<f64> {
+    let owned: Vec<String> = infos.collect();
+    resident_mib_from(pci, owned.iter().map(String::as_str))
+}
+
 #[derive(Default)]
 pub(super) struct SharedMemory {
     devices: HashMap<String, Descriptors>,
+    buf: String,
 }
 
 struct Descriptors {
@@ -117,45 +127,97 @@ impl SharedMemory {
         if descriptors.scanned.elapsed() >= Duration::from_secs(5) {
             *descriptors = discover(dev);
         }
-        resident_mib(
-            pci,
-            descriptors
-                .paths
-                .iter()
-                .filter_map(|p| fs::read_to_string(p).ok()),
-        )
+        let mut clients = HashSet::new();
+        let mut total = 0u64;
+        for path in &descriptors.paths {
+            self.buf.clear();
+            let Ok(mut file) = File::open(path) else {
+                continue;
+            };
+            if file.read_to_string(&mut self.buf).is_err() {
+                continue;
+            }
+            if let Some((id, size)) = client_memory(&self.buf, pci)
+                && clients.insert(id)
+            {
+                total = total.checked_add(size)?;
+            }
+        }
+        (!clients.is_empty()).then_some(total as f64 / MIB)
     }
 }
 
+fn target_matches_node(link_cstr: &[u8], nodes: &[Vec<u8>], target_buf: &mut [u8; 64]) -> bool {
+    let n = unsafe {
+        libc::readlink(
+            link_cstr.as_ptr().cast::<c_char>(),
+            target_buf.as_mut_ptr().cast::<c_char>(),
+            target_buf.len(),
+        )
+    };
+    if n <= 0 || (n as usize) >= target_buf.len() {
+        return false;
+    }
+    let target = &target_buf[..n as usize];
+    target.starts_with(b"/dev/dri/") && nodes.iter().any(|node| node.as_slice() == target)
+}
+
 fn discover(dev: &Path) -> Descriptors {
-    let nodes: HashSet<PathBuf> = entries(&dev.join("drm"))
-        .filter(|e| {
+    let nodes: Vec<Vec<u8>> = entries(&dev.join("drm"))
+        .filter_map(|e| {
             let name = e.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
+            let s = name.to_str()?;
             ["card", "renderD"].iter().any(|prefix| {
-                name.strip_prefix(prefix)
-                    .is_some_and(|s| s.parse::<u32>().is_ok())
+                s.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.parse::<u32>().is_ok())
             })
+            .then(|| format!("/dev/dri/{s}").into_bytes())
         })
-        .map(|e| Path::new("/dev/dri").join(e.file_name()))
         .collect();
     let mut paths = Vec::new();
     if !nodes.is_empty() {
+        let mut link_cstr = Vec::with_capacity(64);
+        let mut target_buf = [0u8; 64];
+        let mut fd_dir = String::with_capacity(32);
         for process in entries(Path::new("/proc")) {
-            if !process
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
+            let pid_os = process.file_name();
+            let pid_bytes = pid_os.as_encoded_bytes();
+            if pid_bytes.is_empty() || !pid_bytes.iter().all(u8::is_ascii_digit) {
                 continue;
             }
-            let pid = process.path();
-            for fd in entries(&pid.join("fd")) {
-                if fs::read_link(fd.path()).is_ok_and(|target| nodes.contains(&target)) {
-                    paths.push(pid.join("fdinfo").join(fd.file_name()));
+            let Ok(pid_str) = std::str::from_utf8(pid_bytes) else {
+                continue;
+            };
+            fd_dir.clear();
+            fd_dir.push_str("/proc/");
+            fd_dir.push_str(pid_str);
+            fd_dir.push_str("/fd");
+            let Ok(fds) = fs::read_dir(&fd_dir) else {
+                continue;
+            };
+            let prefix_len = fd_dir.len();
+            link_cstr.clear();
+            link_cstr.extend_from_slice(fd_dir.as_bytes());
+            link_cstr.push(b'/');
+            for fd in fds.flatten() {
+                let fd_os = fd.file_name();
+                let fd_bytes = fd_os.as_encoded_bytes();
+                if fd_bytes.is_empty() || !fd_bytes.iter().all(u8::is_ascii_digit) {
+                    continue;
+                }
+                link_cstr.truncate(prefix_len + 1);
+                link_cstr.extend_from_slice(fd_bytes);
+                link_cstr.push(0);
+                if target_matches_node(&link_cstr, &nodes, &mut target_buf) {
+                    let Ok(fd_str) = std::str::from_utf8(fd_bytes) else {
+                        continue;
+                    };
+                    let mut info_path = String::with_capacity(prefix_len + 8 + fd_str.len());
+                    info_path.push_str("/proc/");
+                    info_path.push_str(pid_str);
+                    info_path.push_str("/fdinfo/");
+                    info_path.push_str(fd_str);
+                    paths.push(PathBuf::from(info_path));
                 }
             }
         }
@@ -263,5 +325,17 @@ mod tests {
         assert!(integrated(PCI, Some("i915")));
         assert!(!integrated("0000:01:00.0", Some("i915")));
         assert!(!integrated(PCI, Some("amdgpu")));
+    }
+
+    #[test]
+    fn target_matches_node_compares_symlink_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("fd0");
+        std::os::unix::fs::symlink("/dev/dri/renderD128", &link).unwrap();
+        let mut cstr = link.to_string_lossy().into_owned().into_bytes();
+        cstr.push(0);
+        let mut buf = [0u8; 64];
+        assert!(target_matches_node(&cstr, &[b"/dev/dri/renderD128".to_vec()], &mut buf));
+        assert!(!target_matches_node(&cstr, &[b"/dev/dri/renderD129".to_vec()], &mut buf));
     }
 }
