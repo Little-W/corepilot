@@ -17,7 +17,6 @@
 #include <QStandardPaths>
 #include <QSocketNotifier>
 #include <QTimer>
-#include <QtGui/qguiapplication_platform.h>
 #include <wayland-client.h>
 
 #include <algorithm>
@@ -60,10 +59,14 @@ struct Desktop {
     std::deque<Output> outputs;
 };
 
-void inspectDesktop(QGuiApplication &app, Desktop &desktop)
+void inspectDesktop(Desktop &desktop)
 {
-    auto *native = app.nativeInterface<QNativeInterface::QWaylandApplication>();
-    if (!native || !native->display()) {
+    if (!QGuiApplication::platformName().startsWith(QLatin1String("wayland"))) {
+        return;
+    }
+    // Query the compositor using a short-lived Wayland connection.
+    auto *display = wl_display_connect(nullptr);
+    if (!display) {
         return;
     }
 
@@ -97,15 +100,10 @@ void inspectDesktop(QGuiApplication &app, Desktop &desktop)
         },
         [](void *, wl_registry *, uint32_t) {},
     };
-    auto *display = native->display();
-    auto *queue = wl_display_create_queue(display);
-    auto *wrapper = static_cast<wl_display *>(wl_proxy_create_wrapper(display));
-    wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(wrapper), queue);
-    auto *registry = wl_display_get_registry(wrapper);
-    wl_proxy_wrapper_destroy(wrapper);
+    auto *registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &listener, &desktop);
-    if (wl_display_roundtrip_queue(display, queue) >= 0 && !desktop.outputs.empty()) {
-        wl_display_roundtrip_queue(display, queue);
+    if (wl_display_roundtrip(display) >= 0 && !desktop.outputs.empty()) {
+        wl_display_roundtrip(display);
     }
     for (auto &output : desktop.outputs) {
         wl_output_release(output.handle);
@@ -115,7 +113,7 @@ void inspectDesktop(QGuiApplication &app, Desktop &desktop)
         }
     }
     wl_registry_destroy(registry);
-    wl_event_queue_destroy(queue);
+    wl_display_disconnect(display);
 }
 
 QScreen *trayScreen(const Desktop &desktop, QPoint &point)
@@ -255,7 +253,7 @@ private:
     bool showPanel()
     {
         Desktop desktop;
-        inspectDesktop(app, desktop);
+        inspectDesktop(desktop);
         auto *clicked = trayScreen(desktop, point);
         auto *screen = clicked ? clicked : QGuiApplication::primaryScreen();
         if (!screen) {
