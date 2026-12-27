@@ -189,7 +189,9 @@ impl InspectorPage {
         });
         let weak = Rc::downgrade(&view);
         view.stack.connect_visible_child_notify(move |_| {
-            if let Some(view) = weak.upgrade() {
+            if let Some(view) = weak.upgrade()
+                && view.stack.is_mapped()
+            {
                 view.render();
             }
         });
@@ -255,7 +257,9 @@ impl View {
             data.gpu_history.clear();
             data.record();
         }
-        self.render();
+        if self.stack.is_mapped() {
+            self.render();
+        }
     }
 
     fn render(&self) {

@@ -10,7 +10,7 @@ use libadwaita as adw;
 use libadwaita::prelude::BinExt;
 use serde_json::{Map, Value};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -21,6 +21,7 @@ pub(super) struct Binding {
     info: adw::Bin,
     header_handler: Option<gtk::glib::SignalHandlerId>,
     info_handler: Option<gtk::glib::SignalHandlerId>,
+    map_handler: Option<gtk::glib::SignalHandlerId>,
     state: Rc<ResourceLinks>,
 }
 
@@ -55,9 +56,9 @@ struct Hidden {
 impl Hidden {
     fn new(widget: impl IsA<gtk::Widget>) -> Self {
         let widget = widget.upcast::<gtk::Widget>();
-        let visible = widget.is_visible();
+        let visible = widget.get_visible();
         let handler = widget.connect_visible_notify(|widget| {
-            if widget.is_visible() {
+            if widget.get_visible() {
                 widget.set_visible(false);
             }
         });
@@ -80,13 +81,28 @@ impl Drop for Hidden {
 }
 
 struct SharedGpuPanel {
+    history: Rc<RefCell<graphs::History>>,
     page: gtk::Widget,
     details: gtk::Box,
     grid: gtk::Grid,
     panel: gtk::Box,
-    readings: [(gtk::Box, gtk::Label); 4],
+    readings: Rc<[(gtk::Box, gtk::Label); 4]>,
     _hidden: Vec<Hidden>,
     graphs: Vec<graphs::GpuGraph>,
+    map_handler: Option<gtk::glib::SignalHandlerId>,
+}
+
+fn apply_readings(
+    panel: &gtk::Box,
+    readings: &[(gtk::Box, gtk::Label); 4],
+    history: &graphs::History,
+) {
+    let values = history.latest().formatted();
+    panel.set_visible(values.iter().any(|value| !value.is_empty()));
+    for ((row, reading), value) in readings.iter().zip(values) {
+        row.set_visible(!value.is_empty());
+        super::set(reading, &value);
+    }
 }
 
 impl SharedGpuPanel {
@@ -141,6 +157,7 @@ impl SharedGpuPanel {
         }
         dynamic.attach(&panel, 1, next_row, 1, 1);
 
+        let dynamic_parts = collect_by_id(dynamic.upcast_ref());
         let hidden = [
             "clock_speed_current",
             "memory_usage_title",
@@ -152,15 +169,16 @@ impl SharedGpuPanel {
         ]
         .into_iter()
         .filter_map(|id| {
-            let widget = find(dynamic.upcast_ref(), id)?;
+            let widget = dynamic_parts.get(id)?;
             let widget = match id {
                 "clock_speed_current" => widget.parent()?.parent()?,
                 "memory_usage_title" | "shared_memory_usage_title" => widget.parent()?,
-                _ => widget,
+                _ => widget.clone(),
             };
             (widget.parent().as_ref() == Some(dynamic.upcast_ref())).then(|| Hidden::new(widget))
         })
         .collect();
+        let page_parts = collect_by_id(page);
         let graphs = [
             ("middle_graph_box", "middle_graph_label", "middle_graph"),
             ("bottom_graph_box", "bottom_graph_label", "bottom_graph"),
@@ -168,16 +186,17 @@ impl SharedGpuPanel {
         .into_iter()
         .filter_map(|(container, caption, chart)| {
             let selector = if chart == "bottom_graph" {
-                find(page, "device_name")
+                page_parts
+                    .get("device_name")
                     .and_then(|label| label.parent())
                     .and_downcast::<gtk::Box>()
             } else {
                 None
             };
             graphs::GpuGraph::new(
-                find(page, container)?,
-                find(page, caption)?,
-                find(page, chart)?,
+                page_parts.get(container)?.clone(),
+                page_parts.get(caption)?.clone(),
+                page_parts.get(chart)?.clone(),
                 page,
                 selector,
                 history.clone(),
@@ -185,23 +204,36 @@ impl SharedGpuPanel {
         })
         .collect();
 
+        let readings = Rc::new(readings);
+        let weak_panel = panel.downgrade();
+        let weak_readings = Rc::downgrade(&readings);
+        let weak_history = Rc::downgrade(history);
+        let map_handler = details.connect_map(move |_| {
+            if let (Some(panel), Some(readings), Some(history)) = (
+                weak_panel.upgrade(),
+                weak_readings.upgrade(),
+                weak_history.upgrade(),
+            ) {
+                apply_readings(&panel, &readings, &history.borrow());
+            }
+        });
+
         Some(Self {
             page: page.clone(),
+            history: history.clone(),
             details,
             grid: dynamic,
             panel,
             readings,
             _hidden: hidden,
             graphs,
+            map_handler: Some(map_handler),
         })
     }
 
     fn update(&self, history: &graphs::History) {
-        let values = history.latest().formatted();
-        self.panel.set_visible(values.iter().any(|value| !value.is_empty()));
-        for ((row, reading), value) in self.readings.iter().zip(values) {
-            row.set_visible(!value.is_empty());
-            super::set(reading, &value);
+        if self.details.is_mapped() || self.details.root().is_none() {
+            apply_readings(&self.panel, &self.readings, history);
         }
         for graph in &self.graphs {
             graph.refresh(history);
@@ -211,6 +243,9 @@ impl SharedGpuPanel {
 
 impl Drop for SharedGpuPanel {
     fn drop(&mut self) {
+        if let Some(handler) = self.map_handler.take() {
+            self.details.disconnect(handler);
+        }
         self.grid.remove(&self.panel);
     }
 }
@@ -247,11 +282,19 @@ impl Binding {
                 state.update_gpu(&stack, info);
             }
         });
+        let weak_state = Rc::downgrade(&state);
+        let weak_info = info.downgrade();
+        let map_handler = stack.connect_map(move |stack| {
+            if let (Some(state), Some(info)) = (weak_state.upgrade(), weak_info.upgrade()) {
+                state.update_gpu(stack, &info);
+            }
+        });
         Some(Self {
             stack,
             info,
             header_handler: Some(header_handler),
             info_handler: Some(info_handler),
+            map_handler: Some(map_handler),
             state,
         })
     }
@@ -285,6 +328,9 @@ impl Drop for Binding {
         if let Some(handler) = self.info_handler.take() {
             self.info.disconnect(handler);
         }
+        if let Some(handler) = self.map_handler.take() {
+            self.stack.disconnect(handler);
+        }
         self.state.header.borrow_mut().take();
         self.state.hidden.borrow_mut().clear();
         self.state.gpu.borrow_mut().take();
@@ -293,6 +339,9 @@ impl Drop for Binding {
 
 impl ResourceLinks {
     fn update_gpu(&self, stack: &gtk::Stack, info: &adw::Bin) {
+        if !stack.is_mapped() && stack.root().is_some() {
+            return;
+        }
         let mut panel = self.gpu.borrow_mut();
         let target = (|| {
             let page = stack.visible_child()?;
@@ -312,7 +361,9 @@ impl ResourceLinks {
             return;
         };
         if !panel.as_ref().is_some_and(|panel| {
-            panel.page == page && panel.details.upcast_ref::<gtk::Widget>() == &details
+            panel.page == page
+                && panel.details.upcast_ref::<gtk::Widget>() == &details
+                && Rc::ptr_eq(&panel.history, &history)
         }) {
             panel.take();
             *panel = SharedGpuPanel::new(&page, &details, &history);
@@ -382,8 +433,19 @@ impl ResourceLinks {
         let (Some(page), Some(details)) = (stack.visible_child(), info.child()) else {
             return;
         };
-        let names: &[&str] = match page_kind(&page).as_str() {
-            "PerformancePageCpu" if find(&details, "virt_proc").is_some() => &[
+        let kind = page_kind(&page);
+        if !matches!(
+            kind.as_str(),
+            "PerformancePageCpu"
+                | "PerformancePageMemory"
+                | "PerformancePageGpu"
+                | "PerformancePageBattery"
+        ) {
+            return;
+        }
+        let details_parts = collect_by_id(&details);
+        let names: &[&str] = match kind.as_str() {
+            "PerformancePageCpu" if details_parts.contains_key("virt_proc") => &[
                 "base_speed",
                 "sockets",
                 "virt_proc",
@@ -394,7 +456,7 @@ impl ResourceLinks {
                 "cpufreq_governor",
                 "energy_performance_preference",
             ],
-            "PerformancePageMemory" if find(&details, "slots_used").is_some() => {
+            "PerformancePageMemory" if details_parts.contains_key("slots_used") => {
                 &["speed", "slots_used", "form_factor", "ram_type"]
             }
             "PerformancePageGpu"
@@ -417,13 +479,16 @@ impl ResourceLinks {
             _ => return,
         };
         for name in names {
-            let Some(label) = find(&details, name).and_downcast::<gtk::Label>() else {
+            let Some(label) = details_parts
+                .get(*name)
+                .and_then(|widget| widget.downcast_ref::<gtk::Label>())
+            else {
                 continue;
             };
             let Some(grid) = label.parent().and_downcast::<gtk::Grid>() else {
                 continue;
             };
-            let (_, row, _, _) = grid.query_child(&label);
+            let (_, row, _, _) = grid.query_child(label);
             let mut next = grid.first_child();
             while let Some(cell) = next {
                 next = cell.next_sibling();
@@ -444,6 +509,24 @@ fn page_kind(page: &gtk::Widget) -> String {
         .filter(|id| id.starts_with("PerformancePage"))
         .unwrap_or_else(|| page.type_().name())
         .to_owned()
+}
+
+fn collect_by_id(root: &gtk::Widget) -> HashMap<String, gtk::Widget> {
+    fn visit(widget: &gtk::Widget, out: &mut HashMap<String, gtk::Widget>) {
+        if let Some(id) = widget.buildable_id()
+            && !id.is_empty()
+        {
+            out.entry(id.to_string()).or_insert_with(|| widget.clone());
+        }
+        let mut next = widget.first_child();
+        while let Some(child) = next {
+            visit(&child, out);
+            next = child.next_sibling();
+        }
+    }
+    let mut out = HashMap::new();
+    visit(root, &mut out);
+    out
 }
 
 fn find(widget: &gtk::Widget, id: &str) -> Option<gtk::Widget> {
@@ -616,6 +699,24 @@ mod tests {
             stack.set_visible_child_name("gpu-0000:00:02.0");
             assert!(binding.state.gpu.borrow().is_some());
             assert!(!native_graph.is_visible());
+
+            let window = gtk::Window::builder().child(&resources).build();
+            window.present();
+            gtk::test_widget_wait_for_draw(&window);
+            resources.set_visible(false);
+            binding.feed_gpus(None);
+            cards["0000:00:02.0"]["mhz"] = json!(830);
+            binding.feed_gpus(cards.as_object());
+            resources.set_visible(true);
+            gtk::test_widget_wait_for_draw(&window);
+            {
+                let panel = binding.state.gpu.borrow();
+                let panel = panel.as_ref().unwrap();
+                let histories = binding.state.history.borrow();
+                assert!(Rc::ptr_eq(&panel.history, &histories["0000:00:02.0"]));
+                assert_eq!(panel.readings[0].1.text(), "830 MHz");
+            }
+            window.destroy();
         });
     }
 }

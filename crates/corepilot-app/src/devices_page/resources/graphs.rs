@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::canvas::CachedCanvas;
 use crate::devices_page::specs::{SharedGpuReadings, size};
 use corepilot_client::i18n::tr;
 use gtk4 as gtk;
@@ -103,11 +104,14 @@ impl Kind {
 type Trace = fn(&SharedGpuReadings) -> Option<f64>;
 
 pub(super) struct GpuGraph {
+    page: gtk::Widget,
+    color_handler: Option<glib::SignalHandlerId>,
+    map_handler: Option<glib::SignalHandlerId>,
     native_caption: gtk::Label,
     handler: Option<glib::SignalHandlerId>,
     container: gtk::Box,
     plot: gtk::Box,
-    drawing: gtk::DrawingArea,
+    drawing: CachedCanvas,
     axis: gtk::Label,
     kind: Rc<Cell<Option<Kind>>>,
     selector: Option<(gtk::Box, gtk::DropDown)>,
@@ -160,38 +164,65 @@ impl GpuGraph {
         caption.append(&legend);
         caption.append(&axis);
         plot.append(&caption);
-        let drawing = gtk::DrawingArea::builder()
-            .content_height(native.height_request().max(35))
-            .content_width(native.width_request().max(50))
-            .hexpand(true)
-            .vexpand(true)
-            .build();
+        let drawing = CachedCanvas::new();
+        drawing.set_content_height(native.height_request().max(35));
+        drawing.set_content_width(native.width_request().max(50));
+        drawing.set_hexpand(true);
+        drawing.set_vexpand(true);
         drawing.add_css_class("corepilot-gpu-history");
         plot.append(&drawing);
         container.insert_child_after(&plot, Some(&native));
 
-        let native_was_visible = native.is_visible();
-        let header_was_visible = header.is_visible();
+        let native_was_visible = native.get_visible();
+        let header_was_visible = header.get_visible();
         let kind = Rc::new(Cell::new(None));
-        let weak_page = page.downgrade();
+        let has_base_color = page.find_property("base-color").is_some();
+        let initial_color = if has_base_color {
+            page.property::<gdk::RGBA>("base-color")
+        } else {
+            gdk::RGBA::new(0.54, 0.36, 0.8, 1.0)
+        };
+        let color = Rc::new(Cell::new(initial_color));
+        let color_handler = has_base_color.then(|| {
+            let color = color.clone();
+            let drawing = drawing.downgrade();
+            page.connect_notify_local(Some("base-color"), move |page, _| {
+                color.set(page.property::<gdk::RGBA>("base-color"));
+                if let Some(drawing) = drawing.upgrade() {
+                    drawing.invalidate();
+                }
+            })
+        });
         drawing.set_draw_func({
             let kind = kind.clone();
+            let color = color.clone();
             let history = history.clone();
             move |_, cr, width, height| {
                 let Some(kind) = kind.get() else { return };
-                let color = weak_page
-                    .upgrade()
-                    .filter(|page| page.find_property("base-color").is_some())
-                    .map(|page| page.property::<gdk::RGBA>("base-color"))
-                    .unwrap_or_else(|| gdk::RGBA::new(0.54, 0.36, 0.8, 1.0));
                 draw(
                     cr,
                     f64::from(width),
                     f64::from(height),
-                    color,
+                    color.get(),
                     kind,
                     &history.borrow(),
                 );
+            }
+        });
+        let map_handler = drawing.connect_map({
+            let kind = kind.clone();
+            let axis = axis.downgrade();
+            let history = Rc::downgrade(&history);
+            move |drawing| {
+                if let (Some(kind), Some(axis), Some(history)) =
+                    (kind.get(), axis.upgrade(), history.upgrade())
+                {
+                    let text = kind.scale_label(kind.scale(&history.borrow()));
+                    if axis.text() != text {
+                        axis.set_text(&text);
+                    }
+                    drawing.invalidate();
+                }
             }
         });
 
@@ -211,8 +242,13 @@ impl GpuGraph {
                 if let Some(selected) = selected {
                     title.set_text(selected.title());
                     legend.set_visible(selected == Kind::Clocks);
-                    axis.set_text(&selected.scale_label(selected.scale(&history.borrow())));
-                    drawing.queue_draw();
+                    if drawing.is_mapped() {
+                        let text = selected.scale_label(selected.scale(&history.borrow()));
+                        if axis.text() != text {
+                            axis.set_text(&text);
+                        }
+                        drawing.invalidate();
+                    }
                 }
             }
         };
@@ -231,7 +267,7 @@ impl GpuGraph {
                 history
                     .borrow()
                     .bottom_choice
-                    .unwrap_or_else(|| if container.is_visible() { 0 } else { 2 }),
+                    .unwrap_or_else(|| if container.get_visible() { 0 } else { 2 }),
             );
             parent.append(&combo);
             (parent, combo)
@@ -249,7 +285,7 @@ impl GpuGraph {
                     2 => Some(Kind::Memory),
                     _ => None,
                 };
-                if choice.is_some() && !container.is_visible() {
+                if choice.is_some() && !container.get_visible() {
                     shown_from_hidden.set(true);
                     container.set_visible(true);
                 } else if choice.is_none() && shown_from_hidden.replace(false) {
@@ -267,7 +303,7 @@ impl GpuGraph {
         let visibility_handler = selector.as_ref().map(|(_, combo)| {
             let combo = combo.downgrade();
             container.connect_visible_notify(move |container| {
-                if !container.is_visible()
+                if !container.get_visible()
                     && let Some(combo) = combo.upgrade()
                 {
                     combo.set_selected(0);
@@ -286,6 +322,9 @@ impl GpuGraph {
             }
         });
         Some(Self {
+            page: page.clone(),
+            color_handler,
+            map_handler: Some(map_handler),
             native_caption,
             handler: Some(handler),
             container,
@@ -304,18 +343,27 @@ impl GpuGraph {
     }
 
     pub fn refresh(&self, history: &History) {
+        if !self.drawing.is_mapped() {
+            return;
+        }
         if let Some(kind) = self.kind.get() {
             let text = kind.scale_label(kind.scale(history));
             if self.axis.text() != text {
                 self.axis.set_text(&text);
             }
-            self.drawing.queue_draw();
+            self.drawing.invalidate();
         }
     }
 }
 
 impl Drop for GpuGraph {
     fn drop(&mut self) {
+        if let Some(handler) = self.color_handler.take() {
+            self.page.disconnect(handler);
+        }
+        if let Some(handler) = self.map_handler.take() {
+            self.drawing.disconnect(handler);
+        }
         if let Some(handler) = self.handler.take() {
             self.native_caption.disconnect(handler);
         }
