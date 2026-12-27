@@ -1142,6 +1142,41 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
+    fn fan_keeps_rotating_while_a_dialog_is_visible() {
+        use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+
+        gtk::test_synced(|| {
+            libadwaita::init().unwrap();
+            let fan = Fan::new();
+            let window = libadwaita::ApplicationWindow::builder()
+                .content(&fan.area)
+                .default_width(420)
+                .default_height(300)
+                .build();
+            let settings = window.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            window.present();
+            let dialog = libadwaita::Dialog::new();
+            dialog.present(Some(&window));
+            assert!(window.visible_dialog().is_some());
+            fan.set_speed(Some(2400.));
+            for _ in 0..4 {
+                gtk::test_widget_wait_for_draw(&window);
+            }
+            assert!(fan.rotor.angle.get() > 0.);
+            let scale = fan.rotor.image.borrow().as_ref().unwrap().scale;
+            assert_eq!(scale, fan.area.scale_factor() * 2);
+            fan.set_speed(Some(0.));
+            assert!(fan.rotor.tick.borrow().is_none());
+            dialog.force_close();
+            settings.set_gtk_enable_animations(animations);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn lighting_zone_selection_and_idle_frames() {
         gtk::test_synced(|| {
             libadwaita::init().unwrap();
