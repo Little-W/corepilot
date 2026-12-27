@@ -1311,10 +1311,7 @@ fn main() {
             // Main 125ms UI tick loop
             let st_tick = state.clone();
             let sh_tick = sh.clone();
-            let dash_t = dashboard_page.clone();
-            let insp_t = inspector_page.clone();
             let dev_t = devices_page.clone();
-            let bios_t = bios_page.clone();
             let bench_t = bench_page.clone();
             let pref_t = prefs_page.clone();
             let ctrl_t = controls_pages.clone();
@@ -1325,24 +1322,67 @@ fn main() {
             let tray_t = main_tray.clone();
             let control_edits_tick = control_edits.clone();
 
-            let app_tick = app_ref.clone();
-            let tray_pair = tray_slot_c.clone();
-            let mut prior_flags = None;
-            let mut next_sync = Instant::now();
-            let mut tray_check = Instant::now() + Duration::from_secs(5);
-            glib::timeout_add_local(Duration::from_millis(125), move || {
-                let events = st_tick.borrow().bridge.drain_events();
-                for ev in events {
-                    match ev {
-                        BridgeEvent::Disconnected(reason) => {
+            #[derive(PartialEq)]
+            struct MainMenuKey {
+                names: Vec<String>,
+                selected: String,
+                title: String,
+                available: bool,
+                can_capture: bool,
+                monitor: bool,
+                pending: bool,
+                auto_paused: bool,
+                updates_paused: bool,
+                recording: bool,
+                compact: bool,
+            }
+            #[derive(PartialEq)]
+            struct PowerMenuKey {
+                names: Vec<String>,
+                selected: String,
+                title: String,
+                available: bool,
+                restore_status: Option<String>,
+                working: bool,
+                ac: Option<bool>,
+                battery: Option<i64>,
+            }
+            thread_local! {
+                static EVENT_PUMP: RefCell<Option<Rc<dyn Fn()>>> = RefCell::default();
+            }
+            let pump_events: Rc<dyn Fn()> = {
+                let st_tick = state.clone();
+                let sh_tick = sh.clone();
+                let dash_t = dashboard_page.clone();
+                let insp_t = inspector_page.clone();
+                let dev_t = devices_page.clone();
+                let bios_t = bios_page.clone();
+                let pref_t = prefs_page.clone();
+                let ctrl_t = controls_pages.clone();
+                let dell_t = dell_pages.clone();
+                let gpu_t = gpu_page.clone();
+                let fw_t = firmware_page.clone();
+                let modes_t = modes_pages.clone();
+                let tray_t = main_tray.clone();
+                let control_edits_tick = control_edits.clone();
+                let app_tick = app_ref.clone();
+                let alert_tick = alert_tick.clone();
+                let push_policy = push_policy.clone();
+                Rc::new(move || {
+                    let events = st_tick.borrow().bridge.drain_events();
+                    for ev in events {
+                        match ev {
+                            BridgeEvent::Disconnected(reason) => {
                                 bios_t.update_settings(&Map::new());
-                            let mut st = st_tick.borrow_mut();
-                            st.power_owner.clear();
-                            st.working = false;
-                            st.pending = false;
-                            sh_tick.owner_lbl.set_text(&reason);
-                            sh_tick.retry_btn.set_visible(true);
-                        }
+                                let mut st = st_tick.borrow_mut();
+                                st.power_owner.clear();
+                                st.working = false;
+                                st.pending = false;
+                                if sh_tick.owner_lbl.text() != reason {
+                                    sh_tick.owner_lbl.set_text(&reason);
+                                }
+                                sh_tick.retry_btn.set_visible(true);
+                            }
                         BridgeEvent::Devices { latest, report } => {
                             let mut full_rep = report;
                             {
@@ -1690,7 +1730,30 @@ fn main() {
                             }
                         }
                     }
-                }
+                    }
+                })
+            };
+            EVENT_PUMP.with(|slot| slot.replace(Some(pump_events.clone())));
+            state.borrow().bridge.set_wake(|| {
+                glib::MainContext::default().invoke(|| {
+                    let pump = EVENT_PUMP.with(|slot| slot.borrow().clone());
+                    if let Some(pump) = pump {
+                        pump();
+                    }
+                });
+            });
+            let shutdown_pump = app_ref.clone();
+            shutdown_pump.connect_shutdown(|_| {
+                EVENT_PUMP.with(|slot| slot.take());
+            });
+            let tray_pair = tray_slot_c.clone();
+            let mut prior_flags = None;
+            let mut prior_main_menu: Option<MainMenuKey> = None;
+            let mut prior_power_menu: Option<PowerMenuKey> = None;
+            let mut next_sync = Instant::now();
+            let mut tray_check = Instant::now() + Duration::from_secs(5);
+            glib::timeout_add_local(Duration::from_millis(250), move || {
+                pump_events();
 
                 // Periodic sampling & Plasma panel sync
                 let now = Instant::now();
@@ -1921,26 +1984,43 @@ fn main() {
                     }
                     modes_t.set_status(&state.join("  ·  "));
                     let names = saved.keys().map(String::as_str).collect::<Vec<_>>();
+                    let name_keys = saved.keys().cloned().collect::<Vec<_>>();
                     let profiles = || TrayProfiles {
                         names: &names,
                         selected: (!selected.is_empty()).then_some(selected),
                         title: &title,
                         available: !blocked,
                     };
-                    let cb = dispatch.clone();
-                    tray_t.set_main_menu(
-                        &MainTrayMenu {
-                            profiles: profiles(),
-                            can_capture: can_capture(&st),
-                            monitor,
-                            pending: st.pending,
-                            auto_paused: flag("auto_paused"),
-                            updates_paused: st.paused,
-                            recording: st.recorder.is_some(),
-                            compact: sh_tick.summary(),
-                        },
-                        move |cmd| cb(cmd),
-                    );
+                    let main_key = MainMenuKey {
+                        names: name_keys.clone(),
+                        selected: selected.to_owned(),
+                        title: title.to_string(),
+                        available: !blocked,
+                        can_capture: can_capture(&st),
+                        monitor,
+                        pending: st.pending,
+                        auto_paused: flag("auto_paused"),
+                        updates_paused: st.paused,
+                        recording: st.recorder.is_some(),
+                        compact: sh_tick.summary(),
+                    };
+                    if prior_main_menu.as_ref() != Some(&main_key) {
+                        let cb = dispatch.clone();
+                        tray_t.set_main_menu(
+                            &MainTrayMenu {
+                                profiles: profiles(),
+                                can_capture: main_key.can_capture,
+                                monitor: main_key.monitor,
+                                pending: main_key.pending,
+                                auto_paused: main_key.auto_paused,
+                                updates_paused: main_key.updates_paused,
+                                recording: main_key.recording,
+                                compact: main_key.compact,
+                            },
+                            move |cmd| cb(cmd),
+                        );
+                        prior_main_menu = Some(main_key);
+                    }
                     if let Some((_, power)) = tray_pair.borrow_mut().as_mut() {
                         let enabled = cfg
                             .get("power_tray")
@@ -1949,27 +2029,41 @@ fn main() {
                         if enabled && power.is_none() {
                             let panel = quick_action.clone();
                             *power = Some(Tray::new(None, true, move |click| panel(click.x, click.y)));
+                            prior_power_menu = None;
                         } else if !enabled && let Some(t) = power.take() {
                             t.close();
+                            prior_power_menu = None;
                         }
                         if let Some(t) = power {
-                            let cb = dispatch.clone();
                             let status = sh_tick.status_lbl.text();
-                            t.set_power_menu(
-                                &PowerTrayMenu {
-                                    profiles: profiles(),
-                                    restore_status: (st.pending
-                                        && (st.temporary_fans || st.recovery))
-                                        .then_some(status.as_str()),
-                                    working: st.working,
-                                    ac: st.latest_sample.get("ac").and_then(Value::as_bool),
-                                    battery: st
-                                        .latest_sample
-                                        .get("battery")
-                                        .and_then(Value::as_f64),
-                                },
-                                move |cmd| cb(cmd),
-                            );
+                            let restore_status = (st.pending && (st.temporary_fans || st.recovery))
+                                .then(|| status.to_string());
+                            let ac = st.latest_sample.get("ac").and_then(Value::as_bool);
+                            let battery_f = st.latest_sample.get("battery").and_then(Value::as_f64);
+                            let power_key = PowerMenuKey {
+                                names: name_keys,
+                                selected: selected.to_owned(),
+                                title: title.to_string(),
+                                available: !blocked,
+                                restore_status: restore_status.clone(),
+                                working: st.working,
+                                ac,
+                                battery: battery_f.map(|v| v.round() as i64),
+                            };
+                            if prior_power_menu.as_ref() != Some(&power_key) {
+                                let cb = dispatch.clone();
+                                t.set_power_menu(
+                                    &PowerTrayMenu {
+                                        profiles: profiles(),
+                                        restore_status: restore_status.as_deref(),
+                                        working: st.working,
+                                        ac,
+                                        battery: battery_f,
+                                    },
+                                    move |cmd| cb(cmd),
+                                );
+                                prior_power_menu = Some(power_key);
+                            }
                         }
                     }
                 }
@@ -2096,24 +2190,34 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
     } else {
         tr("CorePilot 管理电源", "CorePilot manages power")
     };
-    shell.mode_lbl.set_text(&title);
-    shell.owner_lbl.set_text(&format!(
+    if shell.mode_lbl.text() != title {
+        shell.mode_lbl.set_text(&title);
+    }
+    let owner_txt = format!(
         "{detail}{}",
         if st.paused {
             tr("  ·  已暂停显示", "  ·  Updates paused")
         } else {
             ""
         }
-    ));
-    shell.mode_btn.set_tooltip_text(Some(&format!(
+    );
+    if shell.owner_lbl.text() != owner_txt {
+        shell.owner_lbl.set_text(&owner_txt);
+    }
+    let mode_tip = format!(
         "{title} · {detail}\n{msg}\n{}",
         tr("点击切换性能方案", "Click to switch profiles")
-    )));
+    );
+    if shell.mode_btn.tooltip_text().as_deref() != Some(mode_tip.as_str()) {
+        shell.mode_btn.set_tooltip_text(Some(&mode_tip));
+    }
     shell.retry_btn.set_visible(!active && ready && !st.working);
-    if active {
-        shell.power_icon.add_css_class("status-active")
-    } else {
-        shell.power_icon.remove_css_class("status-active")
+    if shell.power_icon.has_css_class("status-active") != active {
+        if active {
+            shell.power_icon.add_css_class("status-active");
+        } else {
+            shell.power_icon.remove_css_class("status-active");
+        }
     }
     // Transaction bar visibility & buttons
     let cur_page = shell.current();
@@ -2121,9 +2225,10 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         cur_page.as_str(),
         "frequency" | "power" | "voltage" | "cooling" | "dell" | "profiles"
     );
-    shell
-        .bar
-        .set_reveal_child(st.pending || (!shell.summary() && (has_edits || is_editable_page)));
+    let reveal_bar = st.pending || (!shell.summary() && (has_edits || is_editable_page));
+    if shell.bar.reveals_child() != reveal_bar {
+        shell.bar.set_reveal_child(reveal_bar);
+    }
 
     if st.pending {
         let left = st
@@ -2151,7 +2256,9 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
                 tr("设置试用中，剩余确认时间", "Confirm within")
             )
         };
-        shell.status_lbl.set_text(&txt);
+        if shell.status_lbl.text() != txt {
+            shell.status_lbl.set_text(&txt);
+        }
     } else {
         let warnings = ["warnings", "dell_warnings"]
             .into_iter()
@@ -2185,11 +2292,14 @@ fn sync_shell_status(state: &Rc<RefCell<AppState>>, shell: &Shell, has_edits: bo
         } else {
             tr("硬件控制已连接", "Hardware connected")
         };
-        shell.status_lbl.set_text(status);
+        if shell.status_lbl.text() != status {
+            shell.status_lbl.set_text(status);
+        }
     }
-    shell
-        .status_lbl
-        .set_tooltip_text(Some(&shell.status_lbl.text()));
+    let status_tip = shell.status_lbl.text();
+    if shell.status_lbl.tooltip_text().as_deref() != Some(status_tip.as_str()) {
+        shell.status_lbl.set_tooltip_text(Some(&status_tip));
+    }
 
     shell.apply_btn.set_visible(!st.pending);
     shell.apply_btn.set_sensitive(available && has_edits);

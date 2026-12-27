@@ -44,6 +44,20 @@ fn queue_poll(tx: &mpsc::Sender<WorkerCmd>, pending: &AtomicU8, peripherals: boo
     }
 }
 
+fn send_event(
+    tx: &mpsc::Sender<BridgeEvent>,
+    wake: &Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    wake_pending: &AtomicBool,
+    ev: BridgeEvent,
+) {
+    if tx.send(ev).is_ok()
+        && !wake_pending.swap(true, Ordering::AcqRel)
+        && let Some(cb) = wake.lock().unwrap().as_ref()
+    {
+        cb();
+    }
+}
+
 pub struct Bridge {
     ready: Arc<AtomicBool>,
     lease: Arc<Mutex<Option<UnixStream>>>,
@@ -53,6 +67,8 @@ pub struct Bridge {
     pending_poll: Arc<AtomicU8>,
     out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     event_rx: mpsc::Receiver<BridgeEvent>,
+    wake: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    wake_pending: Arc<AtomicBool>,
     board: Arc<Mutex<Map<String, Value>>>,
     latest: Arc<Mutex<Map<String, Value>>>,
     report: Arc<Mutex<Map<String, Value>>>,
@@ -92,6 +108,8 @@ impl Bridge {
         let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let pending_poll = Arc::new(AtomicU8::new(0));
+        let wake: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let wake_pending = Arc::new(AtomicBool::new(false));
         let out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
         let board = Arc::new(Mutex::new(Map::new()));
         let latest = Arc::new(Mutex::new(Map::new()));
@@ -103,6 +121,8 @@ impl Bridge {
         let net_sampling = sampling.clone();
         let net_stop = stop.clone();
         let net_events = event_tx.clone();
+        let net_wake = wake.clone();
+        let net_wake_pending = wake_pending.clone();
         let net_out = out_tx.clone();
         let net_board = board.clone();
         let net_prev = lease.clone();
@@ -116,6 +136,8 @@ impl Bridge {
                     &net_sampling,
                     &net_stop,
                     &net_events,
+                    &net_wake,
+                    &net_wake_pending,
                     &net_out,
                     &net_board,
                     &net_prev,
@@ -126,7 +148,12 @@ impl Bridge {
                 *net_out.lock().unwrap() = None;
                 net_board.lock().unwrap().clear();
                 if !net_stop.load(Ordering::Relaxed) {
-                    let _ = net_events.send(BridgeEvent::Disconnected(message(&err)));
+                    send_event(
+                        &net_events,
+                        &net_wake,
+                        &net_wake_pending,
+                        BridgeEvent::Disconnected(message(&err)),
+                    );
                     for _ in 0..30 {
                         if net_stop.load(Ordering::Relaxed) {
                             break;
@@ -141,6 +168,8 @@ impl Bridge {
         let bg_ready = ready.clone();
         let bg_stop = stop.clone();
         let bg_events = event_tx;
+        let bg_wake = wake.clone();
+        let bg_wake_pending = wake_pending.clone();
         let bg_board = board.clone();
         let bg_latest = latest.clone();
         let bg_report = report.clone();
@@ -167,7 +196,12 @@ impl Bridge {
                         let merged = merge_report(&details, &devs, (!b.is_empty()).then_some(&b));
                         *bg_latest.lock().unwrap() = devs.clone();
                         *bg_report.lock().unwrap() = merged.clone();
-                        let _ = bg_events.send(BridgeEvent::Devices { latest: devs, report: merged });
+                        send_event(
+                            &bg_events,
+                            &bg_wake,
+                            &bg_wake_pending,
+                            BridgeEvent::Devices { latest: devs, report: merged },
+                        );
                     }
                     WorkerCmd::Poll => {
                         let peripherals = bg_pending_poll.swap(0, Ordering::AcqRel) & POLL_PERIPHERALS != 0;
@@ -184,14 +218,24 @@ impl Bridge {
                             let merged = merge_report(&details, &devs, (!b.is_empty()).then_some(&b));
                             *bg_latest.lock().unwrap() = devs.clone();
                             *bg_report.lock().unwrap() = merged.clone();
-                            let _ = bg_events.send(BridgeEvent::Devices { latest: devs, report: merged });
+                            send_event(
+                                &bg_events,
+                                &bg_wake,
+                                &bg_wake_pending,
+                                BridgeEvent::Devices { latest: devs, report: merged },
+                            );
                         }
                         if !bg_ready.load(Ordering::Relaxed) {
                             let sample = fallback.sample();
                             if !bg_ready.load(Ordering::Relaxed) && !bg_stop.load(Ordering::Relaxed) {
                                 let mut m = Map::new();
                                 m.insert("sample".into(), sample);
-                                let _ = bg_events.send(BridgeEvent::Message(m));
+                                send_event(
+                                    &bg_events,
+                                    &bg_wake,
+                                    &bg_wake_pending,
+                                    BridgeEvent::Message(m),
+                                );
                             }
                         }
                     }
@@ -208,6 +252,8 @@ impl Bridge {
             pending_poll,
             out_tx,
             event_rx,
+            wake,
+            wake_pending,
             board,
             latest,
             report,
@@ -216,11 +262,16 @@ impl Bridge {
         }
     }
 
+    pub fn set_wake(&self, callback: impl Fn() + Send + Sync + 'static) {
+        *self.wake.lock().unwrap() = Some(Box::new(callback));
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
     }
 
     pub fn drain_events(&self) -> Vec<BridgeEvent> {
+        self.wake_pending.store(false, Ordering::Release);
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             out.push(ev);
@@ -294,6 +345,7 @@ impl Bridge {
 
     pub fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        *self.wake.lock().unwrap() = None;
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
         if let Some(h) = self.net_thread.take() {
             let _ = h.join();
@@ -317,6 +369,8 @@ fn run_socket_session(
     sampling: &AtomicBool,
     stop: &AtomicBool,
     events: &mpsc::Sender<BridgeEvent>,
+    wake: &Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    wake_pending: &AtomicBool,
     out_slot: &Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     board_slot: &Mutex<Map<String, Value>>,
     prev_fd: &Mutex<Option<UnixStream>>,
@@ -399,7 +453,12 @@ fn run_socket_session(
                     {
                         *board_slot.lock().unwrap() = b.clone();
                     }
-                    let _ = events.send(BridgeEvent::Message(localize_reply(obj)));
+                    send_event(
+                        events,
+                        wake,
+                        wake_pending,
+                        BridgeEvent::Message(localize_reply(obj)),
+                    );
                 }
                 if buf.len() > MAX_LINE_BYTES * 2 {
                     return tr("系统服务响应过长", "The service response is too large").into();

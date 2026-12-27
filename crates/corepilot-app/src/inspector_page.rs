@@ -492,8 +492,12 @@ impl LimitGroup {
             raw.as_deref().unwrap_or(tr("无法读取", "Unavailable")),
         );
         set(&self.current, current);
-        self.current
-            .set_css_classes(&["caption", if warning { "warning" } else { "dim-label" }]);
+        let style_class = if warning { "warning" } else { "dim-label" };
+        let other_class = if warning { "dim-label" } else { "warning" };
+        if !self.current.has_css_class(style_class) {
+            self.current.remove_css_class(other_class);
+            self.current.add_css_class(style_class);
+        }
         let history = history
             .into_iter()
             .flatten()
