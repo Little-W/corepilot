@@ -479,6 +479,7 @@ impl Service {
                     return Err("固件状态已改变，请重新读取后确认".into());
                 }
                 firmware::apply_settings(patch)?;
+                self.devices.invalidate_supply();
             } else {
                 let Some(rgb) = msg.get("rgb") else {
                     return Err("请指定四个灯区和 0 至 100 的灯效亮度".into());

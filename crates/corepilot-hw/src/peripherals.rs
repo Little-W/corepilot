@@ -81,10 +81,37 @@ fn percent(val: Option<f64>, total: Option<f64>) -> Option<f64> {
     Some(round_digits((100.0 * v / t).clamp(0.0, 100.0), 2))
 }
 
-fn sample_battery(path: &Path) -> Value {
+#[derive(Clone, Copy)]
+struct BatteryStatic {
+    voltage_min_design: Option<f64>,
+    energy_full: Option<f64>,
+    energy_full_design: Option<f64>,
+    charge_full: Option<f64>,
+    charge_full_design: Option<f64>,
+    cycles: Option<i64>,
+    charge_start: Option<i64>,
+    charge_end: Option<i64>,
+}
+
+impl BatteryStatic {
+    fn read(path: &Path) -> Self {
+        Self {
+            voltage_min_design: read_num(&path.join("voltage_min_design"), 1e6),
+            energy_full: read_num(&path.join("energy_full"), 1e6),
+            energy_full_design: read_num(&path.join("energy_full_design"), 1e6),
+            charge_full: read_num(&path.join("charge_full"), 1e6),
+            charge_full_design: read_num(&path.join("charge_full_design"), 1e6),
+            cycles: read_int(&path.join("cycle_count")),
+            charge_start: read_int(&path.join("charge_control_start_threshold")),
+            charge_end: read_int(&path.join("charge_control_end_threshold")),
+        }
+    }
+}
+
+fn sample_battery(path: &Path, cached: BatteryStatic) -> Value {
     let status = read_text(&path.join("status"));
     let volts = read_num(&path.join("voltage_now"), 1e6);
-    let nominal = read_num(&path.join("voltage_min_design"), 1e6).or(volts);
+    let nominal = cached.voltage_min_design.or(volts);
     let mut amps = first_num(path, &["current_now", "current_avg"], 1e6);
     let mut watts = first_num(path, &["power_now", "power_avg"], 1e6);
     if let Some(a) = amps {
@@ -107,9 +134,16 @@ fn sample_battery(path: &Path) -> Value {
             amps = Some(w / v);
         }
     }
-    let keys = ["now", "full", "full_design"];
-    let mut energy: [Option<f64>; 3] = keys.map(|k| read_num(&path.join(format!("energy_{k}")), 1e6));
-    let charge: [Option<f64>; 3] = keys.map(|k| read_num(&path.join(format!("charge_{k}")), 1e6));
+    let mut energy: [Option<f64>; 3] = [
+        read_num(&path.join("energy_now"), 1e6),
+        cached.energy_full,
+        cached.energy_full_design,
+    ];
+    let charge: [Option<f64>; 3] = [
+        read_num(&path.join("charge_now"), 1e6),
+        cached.charge_full,
+        cached.charge_full_design,
+    ];
     for i in 0..3 {
         if energy[i].is_none()
             && let (Some(ah), Some(nom)) = (charge[i], nominal)
@@ -157,12 +191,12 @@ fn sample_battery(path: &Path) -> Value {
         "wh": wh,
         "full_wh": full_wh,
         "design_wh": design_wh,
-        "cycles": read_int(&path.join("cycle_count")),
+        "cycles": cached.cycles,
         "seconds": seconds,
         "health": health,
         "wear": health.map(|h| round_digits(100.0 - h, 2)),
-        "charge_start": read_int(&path.join("charge_control_start_threshold")),
-        "charge_end": read_int(&path.join("charge_control_end_threshold")),
+        "charge_start": cached.charge_start,
+        "charge_end": cached.charge_end,
     })
 }
 
@@ -446,6 +480,7 @@ impl Drop for NvmlSession<'_> {
 
 fn query_nvidia_nvml(
     devices: &mut BTreeMap<String, Map<String, Value>>,
+    want_details: bool,
     want_limits: bool,
     want_reasons: bool,
 ) -> Result<(bool, bool), ()> {
@@ -473,13 +508,6 @@ fn query_nvidia_nvml(
         }
         queried_any = true;
         unsafe {
-            let mut name_buf = [0 as c_char; 96];
-            if (api.get_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == NVML_SUCCESS
-                && let Ok(name) = CStr::from_ptr(name_buf.as_ptr()).to_str()
-                && !name.trim().is_empty()
-            {
-                gpu.insert("name".into(), Value::String(name.trim().to_string()));
-            }
             let mut temp = 0 as c_uint;
             if (api.get_temp)(dev, 0, &mut temp) == NVML_SUCCESS {
                 gpu.insert("temp".into(), Value::from(temp as f64));
@@ -488,6 +516,16 @@ fn query_nvidia_nvml(
             if (api.get_util)(dev, &mut util) == NVML_SUCCESS {
                 gpu.insert("load".into(), Value::from(util.gpu as f64));
                 gpu.insert("memory_load".into(), Value::from(util.memory as f64));
+            }
+            if !want_details {
+                continue;
+            }
+            let mut name_buf = [0 as c_char; 96];
+            if (api.get_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == NVML_SUCCESS
+                && let Ok(name) = CStr::from_ptr(name_buf.as_ptr()).to_str()
+                && !name.trim().is_empty()
+            {
+                gpu.insert("name".into(), Value::String(name.trim().to_string()));
             }
             let mut gfx_clk = 0 as c_uint;
             if (api.get_clock)(dev, 0, &mut gfx_clk) == NVML_SUCCESS {
@@ -594,11 +632,23 @@ fn query_nvidia_nvml(
 
 struct FanEntry {
     input_path: PathBuf,
-    label_path: PathBuf,
-    max_path: PathBuf,
     channel: String,
-    label: Option<String>,
+    label: String,
     source: String,
+    max_rpm: Option<i64>,
+}
+
+fn filter_shadowed_fans(fans: Vec<FanEntry>) -> Vec<FanEntry> {
+    // alienware_wmi and dell_smm expose the same fan channels on Dell/Alienware
+    // laptops; drop shadowed dell_smm entries at scan time to avoid extra SMM traps.
+    let aw_channels: BTreeSet<String> = fans
+        .iter()
+        .filter(|f| f.source == "alienware_wmi")
+        .map(|f| f.channel.clone())
+        .collect();
+    fans.into_iter()
+        .filter(|f| f.source != "dell_smm" || !aw_channels.contains(&f.channel))
+        .collect()
 }
 
 struct HwmonCache {
@@ -648,23 +698,22 @@ impl HwmonCache {
             for path in entries {
                 let fname = path.file_name().unwrap().to_string_lossy();
                 let number = fname.split('_').next().unwrap_or("").to_string();
-                let label_path = hw.join(format!("{number}_label"));
-                let max_path = hw.join(format!("{number}_max"));
-                let label = read_text(&label_path);
+                let label = read_text(&hw.join(format!("{number}_label")))
+                    .unwrap_or_else(|| number.clone());
+                let max_rpm = read_int(&hw.join(format!("{number}_max")));
                 fans.push(FanEntry {
                     input_path: path,
-                    label_path,
-                    max_path,
                     channel: number,
                     label,
                     source: source.clone(),
+                    max_rpm,
                 });
             }
         }
         Self {
             scanned_at: Instant::now(),
             gpu_hwmons,
-            fans,
+            fans: filter_shadowed_fans(fans),
         }
     }
 }
@@ -706,9 +755,32 @@ impl GpuCache {
     }
 }
 
+fn policy_values(policies: &[PathBuf], name: &str) -> Vec<String> {
+    let set: BTreeSet<String> = policies.iter().filter_map(|p| read_text(&p.join(name))).collect();
+    set.into_iter().collect()
+}
+
+fn policy_choices(policies: &[PathBuf], name: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for line in policy_values(policies, name) {
+        for w in line.split_whitespace() {
+            set.insert(w.to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn join_opt(v: Vec<String>) -> Option<String> {
+    if v.is_empty() { None } else { Some(v.join(", ")) }
+}
+
 struct CpuPolicyCache {
     scanned_at: Instant,
     policies: Vec<PathBuf>,
+    driver: Option<String>,
+    governors: Vec<String>,
+    epp_choices: Vec<String>,
+    platform_profiles: Vec<String>,
 }
 
 impl CpuPolicyCache {
@@ -726,16 +798,26 @@ impl CpuPolicyCache {
             })
             .collect();
         policies.sort();
+        let driver = join_opt(policy_values(&policies, "scaling_driver"));
+        let governors = policy_choices(&policies, "scaling_available_governors");
+        let epp_choices = policy_choices(&policies, "energy_performance_available_preferences");
+        let platform_profiles: Vec<String> = read_text(Path::new("/sys/firmware/acpi/platform_profile_choices"))
+            .map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
         Self {
             scanned_at: Instant::now(),
             policies,
+            driver,
+            governors,
+            epp_choices,
+            platform_profiles,
         }
     }
 }
 
 struct SupplyCache {
     scanned_at: Instant,
-    entries: Vec<(PathBuf, String)>,
+    entries: Vec<(PathBuf, String, Option<BatteryStatic>)>,
 }
 
 impl SupplyCache {
@@ -755,7 +837,12 @@ impl SupplyCache {
             if let Some(kind) = read_text(&path.join("type"))
                 && (kind == "Battery" || matches!(kind.as_str(), "Mains" | "Wireless") || kind.starts_with("USB"))
             {
-                out.push((path, kind));
+                let static_info = if kind == "Battery" && read_int(&path.join("present")) != Some(0) {
+                    Some(BatteryStatic::read(&path))
+                } else {
+                    None
+                };
+                out.push((path, kind, static_info));
             }
         }
         Self {
@@ -768,7 +855,7 @@ impl SupplyCache {
         let mut stale = self.scanned_at.elapsed() >= SUPPLY_TTL;
         let mut batteries = Vec::new();
         let mut online = Vec::new();
-        for (path, kind) in &self.entries {
+        for (path, kind, static_info) in &self.entries {
             if kind == "Battery" {
                 let present = read_int(&path.join("present"));
                 if present == Some(0) {
@@ -778,7 +865,14 @@ impl SupplyCache {
                     stale = true;
                     continue;
                 }
-                batteries.push(sample_battery(path));
+                let cached = match static_info {
+                    Some(info) => *info,
+                    None => {
+                        stale = true;
+                        BatteryStatic::read(path)
+                    }
+                };
+                batteries.push(sample_battery(path, cached));
             } else if let Some(v) = read_int(&path.join("online")) {
                 if matches!(v, 0 | 1) {
                     online.push(v == 1);
@@ -792,22 +886,9 @@ impl SupplyCache {
     }
 }
 
-fn sample_cpu_with(policies: &[PathBuf]) -> Value {
+fn sample_cpu_with(cache: &CpuPolicyCache) -> Value {
     let cpu = Path::new("/sys/devices/system/cpu");
-    let values = |name: &str| -> Vec<String> {
-        let set: BTreeSet<String> = policies.iter().filter_map(|p| read_text(&p.join(name))).collect();
-        set.into_iter().collect()
-    };
-    let choices = |name: &str| -> Vec<String> {
-        let mut set = BTreeSet::new();
-        for line in values(name) {
-            for w in line.split_whitespace() {
-                set.insert(w.to_string());
-            }
-        }
-        set.into_iter().collect()
-    };
-    let join_opt = |v: Vec<String>| if v.is_empty() { None } else { Some(v.join(", ")) };
+    let policies = &cache.policies;
     let min_mhz = policies
         .iter()
         .filter_map(|p| read_num(&p.join("scaling_min_freq"), 1000.0))
@@ -827,21 +908,17 @@ fn sample_cpu_with(policies: &[PathBuf]) -> Value {
             _ => None,
         },
     };
-    let acpi = Path::new("/sys/firmware/acpi");
-    let pp_choices: Vec<String> = read_text(&acpi.join("platform_profile_choices"))
-        .map(|s| s.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default();
     json!({
-        "driver": join_opt(values("scaling_driver")),
-        "governor": join_opt(values("scaling_governor")),
-        "epp": join_opt(values("energy_performance_preference")),
-        "platform_profile": read_text(&acpi.join("platform_profile")),
+        "driver": cache.driver,
+        "governor": join_opt(policy_values(policies, "scaling_governor")),
+        "epp": join_opt(policy_values(policies, "energy_performance_preference")),
+        "platform_profile": read_text(Path::new("/sys/firmware/acpi/platform_profile")),
         "min_mhz": min_mhz,
         "max_mhz": max_mhz,
         "turbo": turbo,
-        "governors": choices("scaling_available_governors"),
-        "epp_choices": choices("energy_performance_available_preferences"),
-        "platform_profiles": pp_choices,
+        "governors": cache.governors,
+        "epp_choices": cache.epp_choices,
+        "platform_profiles": cache.platform_profiles,
     })
 }
 
@@ -900,7 +977,11 @@ impl Peripherals {
         None
     }
 
-    fn sample_nvidia(&mut self, devices: &mut BTreeMap<String, Map<String, Value>>) {
+    pub fn invalidate_supply(&mut self) {
+        self.supply_cache = None;
+    }
+
+    fn sample_nvidia(&mut self, devices: &mut BTreeMap<String, Map<String, Value>>, want_details: bool) {
         let has_nv = devices.values().any(|g| {
             g.get("vendor").and_then(Value::as_str) == Some("NVIDIA")
                 && g.get("driver").and_then(Value::as_str) == Some("nvidia")
@@ -917,9 +998,9 @@ impl Peripherals {
             return;
         }
         let now = self.now();
-        let limits = now >= self.limits_retry;
-        let reasons = now >= self.reasons_retry;
-        if let Ok((lim_unsup, rsn_unsup)) = query_nvidia_nvml(devices, limits, reasons) {
+        let limits = want_details && now >= self.limits_retry;
+        let reasons = want_details && now >= self.reasons_retry;
+        if let Ok((lim_unsup, rsn_unsup)) = query_nvidia_nvml(devices, want_details, limits, reasons) {
             if lim_unsup {
                 self.limits_retry = now + 300.0;
             }
@@ -960,13 +1041,13 @@ impl Peripherals {
         self.sample_devices(true)
     }
 
-    /// Automation uses GPU load and temperature only. Leave the per-client
-    /// memory inventory to the desktop user.
+    /// Automation uses GPU load and temperature only. Skip fans, batteries, AC,
+    /// CPU policy reads, per-client GPU memory inventory, and extra NVML fields.
     pub fn sample_for_rules(&mut self) -> Value {
         self.sample_devices(false)
     }
 
-    fn sample_devices(&mut self, include_shared_memory: bool) -> Value {
+    fn sample_devices(&mut self, include_details: bool) -> Value {
         self.previous = std::mem::take(&mut self.counters);
         let refreshed_gpus = self
             .gpu_cache
@@ -1023,28 +1104,21 @@ impl Peripherals {
                 }
             }
         }
-        for entry in &hwmon_cache.fans {
-            let Some(rpm) = read_int(&entry.input_path).filter(|&v| v >= 0) else {
-                if !entry.input_path.exists() {
-                    hwmon_stale = true;
-                }
-                continue;
-            };
-            let label = entry
-                .label
-                .clone()
-                .or_else(|| read_text(&entry.label_path))
-                .unwrap_or_else(|| entry.channel.clone());
-            let max_rpm = read_int(&entry.max_path);
-            fans.push((
-                entry.channel.clone(),
-                json!({
-                    "name": label,
+        if include_details {
+            for entry in &hwmon_cache.fans {
+                let Some(rpm) = read_int(&entry.input_path).filter(|&v| v >= 0) else {
+                    if !entry.input_path.exists() {
+                        hwmon_stale = true;
+                    }
+                    continue;
+                };
+                fans.push(json!({
+                    "name": entry.label,
                     "rpm": rpm,
                     "source": entry.source,
-                    "max_rpm": max_rpm,
-                }),
-            ));
+                    "max_rpm": entry.max_rpm,
+                }));
+            }
         }
         if !hwmon_stale {
             self.hwmon_cache = Some(hwmon_cache);
@@ -1088,7 +1162,7 @@ impl Peripherals {
                 gpu.insert("memory_load".into(), Value::from(v));
             }
             if gpu.get("shared_memory") == Some(&Value::Bool(true)) {
-                if include_shared_memory {
+                if include_details {
                     gpu.insert("memory_used".into(), Value::from(self.shared.sample(&pci, &dev)));
                 }
             } else {
@@ -1116,44 +1190,35 @@ impl Peripherals {
         self.gpu_cache = Some(gpu_cache);
 
         if self.now() >= self.retry {
-            self.sample_nvidia(&mut devices);
+            self.sample_nvidia(&mut devices, include_details);
         }
 
-        let aw_channels: BTreeSet<String> = fans
-            .iter()
-            .filter(|(_, f)| f.get("source").and_then(Value::as_str) == Some("alienware_wmi"))
-            .map(|(ch, _)| ch.clone())
-            .collect();
-        let filtered_fans: Vec<Value> = fans
-            .into_iter()
-            .filter(|(ch, f)| {
-                f.get("source").and_then(Value::as_str) != Some("dell_smm") || !aw_channels.contains(ch)
-            })
-            .map(|(_, f)| f)
-            .collect();
-
-        if self.supply_cache.is_none() {
-            self.supply_cache = Some(SupplyCache::scan());
-        }
-        let ((batteries, ac), supply_stale) = self.supply_cache.as_ref().unwrap().read();
-        if supply_stale {
-            self.supply_cache = Some(SupplyCache::scan());
-        }
-
-        if self
-            .cpu_cache
-            .as_ref()
-            .is_none_or(|c| c.scanned_at.elapsed() >= DISCOVERY_TTL)
-        {
-            self.cpu_cache = Some(CpuPolicyCache::scan());
-        }
-        let cpu_info = sample_cpu_with(&self.cpu_cache.as_ref().unwrap().policies);
+        let (batteries, ac, cpu_info) = if include_details {
+            if self.supply_cache.is_none() {
+                self.supply_cache = Some(SupplyCache::scan());
+            }
+            let ((batteries, ac), supply_stale) = self.supply_cache.as_ref().unwrap().read();
+            if supply_stale {
+                self.supply_cache = Some(SupplyCache::scan());
+            }
+            if self
+                .cpu_cache
+                .as_ref()
+                .is_none_or(|c| c.scanned_at.elapsed() >= DISCOVERY_TTL)
+            {
+                self.cpu_cache = Some(CpuPolicyCache::scan());
+            }
+            let cpu_info = sample_cpu_with(self.cpu_cache.as_ref().unwrap());
+            (batteries, ac, cpu_info)
+        } else {
+            (Vec::new(), None, json!({}))
+        };
 
         let first_bat = batteries.first().cloned().unwrap_or(Value::Null);
         let gpus: Vec<Value> = devices.into_values().map(Value::Object).collect();
         json!({
             "gpus": gpus,
-            "fans": filtered_fans,
+            "fans": fans,
             "ac": ac,
             "cpu": cpu_info,
             "batteries": batteries,
@@ -1165,6 +1230,74 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_shadowed_fans_drops_only_overlapped_dell_smm_channels() {
+        let mk = |channel: &str, source: &str| FanEntry {
+            input_path: PathBuf::from(format!("/sys/class/hwmon/hwmon0/{channel}_input")),
+            channel: channel.into(),
+            label: channel.into(),
+            source: source.into(),
+            max_rpm: Some(5000),
+        };
+        let filtered = filter_shadowed_fans(vec![
+            mk("fan1", "alienware_wmi"),
+            mk("fan1", "dell_smm"),
+            mk("fan2", "dell_smm"),
+            mk("fan1", "other_hwmon"),
+        ]);
+        let kept: Vec<(&str, &str)> = filtered
+            .iter()
+            .map(|f| (f.channel.as_str(), f.source.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                ("fan1", "alienware_wmi"),
+                ("fan2", "dell_smm"),
+                ("fan1", "other_hwmon"),
+            ]
+        );
+    }
+
+    #[test]
+    fn battery_static_reuses_cached_fields_while_live_readings_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path();
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        fs::write(bat.join("capacity"), "80\n").unwrap();
+        fs::write(bat.join("voltage_now"), "12000000\n").unwrap();
+        fs::write(bat.join("voltage_min_design"), "11400000\n").unwrap();
+        fs::write(bat.join("energy_now"), "40000000\n").unwrap();
+        fs::write(bat.join("energy_full"), "50000000\n").unwrap();
+        fs::write(bat.join("energy_full_design"), "60000000\n").unwrap();
+        fs::write(bat.join("cycle_count"), "12\n").unwrap();
+        fs::write(bat.join("charge_control_start_threshold"), "50\n").unwrap();
+        fs::write(bat.join("charge_control_end_threshold"), "80\n").unwrap();
+
+        let cached = BatteryStatic::read(bat);
+        fs::write(bat.join("capacity"), "79\n").unwrap();
+        fs::write(bat.join("charge_control_end_threshold"), "90\n").unwrap();
+        let sampled = sample_battery(bat, cached);
+        assert_eq!(sampled["percent"], 79.0);
+        assert_eq!(sampled["charge_start"], 50);
+        assert_eq!(sampled["charge_end"], 80);
+        assert_eq!(sampled["cycles"], 12);
+        assert_eq!(sampled["full_wh"], 50.0);
+        assert_eq!(sampled["design_wh"], 60.0);
+    }
+
+    #[test]
+    fn sample_for_rules_returns_gpus_without_aux_details() {
+        let mut periph = Peripherals::new();
+        let sample = periph.sample_for_rules();
+        assert!(sample["gpus"].is_array());
+        assert_eq!(sample["fans"], json!([]));
+        assert_eq!(sample["batteries"], json!([]));
+        assert!(sample["battery"].is_null());
+        assert!(sample["ac"].is_null());
+        assert_eq!(sample["cpu"], json!({}));
+    }
 
     #[test]
     fn repeated_peripheral_samples_close_nvidia_handles_and_keep_fds_stable() {
