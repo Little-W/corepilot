@@ -529,18 +529,22 @@ Item {
 
     component ActionButton: PlasmaComponents3.Button {
         id: action
+        property alias labelColor: actionLabel.color
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         implicitHeight: 34
         padding: 0
-        opacity: enabled ? 1 : 0.5
         contentItem: PanelText {
+            id: actionLabel
             text: action.text
+            color: action.enabled ? Kirigami.Theme.textColor : panel.secondary
+            opacity: 1
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
             radius: 9
+            opacity: action.enabled ? 1 : 0.5
             color: Qt.alpha(panel.ink, action.down ? 0.2 : action.hovered ? 0.14 : 0.09)
             border.color: action.visualFocus ? panel.accent : "transparent"
         }
@@ -746,6 +750,7 @@ Item {
                 spacing: 8
                 ActionButton {
                     objectName: "autoFansButton"
+                    labelColor: panel.ink
                     visible: panel.showFanActions
                     text: {
                         if (panel.cpuReading < 0 && panel.gpuReading >= 0)

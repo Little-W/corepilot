@@ -222,6 +222,22 @@ Item {
             compare(fanRequests()[1], {cpu: 0, seconds: 0})
         }
 
+        function test_disabledFanActionText() {
+            const button = control("autoFansButton")
+            verify(button.enabled)
+            fuzzyCompare(button.contentItem.color, panel.ink, 1 / 255)
+            state({cpu: 0, gpu: 0})
+            verify(!button.enabled)
+            compare(button.contentItem.text, "双风扇自动")
+            compare(button.opacity * button.contentItem.opacity, 1)
+            fuzzyCompare(button.contentItem.color, panel.ink, 1 / 255)
+            mouseClick(button)
+            compare(fanRequests().length, 0)
+            state({gpu: 72})
+            verify(button.enabled)
+            fuzzyCompare(button.contentItem.color, panel.ink, 1 / 255)
+        }
+
         function test_autoAndRestore() {
             state({gpu: 72, temporary: true, pending: true, fanDuration: 300})
             mouseClick(control("autoFansButton"))
