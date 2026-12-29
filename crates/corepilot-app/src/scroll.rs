@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Wheel motion on the GTK frame clock. Touchpad scrolling stays with GTK.
+//! libadwaita wheel animation. Touchpad scrolling stays with GTK.
 
 use crate::shell::{APPS, SERVICES};
-use gtk4::{self as gtk, gdk, glib, prelude::*};
+use adw::prelude::*;
+use gtk4::{self as gtk, gdk, glib};
 use libadwaita as adw;
 use std::{cell::RefCell, rc::Rc, time::Duration};
-
-const WHEEL_US: i64 = 200_000;
-const FAST_WHEEL_US: i64 = 160_000;
-const MAX_FRAME_US: i64 = 25_000;
 
 #[derive(Debug, PartialEq)]
 enum Route {
     Native,
-    Animate,
+    Wheel,
     Edge(f64),
 }
 
@@ -47,172 +44,24 @@ impl Viewport {
         if delta < 0.0 { self.lower } else { self.end() }
     }
 
-    fn route(self, delta: f64, unit: gdk::ScrollUnit, enabled: bool) -> Route {
+    fn wheel_step(self) -> f64 {
+        // Logical pixels per detent. Keep at least two thirds of a short viewport in view.
+        120.0_f64.min(self.page / 3.0)
+    }
+
+    fn route(self, delta: f64, unit: gdk::ScrollUnit) -> Route {
         let edge = self.edge(delta);
         let wheel = unit == gdk::ScrollUnit::Wheel;
         // Consume excess travel only at the outermost boundary so a reversal
         // can move immediately without waiting for GTK's overscroll animation.
         if self.value == edge || (!wheel && delta.abs() >= (edge - self.value).abs()) {
             Route::Edge(edge)
-        } else if wheel && enabled && self.page > 0.0 {
-            Route::Animate
+        } else if wheel && self.page > 0.0 {
+            // AdwAnimation applies the same target immediately when animations are disabled.
+            Route::Wheel
         } else {
             Route::Native
         }
-    }
-}
-
-/// Wheel motion in logical pixels. A new step extends the target and starts
-/// a Hermite segment with the current position and velocity.
-struct Motion {
-    position: f64,
-    velocity: f64,
-    origin: f64,
-    tangent: f64,
-    destination: f64,
-    frame_us: i64,
-    input_us: i64,
-    elapsed_us: i64,
-    duration_us: i64,
-    last_delta: f64,
-    direction: f64,
-    painted: f64,
-    content_end: f64,
-    integral_rows: bool,
-}
-
-impl Motion {
-    fn new(view: Viewport, now: i64, integral_rows: bool) -> Self {
-        Self {
-            position: view.value,
-            velocity: 0.0,
-            origin: view.value,
-            tangent: 0.0,
-            destination: view.value,
-            frame_us: now,
-            input_us: now,
-            elapsed_us: 0,
-            duration_us: WHEEL_US,
-            last_delta: 0.0,
-            direction: 0.0,
-            painted: view.value,
-            content_end: view.upper,
-            integral_rows,
-        }
-    }
-
-    fn advance(&mut self, now: i64) {
-        if now <= self.frame_us {
-            return;
-        }
-        self.elapsed_us += (now - self.frame_us).min(MAX_FRAME_US);
-        self.frame_us = now;
-        if self.elapsed_us >= self.duration_us {
-            self.position = self.destination;
-            self.velocity = 0.0;
-            return;
-        }
-        let t = self.elapsed_us as f64 / self.duration_us as f64;
-        let u = 1.0 - t;
-        let distance = self.destination - self.origin;
-        // Blend cubic and quintic smoothstep equally from rest. Fade out
-        // the quintic as incoming momentum approaches the average speed.
-        let soft = 0.5
-            * (distance.abs() - self.tangent.abs())
-                .max(0.0)
-                .copysign(distance);
-        let cubic = distance - soft;
-        let smooth = t * t * (3.0 - 2.0 * t);
-        let smoother = t * t * t * (10.0 + t * (6.0 * t - 15.0));
-        self.position = self.origin + cubic * smooth + soft * smoother + self.tangent * t * u * u;
-        self.velocity = u
-            * (6.0 * t * (cubic + 5.0 * soft * t * u) + self.tangent * (1.0 - 3.0 * t))
-            / self.duration_us as f64;
-    }
-
-    /// GTK can move a virtual list's visible row while refining height estimates.
-    /// Keep the outstanding wheel distance when the adjustment follows that row.
-    fn follow_layout(&mut self, view: Viewport) -> bool {
-        let shift = view.value - self.painted;
-        if !self.integral_rows {
-            return shift == 0.0;
-        }
-        let resized = (view.upper - self.content_end).abs();
-        self.content_end = view.upper;
-        if resized > 0.0 && shift.abs() <= resized + 1.0 {
-            self.position += shift;
-            self.origin += shift;
-            self.destination += shift;
-            self.painted = view.value;
-            return true;
-        }
-        shift.abs() <= 1.0
-    }
-
-    fn wheel(&mut self, view: Viewport, delta: f64, now: i64, running: bool) {
-        let reverse = self.last_delta * delta < 0.0;
-        if reverse || !running || !self.follow_layout(view) {
-            // A virtual list paints whole pixels. Preserve the unpainted fraction
-            // between gestures as long as the user continues in the same direction.
-            let carry = if !running && !reverse && self.integral_rows && view.value == self.painted
-            {
-                self.destination - self.painted
-            } else {
-                0.0
-            };
-            *self = Self::new(view, now, self.integral_rows);
-            self.destination += carry;
-        }
-        self.advance(now);
-        // Closely spaced wheel events need less time to settle. Events within
-        // the same frame share one segment and add their full travel.
-        let interval = now - self.input_us;
-        if reverse && running {
-            self.duration_us = FAST_WHEEL_US;
-        } else if self.last_delta != 0.0 && interval > 0 {
-            self.duration_us = FAST_WHEEL_US + interval.min(WHEEL_US - FAST_WHEEL_US);
-        }
-        self.input_us = now;
-        self.last_delta = delta;
-        self.destination = view.clamp(self.destination + delta * view.page.powf(2.0 / 3.0));
-        self.direction = self.destination - view.value;
-        self.origin = self.position;
-        self.elapsed_us = 0;
-        let distance = self.destination - self.origin;
-        // With zero terminal velocity, slopes in [0, 3] give monotone motion.
-        self.tangent = if distance * self.velocity > 0.0 {
-            (self.velocity.abs() * self.duration_us as f64)
-                .min(3.0 * distance.abs())
-                .copysign(distance)
-        } else {
-            0.0
-        };
-    }
-
-    fn frame(&mut self, view: Viewport, now: i64, animations: bool) -> (f64, bool) {
-        self.advance(now);
-        let target = view.clamp(self.destination);
-        let mut done = !animations
-            || self.elapsed_us >= self.duration_us
-            || self.direction * (target - self.position) <= 0.0;
-        if done {
-            self.destination = target;
-        }
-        let mut value = if done {
-            self.destination
-        } else {
-            view.clamp(self.position)
-        };
-        if self.integral_rows && value > view.lower && value < view.end() {
-            value = view.clamp(value.round_ties_even());
-            done |= self.destination > view.lower
-                && self.destination < view.end()
-                && value == self.destination.round_ties_even();
-        }
-        if (value - self.painted) * self.direction > 0.0 {
-            self.painted = value;
-        }
-        (self.painted, done)
     }
 }
 
@@ -276,7 +125,141 @@ fn find_area(
 struct Gesture {
     area: glib::WeakRef<gtk::ScrolledWindow>,
     adjustment: glib::WeakRef<gtk::Adjustment>,
-    motion: Motion,
+    animation: adw::SpringAnimation,
+    integral_rows: bool,
+    last_delta: f64,
+    pending: Option<f64>,
+    origin: f64,
+    painted: f64,
+    upper: f64,
+}
+
+impl Gesture {
+    fn new(driver: &Rc<Driver>, area: &gtk::ScrolledWindow, adj: &gtk::Adjustment) -> Self {
+        let weak = Rc::downgrade(driver);
+        let target = adw::CallbackAnimationTarget::new(move |distance| {
+            if let Some(driver) = weak.upgrade() {
+                driver.apply_distance(distance);
+            }
+        });
+        // AdwCarousel's critically damped scroll parameters, in logical pixels.
+        let params = adw::SpringParams::new(1.0, 0.5, 500.0);
+        let animation = adw::SpringAnimation::new(area, 0.0, 0.0, params, target);
+        animation.set_clamp(true);
+        animation.set_epsilon(0.5);
+        let weak = Rc::downgrade(driver);
+        animation.connect_value_notify(move |spring| {
+            if let Some(driver) = weak.upgrade() {
+                let extend = driver
+                    .gesture
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|g| g.extend(spring));
+                if extend {
+                    spring.play();
+                }
+            }
+        });
+        let weak = Rc::downgrade(driver);
+        animation.connect_done(move |_| {
+            if let Some(driver) = weak.upgrade() {
+                driver.sync_tables();
+            }
+        });
+        Self {
+            area: area.downgrade(),
+            adjustment: adj.downgrade(),
+            animation,
+            integral_rows: area.child().is_some_and(|w| {
+                w.is::<gtk::ColumnView>() || w.is::<gtk::GridView>() || w.is::<gtk::ListView>()
+            }),
+            last_delta: 0.0,
+            pending: None,
+            origin: adj.value(),
+            painted: adj.value(),
+            upper: adj.upper(),
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.animation.state() == adw::AnimationState::Playing
+    }
+
+    // Virtual lists refine their row heights as they scroll. Shift the origin
+    // with the visible row, but let independent scrollbar changes take over.
+    fn follow_layout(&mut self, view: Viewport) -> bool {
+        let shift = view.value - self.painted;
+        if !self.integral_rows {
+            return shift == 0.0;
+        }
+        let resized = (view.upper - self.upper).abs();
+        self.upper = view.upper;
+        if resized > 0.0 && shift.abs() <= resized + 1.0 {
+            self.origin += shift;
+            self.painted = view.value;
+            return true;
+        }
+        shift.abs() <= 1.0
+    }
+
+    fn retarget(&mut self, view: Viewport, delta: f64) -> bool {
+        let step = delta * view.wheel_step();
+        let mut target = view.value;
+        if self.last_delta * delta > 0.0 && self.follow_layout(view) {
+            if self.playing() {
+                // Let the current frame advance even when wheel events arrive
+                // faster than the display refreshes.
+                let distance = self.pending.unwrap_or_else(|| self.animation.value_to());
+                self.pending = Some(view.clamp(self.origin + distance + step) - self.origin);
+                return false;
+            }
+            if self.integral_rows && view.value == self.painted {
+                // Carry subpixel wheel steps across completed gestures.
+                target = self.origin + self.animation.value_to();
+            }
+        }
+        self.pending = None;
+        self.last_delta = delta;
+        self.origin = view.value;
+        self.painted = view.value;
+        self.upper = view.upper;
+        self.animation.set_initial_velocity(0.0);
+        self.animation
+            .set_value_to(view.clamp(target + step) - view.value);
+        true
+    }
+
+    fn extend(&mut self, spring: &adw::SpringAnimation) -> bool {
+        if spring != &self.animation {
+            return false;
+        }
+        let Some(target) = self.pending.take() else {
+            return false;
+        };
+        if target == spring.value_to() {
+            return false;
+        }
+        let distance = spring.value();
+        self.origin += distance;
+        spring.set_initial_velocity(spring.velocity());
+        spring.set_value_to(target - distance);
+        true
+    }
+
+    fn position(&mut self, distance: f64) -> Option<(gtk::Adjustment, f64)> {
+        let area = self.area.upgrade()?;
+        let adj = self.adjustment.upgrade()?;
+        let view = Viewport::read(&adj);
+        if !area.is_mapped() || !self.follow_layout(view) {
+            return None;
+        }
+        let mut value = view.clamp(self.origin + distance);
+        if self.integral_rows && value > view.lower && value < view.end() {
+            value = view.clamp(value.round_ties_even());
+        }
+        self.painted = value;
+        Some((adj, value))
+    }
 }
 
 struct NativeScroll {
@@ -289,7 +272,6 @@ struct Driver {
     window: glib::WeakRef<gtk::Window>,
     stack: glib::WeakRef<adw::ViewStack>,
     gesture: RefCell<Option<Gesture>>,
-    tick: RefCell<Option<gtk::TickCallbackId>>,
     native: RefCell<Option<NativeScroll>>,
     native_timer: RefCell<Option<glib::SourceId>>,
 }
@@ -301,7 +283,9 @@ impl Driver {
         };
         let visible = win.is_mapped()
             && matches!(stack.visible_child_name().as_deref(), Some(APPS | SERVICES));
-        let defer = !visible || self.tick.borrow().is_some() || self.native.borrow().is_some();
+        let defer = !visible
+            || self.gesture.borrow().as_ref().is_some_and(Gesture::playing)
+            || self.native.borrow().is_some();
         if win.property::<bool>("wheel-scrolling") != defer {
             win.set_property("wheel-scrolling", defer);
         }
@@ -370,41 +354,25 @@ impl Driver {
     }
 
     fn cancel(&self) {
-        self.gesture.take();
-        if let Some(id) = self.tick.take() {
-            id.remove();
+        if let Some(gesture) = self.gesture.take() {
+            gesture.animation.pause();
             self.sync_tables();
         }
     }
 
-    fn frame(&self, time: i64) -> glib::ControlFlow {
-        if let Some(mut gesture) = self.gesture.take()
-            && let Some(area) = gesture.area.upgrade()
-            && area.is_mapped()
-            && let Some(adj) = gesture.adjustment.upgrade()
-        {
-            let view = Viewport::read(&adj);
-            if gesture.motion.follow_layout(view) {
-                let last = gesture.motion.painted;
-                let (value, done) =
-                    gesture
-                        .motion
-                        .frame(view, time, area.settings().is_gtk_enable_animations());
-                if last != value {
-                    adj.set_value(value);
-                    gesture.motion.painted = adj.value();
-                }
-                if !done || gesture.motion.integral_rows {
-                    self.gesture.replace(Some(gesture));
-                }
-                if !done {
-                    return glib::ControlFlow::Continue;
-                }
+    fn apply_distance(&self, distance: f64) {
+        let position = self
+            .gesture
+            .borrow_mut()
+            .as_mut()
+            .and_then(|g| g.position(distance));
+        if let Some((adj, value)) = position {
+            if adj.value() != value {
+                adj.set_value(value);
             }
+        } else {
+            self.cancel();
         }
-        self.tick.take();
-        self.sync_tables();
-        glib::ControlFlow::Break
     }
 
     fn start(
@@ -414,44 +382,33 @@ impl Driver {
         delta: f64,
     ) -> bool {
         let view = Viewport::read(adj);
-        let Some(win) = self.window.upgrade() else {
-            return false;
-        };
-        let Some(clock) = win.frame_clock() else {
-            return false;
-        };
-        if view.page <= 0.0 || view.end() <= view.lower || !delta.is_finite() || delta == 0.0 {
+        if !area.is_mapped()
+            || view.page <= 0.0
+            || view.end() <= view.lower
+            || !delta.is_finite()
+            || delta == 0.0
+        {
             return false;
         }
-        let now = clock.frame_time();
-        let mut gesture = self
-            .gesture
-            .take()
-            .filter(|g| {
-                g.adjustment.upgrade().as_ref() == Some(adj)
-                    && g.area.upgrade().as_ref() == Some(area)
-            })
-            .unwrap_or_else(|| {
-                let integral = area.child().is_some_and(|w| {
-                    w.is::<gtk::ColumnView>() || w.is::<gtk::GridView>() || w.is::<gtk::ListView>()
-                });
-                Gesture {
-                    area: area.downgrade(),
-                    adjustment: adj.downgrade(),
-                    motion: Motion::new(view, now, integral),
+        let mut gesture = match self.gesture.take() {
+            Some(g)
+                if g.adjustment.upgrade().as_ref() == Some(adj)
+                    && g.area.upgrade().as_ref() == Some(area) =>
+            {
+                g
+            }
+            old => {
+                if let Some(g) = old {
+                    g.animation.pause();
                 }
-            });
-        let running = self.tick.borrow().is_some();
-        gesture.motion.wheel(view, delta, now, running);
-        if gesture.motion.direction == 0.0 {
-            self.cancel();
-            return true;
-        }
+                Gesture::new(self, area, adj)
+            }
+        };
+        let restart = gesture.retarget(view, delta);
+        let animation = gesture.animation.clone();
         self.gesture.replace(Some(gesture));
-        if !running {
-            let driver = self.clone();
-            let id = win.add_tick_callback(move |_, clock| driver.frame(clock.frame_time()));
-            self.tick.replace(Some(id));
+        if restart {
+            animation.play();
             self.sync_tables();
         }
         true
@@ -490,10 +447,8 @@ impl Driver {
             self.cancel();
             return glib::Propagation::Proceed;
         };
-        let route =
-            Viewport::read(&adj).route(delta, c.unit(), area.settings().is_gtk_enable_animations());
-        match route {
-            Route::Animate if self.start(&area, &adj, delta) => {
+        match Viewport::read(&adj).route(delta, c.unit()) {
+            Route::Wheel if self.start(&area, &adj, delta) => {
                 self.cancel_native();
                 glib::Propagation::Stop
             }
@@ -537,7 +492,6 @@ fn attach(win: &gtk::Window) -> Rc<Driver> {
         window: win.downgrade(),
         stack: glib::WeakRef::new(),
         gesture: RefCell::default(),
-        tick: RefCell::default(),
         native: RefCell::default(),
         native_timer: RefCell::default(),
     });
@@ -552,11 +506,7 @@ fn attach(win: &gtk::Window) -> Rc<Driver> {
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
     let d = driver.clone();
-    press.connect_pressed(move |_, _, _, _| {
-        if d.tick.borrow().is_some() {
-            d.cancel()
-        }
-    });
+    press.connect_pressed(move |_, _, _, _| d.cancel());
     win.add_controller(press);
     let d = driver.clone();
     win.connect_unmap(move |_| {
@@ -578,18 +528,168 @@ mod tests {
         page: 512.0,
     };
 
-    fn settle(m: &mut Motion, mut view: Viewport) -> f64 {
-        let start = m.frame_us;
-        for n in 1..=90 {
-            assert!(m.follow_layout(view));
-            let (value, done) = m.frame(view, start + n * 6060, true);
-            assert!((value - view.value) * m.direction >= 0.0);
-            if done {
-                return value;
-            }
-            view.value = value;
+    fn wait_until(ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let context = glib::MainContext::default();
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline);
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("motion still active after 545 ms")
+    }
+
+    fn with_scroller(test: fn(&Rc<Driver>, &gtk::ScrolledWindow, &gtk::Adjustment)) {
+        gtk::test_synced(move || {
+            adw::init().unwrap();
+            let window = gtk::Window::builder()
+                .default_width(400)
+                .default_height(300)
+                .build();
+            let child = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            child.set_height_request(8000);
+            let area = gtk::ScrolledWindow::builder().child(&child).build();
+            window.set_child(Some(&area));
+            let driver = attach(&window);
+            let settings = area.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            window.present();
+            let adj = area.vadjustment();
+            wait_until(|| area.is_mapped() && adj.page_size() > 0.0 && adj.upper() >= 8000.0);
+            adj.set_value(1000.0);
+            test(&driver, &area, &adj);
+            settings.set_gtk_enable_animations(animations);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn wheel_accumulates_steps_and_reverses_from_visible_position() {
+        with_scroller(|driver, area, adj| {
+            let step = Viewport::read(adj).wheel_step();
+            let from = adj.value();
+            for _ in 0..8 {
+                assert!(driver.start(area, adj, 0.25));
+            }
+            let spring = driver.gesture.borrow().as_ref().unwrap().animation.clone();
+            wait_until(|| adj.value() > from);
+            assert!(spring.velocity() > 0.0);
+            driver.start(area, adj, 1.0);
+            wait_until(|| driver.gesture.borrow().as_ref().unwrap().pending.is_none());
+            assert!(spring.initial_velocity() > 0.0);
+            wait_until(|| spring.state() == adw::AnimationState::Finished);
+            assert!((adj.value() - from - 3.0 * step).abs() < 1e-6);
+
+            let start = adj.value();
+            driver.start(area, adj, 1.0);
+            wait_until(|| adj.value() > start);
+            let visible = adj.value();
+            driver.start(area, adj, 1.0);
+            driver.start(area, adj, -0.5);
+            driver.start(area, adj, -0.5);
+            assert_eq!(spring.initial_velocity(), 0.0);
+            wait_until(|| adj.value() != visible);
+            assert!(adj.value() < visible);
+            wait_until(|| spring.state() == adw::AnimationState::Finished);
+            assert!((adj.value() - visible + step).abs() < 1e-6);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn high_resolution_wheel_moves_while_events_are_arriving() {
+        with_scroller(|driver, area, adj| {
+            let from = adj.value();
+            let step = Viewport::read(adj).wheel_step();
+            let clock = area.frame_clock().unwrap();
+            for _ in 0..8 {
+                let frame = clock.frame_counter();
+                for _ in 0..4 {
+                    driver.start(area, adj, 1.0 / 16.0);
+                }
+                wait_until(|| clock.frame_counter() > frame);
+            }
+            let visible = adj.value();
+            assert!(visible > from && visible < from + 2.0 * step);
+            wait_until(|| !driver.gesture.borrow().as_ref().unwrap().playing());
+            assert!((adj.value() - from - 2.0 * step).abs() < 1e-6);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn scrollbar_and_animation_settings_take_precedence() {
+        with_scroller(|driver, area, adj| {
+            driver.start(area, adj, 1.0);
+            adj.set_value(42.0);
+            wait_until(|| driver.gesture.borrow().is_none());
+            assert_eq!(adj.value(), 42.0);
+            driver.start(area, adj, 1.0);
+            let spring = driver.gesture.borrow().as_ref().unwrap().animation.clone();
+            driver.cancel();
+            assert_eq!(spring.state(), adw::AnimationState::Paused);
+            assert_eq!(adj.value(), 42.0);
+            area.settings().set_gtk_enable_animations(false);
+            let view = Viewport::read(adj);
+            assert_eq!(view.route(1.0, gdk::ScrollUnit::Wheel), Route::Wheel);
+            driver.start(area, adj, 1.0);
+            assert_eq!(adj.value(), view.value + view.wheel_step());
+            assert!(!driver.gesture.borrow().as_ref().unwrap().playing());
+            driver.start(area, adj, -10.0);
+            assert_eq!(adj.value(), adj.lower());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn virtual_rows_keep_fractional_steps_and_follow_layout() {
+        with_scroller(|driver, area, _| {
+            let adj = gtk::Adjustment::new(5000.0, 0.0, 20_000.0, 1.0, 10.0, 512.0);
+            let mut gesture = Gesture::new(driver, area, &adj);
+            gesture.integral_rows = true;
+            let spring = gesture.animation.clone();
+            driver.gesture.replace(Some(gesture));
+            for i in 1..=20 {
+                driver.start(area, &adj, 0.4 / 120.0);
+                spring.skip();
+                assert_eq!(adj.value(), 5000.0 + (i as f64 * 0.4).round());
+            }
+            driver.start(area, &adj, 1.0);
+            adj.set_upper(adj.upper() + 80.0);
+            adj.set_value(adj.value() + 14.0);
+            spring.skip();
+            assert_eq!(adj.value(), 5008.0 + 14.0 + 120.0);
+            adj.configure(12.4, 0.25, 600.75, 1.0, 10.0, 512.0);
+            driver.start(area, &adj, 2.0);
+            spring.skip();
+            assert_eq!(adj.value(), 88.75);
+            driver.start(area, &adj, -2.0);
+            spring.skip();
+            assert_eq!(adj.value(), 0.25);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn nested_scroll_passes_edges_to_parent_and_respects_controls() {
+        gtk::test_synced(|| {
+            let outer = gtk::ScrolledWindow::new();
+            let inner = gtk::ScrolledWindow::new();
+            let spin = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
+            inner.set_child(Some(&spin));
+            outer.set_child(Some(&inner));
+            for area in [&outer, &inner] {
+                area.vadjustment()
+                    .configure(100.0, 0.0, 300.0, 1.0, 10.0, 100.0);
+            }
+            let target = |delta| find_area(inner.clone().upcast(), false, delta).unwrap().0;
+            assert_eq!(target(1.0), inner);
+            inner.vadjustment().set_value(200.0);
+            assert_eq!(target(1.0), outer);
+            assert_eq!(target(-1.0), inner);
+            assert!(find_area(spin.upcast(), false, -1.0).is_none());
+        });
     }
 
     #[test]
@@ -607,7 +707,6 @@ mod tests {
                 window: glib::WeakRef::new(),
                 stack: stack.downgrade(),
                 gesture: RefCell::default(),
-                tick: RefCell::default(),
                 native: RefCell::default(),
                 native_timer: RefCell::default(),
             });
@@ -638,237 +737,30 @@ mod tests {
     }
 
     #[test]
-    fn smooth_step_and_delayed_frame() {
-        let mut m = Motion::new(VIEW, 0, false);
-        m.wheel(VIEW, 1.0, 0, false);
-        let mut view = VIEW;
-        let distances = (1..=31)
-            .map(|i| {
-                let (v, done) = m.frame(view, 6250 * i, true);
-                assert!(!done && v > view.value);
-                let d = v - view.value;
-                view.value = v;
-                d
-            })
-            .collect::<Vec<_>>();
-        let peak = distances
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .unwrap()
-            .0;
-        assert!((15..=16).contains(&peak));
-        assert!(distances[..=peak].is_sorted());
-        assert!(distances[peak..].windows(2).all(|w| w[0] >= w[1]));
-        assert_eq!(settle(&mut m, view), 5064.0);
-        let mut m = Motion::new(VIEW, 0, false);
-        m.wheel(VIEW, 4.0, 0, false);
-        let (pos, _) = m.frame(VIEW, 200_000, true);
-        assert!((5000.0..5080.0).contains(&pos));
-        assert_eq!(settle(&mut m, Viewport { value: pos, ..VIEW }), 5256.0);
-    }
-
-    #[test]
-    fn bursts_are_even_at_162_hz() {
-        for (interval, step, count) in [(85_000, 1.0, 20), (8_000, 1.0 / 16.0, 180)] {
-            for sign in [-1.0, 1.0] {
-                let mut view = VIEW;
-                let mut m = Motion::new(view, 0, false);
-                let mut input = 0;
-                let mut previous = 0;
-                let end = interval * (count - 1);
-                for frame in 1..=400 {
-                    let now = (frame * 1_000_000 + 81) / 162;
-                    while input <= now.min(end) {
-                        m.wheel(view, sign * step, input, input > 0);
-                        input += interval;
-                    }
-                    let (value, done) = m.frame(view, now, true);
-                    let travel = (value - view.value) * sign;
-                    assert!(travel >= 0.0);
-                    if previous >= 200_000 && now <= end {
-                        let expected = step * 64.0 * (now - previous) as f64 / interval as f64;
-                        assert!((0.9..=1.1).contains(&(travel / expected)));
-                    }
-                    previous = now;
-                    view.value = value;
-                    if done {
-                        break;
-                    }
-                }
-                assert_eq!(view.value, VIEW.value + sign * step * 64.0 * count as f64);
-            }
+    fn wheel_step_is_stable_across_pages_and_limited_in_small_views() {
+        for page in [360.0, 444.0, 730.0, 1080.0] {
+            assert_eq!(Viewport { page, ..VIEW }.wheel_step(), 120.0);
         }
-    }
-
-    #[test]
-    fn wheel_step_matches_browser_easing_across_refresh_rates() {
-        // Fraction of a wheel step at quarter points of the animation.
-        for hz in [60, 90, 120, 144, 165, 240] {
-            let mut m = Motion::new(VIEW, 0, false);
-            m.wheel(VIEW, 1.0, 0, false);
-            let mut view = VIEW;
-            let mut n = 1;
-            for (time, fraction) in [
-                (50_000, 0.13),
-                (100_000, 0.5),
-                (150_000, 0.87),
-                (200_000, 1.0),
-            ] {
-                while n * 1_000_000 / hz < time {
-                    view.value = m.frame(view, n * 1_000_000 / hz, true).0;
-                    n += 1;
-                }
-                let (value, done) = m.frame(view, time, true);
-                assert!(((value - VIEW.value) / 64.0 - fraction).abs() < 0.01);
-                assert_eq!(done, time == 200_000);
-                view.value = value;
-            }
-            assert_eq!(m.velocity, 0.0);
+        for page in [90.0, 180.0, 260.0] {
+            assert_eq!(Viewport { page, ..VIEW }.wheel_step(), page / 3.0);
         }
-    }
-
-    #[test]
-    fn repeated_steps_keep_velocity_and_reverse_from_visible_position() {
-        for list in [false, true] {
-            let mut view = VIEW;
-            let mut m = Motion::new(view, 0, list);
-            m.wheel(view, 1.0, 0, false);
-            for i in 1..=8 {
-                view.value = m.frame(view, i * 6060, true).0;
-            }
-            let speed = m.velocity;
-            let position = m.position;
-            m.wheel(view, 0.5, 48_480, true);
-            assert_eq!(m.origin, position);
-            assert!((m.tangent / m.duration_us as f64 - speed).abs() < 1e-12);
-            assert_eq!(m.destination, VIEW.value + 96.0);
-            for i in 9..=15 {
-                let (value, done) = m.frame(view, i * 6060, true);
-                assert!(!done && value > view.value);
-                view.value = value;
-            }
-            let visible = view.value;
-            m.wheel(view, -1.0, 15 * 6060, true);
-            for i in 16..=17 {
-                let (value, done) = m.frame(view, i * 6060, true);
-                assert!(!done && value <= view.value);
-                view.value = value;
-            }
-            assert!(view.value < visible);
-            assert!((settle(&mut m, view) - (visible - 64.0)).abs() < 1e-8);
-        }
-    }
-
-    #[test]
-    fn wheel_cadence_changes_gradually_and_coalesced_steps_keep_distance() {
-        for interval in [30_000, 60_000, 85_000, 105_000, 110_000, 115_000, 130_000] {
-            let mut m = Motion::new(VIEW, 0, false);
-            let mut view = VIEW;
-            let mut next = 0;
-            let mut speeds = Vec::new();
-            for frame in 1..=330 {
-                let now = frame * 1_000_000 / 165;
-                while next <= now {
-                    m.wheel(view, 1.0, next, next > 0);
-                    next += interval;
-                }
-                let (value, done) = m.frame(view, now, true);
-                assert!(!done && value > view.value);
-                if now > 400_000 {
-                    speeds.push(value - view.value);
-                }
-                view.value = value;
-            }
-            let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
-            let variance =
-                speeds.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / speeds.len() as f64;
-            assert!(variance.sqrt() / mean < 0.1, "interval {interval}");
-        }
-        let mut split = Motion::new(VIEW, 0, false);
-        let mut single = Motion::new(VIEW, 0, false);
-        single.wheel(VIEW, 1.0, 0, false);
-        for i in 0..8 {
-            split.wheel(VIEW, 0.125, 0, i > 0);
-        }
-        let mut view = VIEW;
-        for frame in 1..=34 {
-            let now = frame * 6060;
-            let step = single.frame(view, now, true);
-            assert_eq!(split.frame(view, now, true), step);
-            view.value = step.0;
-        }
-        assert_eq!(view.value, VIEW.value + 64.0);
-    }
-
-    #[test]
-    fn reverse_from_visible_position_and_disable_animation() {
-        let mut m = Motion::new(VIEW, 0, false);
-        m.wheel(VIEW, 5.0 / 120.0, 0, false);
-        let mut view = VIEW;
-        view.value = m.frame(view, 18_000, true).0;
-        let visible = view.value;
-        assert!(visible > VIEW.value);
-        m.wheel(view, -1.0 / 120.0, 18_000, true);
-        view.value = m.frame(view, 24_000, true).0;
-        assert!(view.value < visible);
-        let (value, done) = m.frame(view, 30_000, false);
-        assert!(done);
-        assert!((value - visible + 64.0 / 120.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn virtual_rows_preserve_subpixel_distance_and_handle_reallocation() {
-        let mut view = VIEW;
-        let mut m = Motion::new(view, 0, true);
-        for i in 1..=20 {
-            m.wheel(view, 0.00625, i * 1_000_000, false);
-            view.value = settle(&mut m, view);
-            assert_eq!(view.value, VIEW.value + (i as f64 * 0.4).round());
-        }
-        m.wheel(view, 1.0, 21_000_000, false);
-        view.value = m.frame(view, 21_014_000, true).0;
-        view.value += 14.0;
-        view.upper += 80.0;
-        assert!(m.follow_layout(view));
-        m.wheel(view, 1.0, 21_023_000, true);
-        assert_eq!(settle(&mut m, view), VIEW.value + 8.0 + 14.0 + 128.0);
-        view.value = m.painted - 15.0;
-        assert!(!m.follow_layout(view));
     }
 
     #[test]
     fn touchpad_motion_stays_native_until_the_edge() {
         use gdk::ScrollUnit::{Surface, Wheel};
-        assert_eq!(VIEW.route(1.0, Wheel, false), Route::Native);
         for sign in [-1.0, 1.0] {
             let mut view = VIEW;
             let edge = view.edge(sign);
             view.value = edge - sign * 2.0;
-            assert_eq!(view.route(sign, Surface, true), Route::Native);
-            assert_eq!(view.route(sign * 15.0, Surface, true), Route::Edge(edge));
+            assert_eq!(view.route(sign, Surface), Route::Native);
+            assert_eq!(view.route(sign * 15.0, Surface), Route::Edge(edge));
             view.value = edge;
             for unit in [Surface, Wheel] {
-                assert_eq!(view.route(sign, unit, true), Route::Edge(edge));
+                assert_eq!(view.route(sign, unit), Route::Edge(edge));
             }
-            assert_eq!(view.route(-sign * 15.0, Surface, true), Route::Native);
-            assert_eq!(view.route(-sign / 8.0, Wheel, true), Route::Animate);
+            assert_eq!(view.route(-sign * 15.0, Surface), Route::Native);
+            assert_eq!(view.route(-sign / 8.0, Wheel), Route::Wheel);
         }
-    }
-
-    #[test]
-    fn fractional_limits_do_not_overshoot() {
-        let mut view = Viewport {
-            value: 12.4,
-            lower: 0.25,
-            upper: 600.75,
-            page: 512.0,
-        };
-        let mut m = Motion::new(view, 0, true);
-        m.wheel(view, 2.0, 0, false);
-        view.value = settle(&mut m, view);
-        assert_eq!(view.value, 88.75);
-        m.wheel(view, -2.0, 500_000, false);
-        assert_eq!(settle(&mut m, view), 0.25);
     }
 }
